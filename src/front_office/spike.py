@@ -82,9 +82,8 @@ def lineup_roundtrip(
     before = snapshot("before")
     if before.get(player_a) != slot or before.get(player_b) != BENCH_SLOT:
         report["outcome"] = "precondition_failed"
-        report["detail"] = (
-            f"expected A at slot {slot} and B on bench; got {before.get(player_a)} / {before.get(player_b)}"
-        )
+        got = f"{before.get(player_a)} / {before.get(player_b)}"
+        report["detail"] = f"expected A at slot {slot} and B on bench; got {got}"
         return report
 
     forward = [LineupMove(player_a, slot, BENCH_SLOT), LineupMove(player_b, BENCH_SLOT, slot)]
