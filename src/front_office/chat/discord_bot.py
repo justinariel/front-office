@@ -119,3 +119,21 @@ async def run_bot(settings: Settings) -> None:
     bot = FrontOfficeBot(settings)
     async with bot:
         await bot.start(settings.discord_bot_token)
+
+
+async def create_thread_on(bot: FrontOfficeBot, channel_id: int, message_id: int, name: str) -> int:
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    msg = channel.get_partial_message(message_id)
+    thread = await msg.create_thread(name=name[:100], auto_archive_duration=1440)
+    return thread.id
+
+
+async def webhook_message_ids(
+    bot: FrontOfficeBot, channel_id: int, hook_id: int, limit: int = 50
+) -> list[int]:
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    ids = []
+    async for m in channel.history(limit=limit):
+        if m.webhook_id == hook_id:
+            ids.append(m.id)
+    return ids

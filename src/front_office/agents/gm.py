@@ -26,7 +26,17 @@ class SlotPosture(BaseModel):
     reason: str
 
 
+class Brief(BaseModel):
+    ask: str = Field(description="one line under 12 words: what the owner must decide")
+    bullets: list[str] = Field(
+        min_length=3,
+        max_length=5,
+        description="three to five lines, each under 14 words, the calls that matter most",
+    )
+
+
 class PlaybookDraft(BaseModel):
+    brief: Brief
     team_assessment: str = Field(
         description="two to four sentences on strengths, weaknesses, and how this roster wins"
     )
@@ -111,6 +121,29 @@ def render_playbook(team_name: str, draft: PlaybookDraft, report_id: int) -> str
     lines.append("## Unknowns")
     lines.extend(f"- {u}" for u in draft.unknowns)
     lines.append("")
+    return "\n".join(lines)
+
+
+def latest_draft_report(slug: str) -> tuple[int, str, dict]:
+    from front_office.db.models import AgentReport
+
+    with session_scope() as session:
+        team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
+        report = session.execute(
+            select(AgentReport)
+            .where(AgentReport.team_id == team.id, AgentReport.stage == "playbook_draft")
+            .order_by(AgentReport.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if report is None:
+            raise RuntimeError(f"no playbook draft stored for {slug}; run `fo playbook draft`")
+        return report.id, team.team_name, report.output
+
+
+def render_card(slug: str, draft: PlaybookDraft) -> str:
+    lines = [f"**Decision needed: {draft.brief.ask}**  ·  reply `approve` or `edit`"]
+    lines += [f"• {b}" for b in draft.brief.bullets]
+    lines.append(f"Detail in the thread. File: `playbook/{slug}.proposed.md`")
     return "\n".join(lines)
 
 

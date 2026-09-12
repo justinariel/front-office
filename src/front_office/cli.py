@@ -17,7 +17,7 @@ from sqlalchemy import select
 from front_office import __version__
 from front_office.config import load_teams_config
 from front_office.db.models import EspnAccount, Heartbeat, Job, LeagueSnapshot, Team
-from front_office.db.session import all_settings, session_scope, set_setting
+from front_office.db.session import all_settings, get_setting, session_scope, set_setting
 from front_office.espn.reads import CookieError, EspnReadClient, LeagueNotFound
 from front_office.espn.snapshot import ppr_value, summarize
 from front_office.espn.store import mark_account, store_snapshot
@@ -391,6 +391,28 @@ def discord_setup() -> None:
     console.print("[green]posted hello to #ops[/green]")
 
 
+@discord_app.command("purge")
+def discord_purge(channel: str, limit: int = 50) -> None:
+    """Delete this bot's webhook messages in a channel (recent `limit` messages scanned)."""
+    from front_office.chat.discord_bot import one_shot, webhook_message_ids
+    from front_office.chat.surface import delete_webhook_message, webhook_id
+
+    settings = get_settings()
+    with session_scope() as session:
+        url = get_secret(session, _vault(), f"discord:webhook:{channel}")
+        channel_id = get_setting(session, f"discord:channel:{channel}")
+    if not url or not channel_id:
+        raise typer.BadParameter(f"channel {channel!r} not set up")
+    found: list[int] = []
+
+    async def action(bot) -> None:
+        found.extend(await webhook_message_ids(bot, int(channel_id), webhook_id(url), limit))
+
+    asyncio.run(one_shot(settings, action))
+    deleted = sum(1 for mid in found if delete_webhook_message(url, mid))
+    console.print(f"deleted {deleted} of {len(found)} webhook messages in #{channel}")
+
+
 @discord_app.command("hello")
 def discord_hello(message: str = "Front Office says hello.") -> None:
     from front_office.chat.surface import post_webhook
@@ -457,28 +479,44 @@ def spike(
 @playbook_app.command("draft")
 def playbook_draft(
     team: str = typer.Option(..., help="team slug"),
-    post: bool = typer.Option(True, help="post the draft to the team's Discord channel"),
+    post: bool = typer.Option(True, help="post the card and thread to the team's Discord channel"),
 ) -> None:
     """Have the GM draft the owner-specific playbook sections from the latest snapshot."""
-    from front_office.agents.gm import draft_playbook, render_playbook, write_proposed
-    from front_office.chat.surface import post_chunks
+    from front_office.agents.gm import draft_playbook
 
-    draft, report_id, ctx = draft_playbook(team)
-    text = render_playbook(ctx["team"]["name"], draft, report_id)
+    _draft, report_id, _ctx = draft_playbook(team)
+    console.print(f"[green]GM report {report_id}[/green]")
+    _publish_playbook(team, post)
+
+
+@playbook_app.command("post")
+def playbook_post(team: str = typer.Option(..., help="team slug")) -> None:
+    """Re-post the latest stored playbook draft as a card plus thread, without a model call."""
+    _publish_playbook(team, True)
+
+
+def _publish_playbook(team: str, post: bool) -> None:
+    from front_office.agents.gm import (
+        PlaybookDraft,
+        latest_draft_report,
+        render_card,
+        render_playbook,
+        write_proposed,
+    )
+    from front_office.chat.cards import post_card_with_thread
+
+    report_id, team_name, output = latest_draft_report(team)
+    draft = PlaybookDraft.model_validate(output)
+    card = render_card(team, draft)
+    text = render_playbook(team_name, draft, report_id)
     path = write_proposed(team, text)
-    console.print(text)
+    console.print(card)
     console.print(f"[green]written {path.relative_to(REPO_ROOT)} (GM report {report_id})[/green]")
     if post:
-        with session_scope() as session:
-            url = get_secret(session, _vault(), f"discord:webhook:team-{team}")
-        if not url:
-            raise typer.BadParameter("no webhook for that team channel; run `fo discord setup`")
-        post_chunks(
-            url,
-            text + "\nReply here with approve, or with edits. Approval buttons arrive with M1.",
-            role="gm",
+        post_card_with_thread(
+            f"team-{team}", card, text, role="gm", thread_name=f"Playbook draft: {team_name}"
         )
-        console.print("[green]posted to Discord[/green]")
+        console.print("[green]posted card and thread to Discord[/green]")
 
 
 @app.command()

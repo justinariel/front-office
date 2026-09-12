@@ -12,21 +12,41 @@ log = logging.getLogger(__name__)
 
 
 def post_webhook(
-    url: str, content: str, *, role: str = "ops", embeds: list[dict] | None = None
-) -> None:
-    """Post through a channel webhook.
+    url: str,
+    content: str,
+    *,
+    role: str = "ops",
+    embeds: list[dict] | None = None,
+    thread_id: int | None = None,
+) -> int:
+    """Post through a channel webhook and return the message id.
 
     Works without the gateway, which is why the watchdog uses it too.
     """
     body: dict = {"content": content[:1900], "username": PERSONAS.get(role, role)}
     if embeds:
         body["embeds"] = embeds
-    r = httpx.post(url, json=body, timeout=15)
+    params: dict = {"wait": "true"}
+    if thread_id:
+        params["thread_id"] = str(thread_id)
+    r = httpx.post(url, json=body, params=params, timeout=15)
     if r.status_code >= 300:
         raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:200]}")
+    return int(r.json()["id"])
 
 
-def post_chunks(url: str, text: str, *, role: str = "ops", limit: int = 1900) -> int:
+def delete_webhook_message(url: str, message_id: int) -> bool:
+    r = httpx.delete(f"{url}/messages/{message_id}", timeout=15)
+    return r.status_code in (204, 404)
+
+
+def webhook_id(url: str) -> int:
+    return int(url.rstrip("/").split("/webhooks/")[1].split("/")[0])
+
+
+def post_chunks(
+    url: str, text: str, *, role: str = "ops", limit: int = 1900, thread_id: int | None = None
+) -> int:
     """Post long Markdown as several messages, splitting on blank lines."""
     chunks: list[str] = []
     current = ""
@@ -40,5 +60,5 @@ def post_chunks(url: str, text: str, *, role: str = "ops", limit: int = 1900) ->
     if current:
         chunks.append(current)
     for chunk in chunks:
-        post_webhook(url, chunk, role=role)
+        post_webhook(url, chunk, role=role, thread_id=thread_id)
     return len(chunks)

@@ -66,3 +66,9 @@ count. Being early counts.
 
 The GM drafts these for each team from the roster, the league, and the season, and the owner approves
 or edits them: untouchables, handcuff list, watchlist, and risk posture per slot.
+
+## Owner communication
+
+The owner reads on a phone between other things. Every card opens with the ask in one line, then at
+most five one-line bullets, then a pointer to the detail. Full reasoning lives in the thread or the
+file. If the owner has to search for what is being asked, the message failed.
