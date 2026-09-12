@@ -2,6 +2,8 @@ import json
 
 from front_office.espn.capture import describe, extract_writes, import_har
 
+COOKIE = "espn_s2=AEBsecret; SWID={11111111-2222-3333-4444-555555555555}"
+
 HAR = {
     "log": {
         "entries": [
@@ -15,7 +17,7 @@ HAR = {
                     "headers": [
                         {
                             "name": "Cookie",
-                            "value": "espn_s2=AEBsecret; SWID={11111111-2222-3333-4444-555555555555}",
+                            "value": COOKIE,
                         }
                     ],
                 },
@@ -31,7 +33,7 @@ HAR = {
                     "headers": [
                         {
                             "name": "Cookie",
-                            "value": "espn_s2=AEBsecret; SWID={11111111-2222-3333-4444-555555555555}",
+                            "value": COOKIE,
                         },
                         {"name": "Content-Type", "value": "application/json"},
                         {"name": "X-Fantasy-Source", "value": "kona"},
