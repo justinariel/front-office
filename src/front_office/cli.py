@@ -40,10 +40,12 @@ secrets_app = typer.Typer(no_args_is_help=True, help="Encrypted secrets")
 teams_app = typer.Typer(no_args_is_help=True, help="Teams and league validation")
 db_app = typer.Typer(no_args_is_help=True, help="Database migrations")
 discord_app = typer.Typer(no_args_is_help=True, help="Discord setup")
+capture_app = typer.Typer(no_args_is_help=True, help="ESPN write-request captures")
 app.add_typer(secrets_app, name="secrets")
 app.add_typer(teams_app, name="teams")
 app.add_typer(db_app, name="db")
 app.add_typer(discord_app, name="discord")
+app.add_typer(capture_app, name="capture")
 console = Console()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -397,6 +399,27 @@ def discord_hello(message: str = "Front Office says hello.") -> None:
         raise typer.BadParameter("run `fo discord setup` first")
     post_webhook(url, message)
     console.print("[green]posted[/green]")
+
+
+@capture_app.command("import")
+def capture_import(
+    har: Path = typer.Argument(..., exists=True, readable=True, help="HAR file in captures/"),
+    name: str = typer.Option("lineup", help="template name prefix"),
+) -> None:
+    """Strip credentials from a HAR and save each ESPN write request as a sanitized template."""
+    from front_office.espn.capture import describe, import_har
+
+    out_dir = REPO_ROOT / "src" / "front_office" / "espn" / "templates"
+    written = import_har(har, out_dir, name)
+    if not written:
+        console.print(
+            "[yellow]no POST/PUT/PATCH/DELETE requests to espn.com found in that HAR[/yellow]"
+        )
+        raise typer.Exit(code=1)
+    for p in written:
+        console.print(
+            f"[green]{p.relative_to(REPO_ROOT)}[/green]  {describe(json.loads(p.read_text()))}"
+        )
 
 
 @app.command()
