@@ -422,6 +422,36 @@ def capture_import(
         )
 
 
+@app.command("spike")
+def spike(
+    team: str = typer.Option(..., help="team slug"),
+    player_a: int = typer.Option(..., help="starter to bench"),
+    player_b: int = typer.Option(..., help="bench player to start"),
+    slot: int = typer.Option(2, help="lineup slot id A currently holds (2 = RB)"),
+    live: bool = typer.Option(False, help="actually send the two writes; default is dry run"),
+) -> None:
+    """M0 gate spike: swap A and B, read back, swap back, read back. Dry run unless --live."""
+    from front_office.spike import lineup_roundtrip, save_report
+
+    report = lineup_roundtrip(team, player_a, player_b, slot, live)
+    path = save_report(report)
+    for step in report["steps"]:
+        console.print(step)
+    console.print(f"request (forward): {json.dumps(report.get('request_forward'))}")
+    console.print(f"request (reverse): {json.dumps(report.get('request_reverse'))}")
+    color = "green" if report.get("outcome") in ("dry_run", "roundtrip_verified") else "red"
+    console.print(f"[{color}]outcome: {report.get('outcome')}[/{color}]  report: {path}")
+    if live:
+        from front_office.chat.surface import post_webhook
+
+        with session_scope() as session:
+            url = get_secret(session, _vault(), "discord:webhook:ops")
+        if url:
+            post_webhook(url, f"Gate spike on {team}: {report.get('outcome')} (report {path.name})")
+    if report.get("outcome") not in ("dry_run", "roundtrip_verified"):
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def worker() -> None:
     """Run the worker: heartbeat, jobs, scheduler, and the Discord bot."""
