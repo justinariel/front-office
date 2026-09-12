@@ -126,7 +126,7 @@ Prompts and playbooks are Markdown files in the repo, versioned with the code. E
 
 ## 4. Data model
 
-Postgres tables, all keyed by `team_id` where the record is team-specific. Times are stored in UTC and displayed in US Eastern.
+Postgres tables, all keyed by `team_id` where the record is team-specific. Times are stored in UTC and displayed in US Pacific.
 
 | Table | Purpose | Key fields |
 | --- | --- | --- |
@@ -275,7 +275,7 @@ Near-ties that survive the pivot rule go to the Head Coach with the news on both
 
 ## 9. Scheduling, priorities, and deadlines
 
-All times US Eastern. The scheduler reads kickoff times and waiver deadlines from data, not from constants. Every scheduled occurrence has a durable ID (kind, team, occurrence time) used as the job's idempotency key, so a restarted scheduler never enqueues the same occurrence twice.
+All owner-facing times are US Pacific; kickoff windows use the actual kickoff instants. The scheduler reads kickoff times and waiver deadlines from data, not from constants. Every scheduled occurrence has a durable ID (kind, team, occurrence time) used as the job's idempotency key, so a restarted scheduler never enqueues the same occurrence twice.
 
 Jobs carry a priority: **urgent** (approval handling, executions, reconciliation, kickoff-window status checks and fast alerts), **normal** (sync, triage, proposals, briefings), **background** (GM conversation, weekly review, spend). The job loop always takes the highest-priority runnable job. Conversation jobs run under a wall-clock and token cap and yield between tool calls, so a long thread cannot hold the loop while an approval waits. Every job has a deadline; a job that passes its deadline without progress is what the watchdog looks for (section 11.9).
 

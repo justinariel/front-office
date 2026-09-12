@@ -351,10 +351,17 @@ def status() -> None:
 
 @discord_app.command("invite-url")
 def discord_invite_url(
-    client_id: int = typer.Option(..., help="Application ID from the Discord developer portal"),
+    client_id: int | None = typer.Option(
+        None, help="Application ID; derived from FO_DISCORD_BOT_TOKEN when omitted"
+    ),
 ) -> None:
-    from front_office.chat.discord_bot import invite_url
+    from front_office.chat.discord_bot import client_id_from_token, invite_url
 
+    if client_id is None:
+        token = get_settings().discord_bot_token
+        if not token:
+            raise typer.BadParameter("set FO_DISCORD_BOT_TOKEN or pass --client-id")
+        client_id = client_id_from_token(token)
     console.print(invite_url(client_id))
 
 

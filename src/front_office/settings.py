@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     discord_webhook_ops: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
-    timezone: str = "America/New_York"
+    timezone: str = "America/Los_Angeles"
     season: int = 2026
     espn_reads_base: str = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl"
     teams_config: str = "config/teams.yaml"

@@ -36,6 +36,15 @@ def bot_permissions() -> discord.Permissions:
     )
 
 
+def client_id_from_token(token: str) -> int:
+    """A bot token's first segment is the base64 application id."""
+    import base64
+
+    first = token.split(".")[0]
+    padded = first + "=" * (-len(first) % 4)
+    return int(base64.b64decode(padded).decode())
+
+
 def invite_url(client_id: int) -> str:
     return discord.utils.oauth_url(client_id, permissions=bot_permissions(), scopes=("bot",))
 

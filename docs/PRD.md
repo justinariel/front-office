@@ -40,7 +40,7 @@ Where goals 2 and 3 would cost goal 1, goal 1 wins and the document says so.
 
 One user: Justin, on his phone most of the time. The moments that matter:
 
-| Moment | When (US Eastern, assumed) | What he needs |
+| Moment | When (US Pacific) | What he needs |
 | --- | --- | --- |
 | Morning briefing | Daily, 7:30am | Injuries and news touching his rosters and watchlists, opportunities created by injuries elsewhere, pending decisions, deadlines today |
 | Lineup lock | Thursday night, Sunday 1pm/4pm/8pm, Monday night | A legal, optimal lineup already proposed; a fast swap when someone is ruled out |
@@ -192,6 +192,6 @@ None of these block M0.
 1. For each ESPN account, the two cookies, entered through the worker's shell on Render (never in chat). For each team, the league ID and team name. Also the total count of teams and accounts.
 2. A Discord server you own. I create the bot, channels, and the watchdog webhook.
 3. Anthropic and OpenAI API keys with billing enabled, entered as Render environment variables.
-4. Confirm your time zone. This document assumes US Eastern.
+4. Time zone confirmed: US Pacific (San Mateo).
 5. Playbook inputs: players you consider untouchable, how aggressive to be with FAAB early versus late, and any managers you would rather not trade with.
 6. Persona names for the roles, or keep the plain titles.

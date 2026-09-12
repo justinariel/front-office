@@ -43,3 +43,12 @@ def test_settings_treats_empty_env_as_unset(monkeypatch):
     monkeypatch.setenv("FO_SECRET_KEY", "")
     s = Settings(_env_file=None)
     assert s.discord_guild_id is None and s.secret_key is None
+
+
+def test_client_id_from_token():
+    import base64
+
+    from front_office.chat.discord_bot import client_id_from_token
+
+    fake = base64.b64encode(b"801687583599230996").decode().rstrip("=") + ".abc.def"
+    assert client_id_from_token(fake) == 801687583599230996

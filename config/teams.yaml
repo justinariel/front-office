@@ -1,11 +1,18 @@
 # Teams the front office manages. League ids and team names are not secrets.
 # Cookies for each account are stored encrypted with: fo secrets set-espn --account <name>
 accounts:
-  - name: main
+  - name: justin
+  - name: jayden
 
 teams:
-  # Replace this placeholder. `fo teams validate` refuses league_id 0.
-  - slug: example
-    league_id: 0
-    team_name: "My Team"
-    account: main
+  - slug: locker-room-guy
+    league_id: 1619287430
+    team_name: "Good Locker Room Guy"
+    account: justin
+    playbook: playbook/locker-room-guy.md
+
+  - slug: mambas
+    league_id: 1619287430
+    team_name: "The Mambas"
+    account: jayden
+    playbook: playbook/mambas.md

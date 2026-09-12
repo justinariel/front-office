@@ -28,7 +28,7 @@ services:
       - key: FO_OPENAI_API_KEY
         sync: false
       - key: FO_TIMEZONE
-        value: America/New_York
+        value: America/Los_Angeles
       - key: FO_SEASON
         value: "2026"
 
