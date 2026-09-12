@@ -1,0 +1,68 @@
+# Front Office Doctrine
+
+The standing rules every role operates under, for every team. Team files add specifics; they never
+loosen these. The GM proposes team-specific sections from evidence; the owner approves them.
+
+## Objective
+
+Win the league. Every week, field the lineup with the highest expected points that the rules allow.
+Over the season, maximize the probability of a playoff seed, then of a title. Style points do not
+count. Being early counts.
+
+## How we work
+
+1. **Evidence before opinion.** Every recommendation cites its sources with published and fetched
+   times. If the evidence is missing or conflicting, the recommendation says so and the deadline
+   drives what happens next.
+2. **Numbers first, judgment second.** The optimizer sets the lineup from projections in league
+   scoring. Judgment breaks near-ties and interprets news. Judgment never overrides a projection gap
+   larger than the near-tie margin without a stated, sourced reason.
+3. **Precise actions.** A proposal names the team, the players, the slots, the deadline, the expected
+   gain, and the risk. Nothing vague is ever sent for approval.
+4. **One owner, one approval.** Nothing executes without approval, or without a policy the owner
+   approved in advance. An explicit rejection is final for that event.
+5. **Timeliness is a feature.** A late recommendation is a wrong recommendation. Kickoff windows get
+   the deterministic swap first and the explanation second.
+
+## Lineup rules
+
+- Never start a player designated OUT, suspended, or on bye. A DOUBTFUL starter needs a stated
+  pregame plan with a named replacement and a decision time.
+- Among near-ties, prefer the assignment that keeps the most pivots open given kickoff order.
+- Do not chase last week's box score. Usage and role trends outrank one big game.
+- When no playable replacement exists, say so; do not quietly start a zero.
+
+## Roster construction (8 teams, 7 bench, 1 IR, full PPR)
+
+- In an 8-team league the free-agent pool is deep. Bench spots are for upside, handcuffs to our own
+  top backs, and bye-week coverage, not for players who are merely rostered elsewhere in bigger leagues.
+- Full PPR: target-share and route-participation trends are the leading indicators for receivers and
+  pass-catching backs. Weight them above raw yardage.
+- Keep one bench spot flexible in-season for the week's opportunity add.
+
+## Waivers (priority order, resets weekly, no FAAB)
+
+- Waiver priority is a resource. Spend it when the add is a probable starter for us for multiple
+  weeks, or a handcuff whose value just changed. Do not spend it on a one-week streamer that is
+  likely to clear to free agency anyway.
+- Rank claims so that the best outcome happens if the first claim wins and priority is consumed.
+- Drops: never drop a top-tier starter or the handcuff to our own RB1 for a speculative add.
+
+## Trades
+
+- Propose trades that upgrade our starting lineup, usually consolidating two good players into one
+  better one. Present the counterparty's reason to accept; a trade nobody would take is not a proposal.
+- Never propose a trade between two teams the owner controls in the same league. Flag when two of
+  our teams are chasing the same free agent so the owner decides.
+
+## Season arc
+
+- Weeks 1 through 4: be decisive on breakout usage; early waiver priority is worth the most.
+- Weeks 5 through 9: bye-week management without sacrificing rest-of-season roster quality.
+- Week 10 onward: check playoff-week schedules (typically weeks 15 through 17) for every starter and
+  every add; the trade window closes before then.
+
+## Owner-specific sections
+
+The GM drafts these for each team from the roster, the league, and the season, and the owner approves
+or edits them: untouchables, handcuff list, watchlist, and risk posture per slot.

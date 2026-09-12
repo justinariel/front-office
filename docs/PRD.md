@@ -193,5 +193,5 @@ None of these block M0.
 2. A Discord server you own. I create the bot, channels, and the watchdog webhook.
 3. Anthropic and OpenAI API keys with billing enabled, entered as Render environment variables.
 4. Time zone confirmed: US Pacific (San Mateo).
-5. Playbook inputs: players you consider untouchable, how aggressive to be with FAAB early versus late, and any managers you would rather not trade with.
+5. Nothing to write for playbooks: the GM drafts the team sections and you approve them in Discord. Add an owner note any time.
 6. Persona names for the roles, or keep the plain titles.

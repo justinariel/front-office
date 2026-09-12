@@ -217,7 +217,7 @@ Two rules apply to every call: a per-run output token cap, and every call logged
 
 Each prompt is rendered in a fixed order: role instructions and tool definitions (shared by every team); then the team block, which is league rules rendered from the snapshot plus the team playbook; then the volatile input. Only the first segment is shared across teams, so cross-team cache reuse covers the role prefix and nothing else. The daily briefing runs once a day and gets no cache benefit across days. Where caching does pay: multi-turn GM threads, the Personnel Director's tool loop on waiver night, and bursts where several teams run the same role within a few minutes. Cache writes cost more than uncached input on the first call, so a segment is only marked cacheable when a second call within the window is expected. Cache reads and writes are both logged so the assumption is checked, not believed.
 
-Playbooks are Justin's voice: untouchable players, how aggressive to be with FAAB in September versus November, whether to chase upside or floor at each slot, managers he does not trade with. The Personnel Director and GM read them on every run.
+Playbooks have two layers. `playbook/DOCTRINE.md` is the standing charter every role operates under: win first, evidence before opinion, precise actions, one owner. Each team file adds owner-specific sections (untouchables, handcuffs, watchlist, risk posture) that the GM drafts from evidence and the owner approves through a playbook proposal card, so the owner is never asked to write doctrine. The Personnel Director and GM read both on every run (D40).
 
 ## 6. Cost estimate
 
@@ -467,6 +467,10 @@ Each entry: what we decided, what else we considered, why, and when to revisit. 
 **D37. Discovery through opportunity candidates, trending, and ownership jumps, with a daily cap.** Roster-and-watchlist routing misses a backup becoming a starter. Trending and ownership reflect what other managers already did; the depth-chart path can be early. The cap keeps a busy news day from flooding Personnel. Revisit the cap and the seven-day window with data.
 
 **D38. Cost estimate corrected for actual cache reuse.** About $90 a month for three teams instead of $65. The weekly spend report is compared against this. Revisit monthly.
+
+**D40. Playbooks are agent-drafted and owner-approved.** Justin asked that the staff be methodical, precise, and winners, and that it determine what is needed rather than ask him to write preferences. A standing doctrine file sets the rules for every team; the GM proposes the team-specific sections as a playbook proposal that goes through the same approve or reject card as a move. Considered owner-written playbooks; rejected because the owner's time is better spent approving than authoring. Revisit if proposals show the doctrine is missing something only the owner knows.
+
+**D41. This league: priority waivers, no FAAB, order resets weekly; both owner teams in one league.** Personnel reasons about when to spend priority, not how much to bid. The staff never proposes trades between the two owner teams and flags shared free-agent targets. Waiver processing runs on ESPN's schedule read from settings and verified against the site.
 
 **D39. Gate spike in M0; vertical slice as M1; hypotheses labeled.** The write path is the hardest dependency and the cheapest to test, so it is tested first, and the first milestone is one team from recommendation through verified execution with failure tests. The read-only organization follows. "An afternoon" for the spike and "as a byproduct" for other teams are estimates; each account and league is validated on its own. Revisit the order if the spike fails, in which case browser automation becomes the M1 subject.
 
