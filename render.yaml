@@ -1,0 +1,56 @@
+# Render blueprint: one worker, one Postgres, one watchdog cron. Region Ohio.
+services:
+  - type: worker
+    name: front-office-worker
+    runtime: python
+    region: ohio
+    plan: starter
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run fo db upgrade && uv run fo worker
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: FO_DATABASE_URL
+        fromDatabase:
+          name: front-office-db
+          property: connectionString
+      - key: FO_SECRET_KEY
+        sync: false
+      - key: FO_DISCORD_BOT_TOKEN
+        sync: false
+      - key: FO_DISCORD_GUILD_ID
+        sync: false
+      - key: FO_DISCORD_OWNER_ID
+        sync: false
+      - key: FO_ANTHROPIC_API_KEY
+        sync: false
+      - key: FO_OPENAI_API_KEY
+        sync: false
+      - key: FO_TIMEZONE
+        value: America/New_York
+      - key: FO_SEASON
+        value: "2026"
+
+  - type: cron
+    name: front-office-watchdog
+    runtime: python
+    region: ohio
+    schedule: "*/2 * * * *"
+    buildCommand: pip install "httpx>=0.27" "psycopg[binary]>=3.2"
+    startCommand: python watchdog/check.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: FO_DATABASE_URL
+        fromDatabase:
+          name: front-office-db
+          property: connectionString
+      - key: FO_DISCORD_WEBHOOK_OPS
+        sync: false
+
+databases:
+  - name: front-office-db
+    plan: basic-256mb
+    region: ohio
+    postgresMajorVersion: "17"

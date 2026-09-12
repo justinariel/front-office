@@ -1,0 +1,11 @@
+# Teams the front office manages. League ids and team names are not secrets.
+# Cookies for each account are stored encrypted with: fo secrets set-espn --account <name>
+accounts:
+  - name: main
+
+teams:
+  # Replace this placeholder. `fo teams validate` refuses league_id 0.
+  - slug: example
+    league_id: 0
+    team_name: "My Team"
+    account: main

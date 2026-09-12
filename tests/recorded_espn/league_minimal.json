@@ -1,0 +1,51 @@
+{
+  "id": 111111,
+  "seasonId": 2026,
+  "scoringPeriodId": 2,
+  "status": {"currentMatchupPeriod": 2, "isActive": true, "latestScoringPeriod": 2},
+  "settings": {
+    "name": "Test League of Record",
+    "size": 2,
+    "rosterSettings": {
+      "lineupSlotCounts": {"0": 1, "2": 2, "4": 2, "6": 1, "23": 1, "16": 1, "17": 1, "20": 6, "21": 1}
+    },
+    "scoringSettings": {
+      "scoringItems": [
+        {"statId": 3, "points": 0.04},
+        {"statId": 4, "points": 4},
+        {"statId": 20, "points": -2},
+        {"statId": 24, "points": 0.1},
+        {"statId": 25, "points": 6},
+        {"statId": 42, "points": 0.1},
+        {"statId": 43, "points": 6},
+        {"statId": 53, "points": 1},
+        {"statId": 72, "points": -2},
+        {"statId": 999, "points": 1.5}
+      ]
+    },
+    "acquisitionSettings": {
+      "acquisitionType": "WAIVERS_TRADITIONAL",
+      "isUsingAcquisitionBudget": true,
+      "acquisitionBudget": 100,
+      "minimumBid": 0,
+      "waiverHours": 24,
+      "waiverProcessDays": ["WEDNESDAY"]
+    }
+  },
+  "teams": [
+    {
+      "id": 1, "abbrev": "JST", "name": "Justin's Juggernauts",
+      "record": {"overall": {"wins": 1, "losses": 0, "ties": 0}},
+      "roster": {"entries": [
+        {"playerId": 1001, "lineupSlotId": 0, "playerPoolEntry": {"player": {"id": 1001, "fullName": "Quarterback One", "defaultPositionId": 1, "proTeamId": 12, "injuryStatus": "ACTIVE", "eligibleSlots": [0, 20]}}},
+        {"playerId": 1002, "lineupSlotId": 2, "playerPoolEntry": {"player": {"id": 1002, "fullName": "Runner Two", "defaultPositionId": 2, "proTeamId": 3, "injuryStatus": "QUESTIONABLE", "eligibleSlots": [2, 3, 23, 20]}}},
+        {"playerId": 1003, "lineupSlotId": 20, "playerPoolEntry": {"player": {"id": 1003, "fullName": "Bench Three", "defaultPositionId": 3, "proTeamId": 7, "injuryStatus": "OUT", "eligibleSlots": [4, 5, 23, 20]}}}
+      ]}
+    },
+    {
+      "id": 2, "abbrev": "RIV", "location": "River City", "nickname": "Rivals",
+      "record": {"overall": {"wins": 0, "losses": 1, "ties": 0}},
+      "roster": {"entries": []}
+    }
+  ]
+}

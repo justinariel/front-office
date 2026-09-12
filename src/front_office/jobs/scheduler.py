@@ -1,0 +1,64 @@
+"""Cron-style enqueuing with durable occurrence ids (DESIGN.md section 9)."""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy import select
+
+from front_office.db.models import Team
+from front_office.db.session import session_scope
+from front_office.jobs.queue import BACKGROUND, NORMAL, enqueue, occurrence_key
+from front_office.settings import get_settings
+
+log = logging.getLogger(__name__)
+
+
+def _enqueue_occurrence(kind: str, scope: str, payload: dict, priority: int) -> None:
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    with session_scope() as session:
+        job = enqueue(
+            session,
+            kind,
+            payload,
+            idempotency_key=occurrence_key(kind, scope, now),
+            priority=priority,
+        )
+        if job:
+            log.info("scheduled %s for %s", kind, scope)
+
+
+def enqueue_league_sync_all() -> None:
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    for slug in slugs:
+        _enqueue_occurrence("league_sync", slug, {"slug": slug}, NORMAL)
+
+
+def enqueue_cookie_health() -> None:
+    _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
+
+
+def build_scheduler() -> AsyncIOScheduler:
+    tz = get_settings().timezone
+    sched = AsyncIOScheduler(timezone=tz)
+    sched.add_job(
+        enqueue_league_sync_all,
+        IntervalTrigger(minutes=10),
+        id="league_sync_all",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_cookie_health,
+        CronTrigger(hour=6, minute=0),
+        id="cookie_health",
+        replace_existing=True,
+    )
+    return sched
