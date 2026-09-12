@@ -120,6 +120,16 @@ def secrets_set_espn(
     console.print(f"[green]stored cookies for account {account!r}[/green]")
 
 
+@secrets_app.command("show")
+def secrets_show(name: str) -> None:
+    """Print one secret's value. Deliberate: use only in a private shell, never in chat."""
+    with session_scope() as session:
+        value = get_secret(session, _vault(), name)
+    if value is None:
+        raise typer.BadParameter(f"no secret named {name!r}")
+    typer.echo(value)
+
+
 @secrets_app.command("list")
 def secrets_list() -> None:
     with session_scope() as session:
