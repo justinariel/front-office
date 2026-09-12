@@ -41,11 +41,13 @@ teams_app = typer.Typer(no_args_is_help=True, help="Teams and league validation"
 db_app = typer.Typer(no_args_is_help=True, help="Database migrations")
 discord_app = typer.Typer(no_args_is_help=True, help="Discord setup")
 capture_app = typer.Typer(no_args_is_help=True, help="ESPN write-request captures")
+playbook_app = typer.Typer(no_args_is_help=True, help="Playbooks")
 app.add_typer(secrets_app, name="secrets")
 app.add_typer(teams_app, name="teams")
 app.add_typer(db_app, name="db")
 app.add_typer(discord_app, name="discord")
 app.add_typer(capture_app, name="capture")
+app.add_typer(playbook_app, name="playbook")
 console = Console()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -450,6 +452,33 @@ def spike(
             post_webhook(url, f"Gate spike on {team}: {report.get('outcome')} (report {path.name})")
     if report.get("outcome") not in ("dry_run", "roundtrip_verified"):
         raise typer.Exit(code=1)
+
+
+@playbook_app.command("draft")
+def playbook_draft(
+    team: str = typer.Option(..., help="team slug"),
+    post: bool = typer.Option(True, help="post the draft to the team's Discord channel"),
+) -> None:
+    """Have the GM draft the owner-specific playbook sections from the latest snapshot."""
+    from front_office.agents.gm import draft_playbook, render_playbook, write_proposed
+    from front_office.chat.surface import post_chunks
+
+    draft, report_id, ctx = draft_playbook(team)
+    text = render_playbook(ctx["team"]["name"], draft, report_id)
+    path = write_proposed(team, text)
+    console.print(text)
+    console.print(f"[green]written {path.relative_to(REPO_ROOT)} (GM report {report_id})[/green]")
+    if post:
+        with session_scope() as session:
+            url = get_secret(session, _vault(), f"discord:webhook:team-{team}")
+        if not url:
+            raise typer.BadParameter("no webhook for that team channel; run `fo discord setup`")
+        post_chunks(
+            url,
+            text + "\nReply here with approve, or with edits. Approval buttons arrive with M1.",
+            role="gm",
+        )
+        console.print("[green]posted to Discord[/green]")
 
 
 @app.command()

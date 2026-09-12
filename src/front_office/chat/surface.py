@@ -24,3 +24,21 @@ def post_webhook(
     r = httpx.post(url, json=body, timeout=15)
     if r.status_code >= 300:
         raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:200]}")
+
+
+def post_chunks(url: str, text: str, *, role: str = "ops", limit: int = 1900) -> int:
+    """Post long Markdown as several messages, splitting on blank lines."""
+    chunks: list[str] = []
+    current = ""
+    for para in text.split("\n\n"):
+        candidate = (current + "\n\n" + para) if current else para
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = para
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    for chunk in chunks:
+        post_webhook(url, chunk, role=role)
+    return len(chunks)
