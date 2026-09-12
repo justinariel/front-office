@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,7 @@ from front_office.db.session import session_scope
 from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -87,7 +89,7 @@ def run_recorded(
     t0 = time.monotonic()
     result = agent.run_sync(prompt, model_settings=model_settings)
     latency_ms = int((time.monotonic() - t0) * 1000)
-    usage = result.usage()
+    usage = result.usage() if callable(result.usage) else result.usage
     itok = int(getattr(usage, "input_tokens", 0) or 0)
     otok = int(getattr(usage, "output_tokens", 0) or 0)
     cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
