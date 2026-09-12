@@ -98,7 +98,10 @@ def describe(w: dict[str, Any]) -> str:
         items = body.get("items")
         if isinstance(items, list):
             body_desc += f"; {len(items)} item(s): " + ", ".join(
-                f"{it.get('type')}({it.get('playerId')}: {it.get('fromLineupSlotId')}->{it.get('toLineupSlotId')})"
+                (
+                    f"{it.get('type')}({it.get('playerId')}: "
+                    f"{it.get('fromLineupSlotId')}->{it.get('toLineupSlotId')})"
+                )
                 if isinstance(it, dict)
                 else str(it)
                 for it in items

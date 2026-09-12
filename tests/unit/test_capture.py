@@ -10,7 +10,8 @@ HAR = {
                 "time": 120,
                 "request": {
                     "method": "GET",
-                    "url": "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/2026/segments/0/leagues/1?view=mTeam",
+                    "url": "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/2026"
+                    "/segments/0/leagues/1?view=mTeam",
                     "headers": [
                         {
                             "name": "Cookie",
@@ -25,7 +26,8 @@ HAR = {
                 "time": 300,
                 "request": {
                     "method": "POST",
-                    "url": "https://lm-api-writes.fantasy.espn.com/apis/v3/games/ffl/seasons/2026/segments/0/leagues/1/transactions/",
+                    "url": "https://lm-api-writes.fantasy.espn.com/apis/v3/games/ffl/seasons/2026"
+                    "/segments/0/leagues/1/transactions/",
                     "headers": [
                         {
                             "name": "Cookie",
