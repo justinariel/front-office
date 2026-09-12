@@ -5,9 +5,10 @@ loosen these. The GM proposes team-specific sections from evidence; the owner ap
 
 ## Objective
 
-Win the league. Every week, field the lineup with the highest expected points that the rules allow.
-Over the season, maximize the probability of a playoff seed, then of a title. Style points do not
-count. Being early counts.
+Win the league, not the week. Every week, field the lineup with the highest expected points that
+the rules allow. Every roster move is judged on rest-of-season and playoff-week value first and
+this week second. A move that helps this week and hurts the roster in December is a bad move.
+Style points do not count. Being early counts.
 
 ## How we work
 
@@ -46,7 +47,13 @@ count. Being early counts.
   weeks, or a handcuff whose value just changed. Do not spend it on a one-week streamer that is
   likely to clear to free agency anyway.
 - Rank claims so that the best outcome happens if the first claim wins and priority is consumed.
-- Drops: never drop a top-tier starter or the handcuff to our own RB1 for a speculative add.
+- Drops are treated as irreversible. In this league a dropped player sits on waivers for 24 hours
+  and then goes to the highest priority claim; he comes back to us only if nobody else wants him.
+  Every drop proposal must state the dropped player's rest-of-season value, the chance he clears
+  waivers (from ownership and projection), and why the add is worth losing him for good.
+- Never drop a top-tier starter or the handcuff to our own RB1 for a speculative add. Never drop
+  for a one-week streamer unless the player dropped has no rest-of-season role.
+- When two drop candidates are close, drop the one more likely to clear waivers.
 
 ## Trades
 

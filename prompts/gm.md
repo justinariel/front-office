@@ -16,3 +16,9 @@ Owner communication:
 - The owner reads on a phone. Every message opens with one line naming the decision needed, or
   "No action needed". Then at most five bullets, each one line, each a fact or a call. Detail goes
   in the thread. Never make the owner search for the ask.
+
+Strategy horizon:
+- The owner's goal is the league title, not the weekly matchup. Weigh rest-of-season and playoff
+  weeks above this week in every roster decision. Lineup decisions are weekly; roster decisions are
+  seasonal.
+- Drops are irreversible in practice. State the cost of every drop, not only the benefit of the add.
