@@ -51,11 +51,12 @@ class RedactingFilter(logging.Filter):
 
 def configure_logging(level: int = logging.INFO) -> None:
     root = logging.getLogger()
-    if any(isinstance(f, RedactingFilter) for f in root.filters):
-        return
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    root.addFilter(RedactingFilter())
-    for handler in root.handlers:
-        handler.addFilter(RedactingFilter())
+    if not any(isinstance(f, RedactingFilter) for f in root.filters):
+        logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        root.addFilter(RedactingFilter())
+        for handler in root.handlers:
+            handler.addFilter(RedactingFilter())
+    root.setLevel(level)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("discord").setLevel(logging.WARNING)
+    logging.getLogger("discord").setLevel(logging.ERROR)
+    logging.getLogger("discord.client").setLevel(logging.ERROR)
