@@ -436,7 +436,7 @@ Each entry: what we decided, what else we considered, why, and when to revisit. 
 
 **D22. Prompt caching.** *Revised in v1.1.* The shared prefix is only the role instructions and tools; team blocks are team-specific; there is no cross-day reuse for daily jobs. Caching is applied where a second call inside the window is expected, and both reads and writes are logged. Verify with `model_calls`; zero reads within a thread means a silent invalidator.
 
-**D23. Models: Opus 5 and Sonnet 5 on the Anthropic side, Luna and Sol on the OpenAI side; no top-tier model yet.** Revisit when the eval says a role is quality-limited.
+**D23. Models.** *Revised 2026-09-13 by the owner ("smartest possible").* Personnel Director and Head Coach run on Claude Fable 5.1 ($10/$50), the highest-judgment and least time-critical work. The GM in chat stays on Opus 5 for reply speed. The Reviewer stays on GPT-5.6 Sol so the second opinion is a different family. Triage on Luna, briefing on Sonnet 5. Verified 2026-09-13 that Fable 5.1 works with the harness's structured outputs in both tool and native modes.
 
 **D24. Per-account write serialization and rate limits.** Independent locks, cookie health, and caps per account. No revisit condition.
 

@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # USD per million tokens (input, output), published 2026-09-12. Cache rates handled as input.
 PRICES: dict[str, tuple[float, float]] = {
+    "claude-fable-5-1": (10.0, 50.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-haiku-4-5": (1.0, 5.0),
@@ -32,9 +33,9 @@ PRICES: dict[str, tuple[float, float]] = {
 }
 
 ROLE_MODELS: dict[str, str] = {
-    "gm": "anthropic:claude-opus-5",
-    "personnel": "anthropic:claude-opus-5",
-    "head_coach": "anthropic:claude-sonnet-5",
+    "gm": "anthropic:claude-opus-5",  # chat stays fast
+    "personnel": "anthropic:claude-fable-5-1",  # highest-judgment, not time-critical
+    "head_coach": "anthropic:claude-fable-5-1",  # lineup cards; the fast card itself is code
     "scout_briefing": "anthropic:claude-sonnet-5",
     "scout_triage": "openai:gpt-5.6-luna",
     "reviewer": "openai:gpt-5.6-sol",
