@@ -121,6 +121,12 @@ def execute(payload: dict[str, Any]) -> dict[str, Any]:
     return run_execution(int(payload["execution_id"]), payload["_job_token"])
 
 
+def waiver_result_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.execution.executor import waiver_result
+
+    return waiver_result(int(payload["execution_id"]))
+
+
 def reconcile_job(payload: dict[str, Any]) -> dict[str, Any]:
     from front_office.execution.executor import reconcile
 
@@ -168,4 +174,5 @@ HANDLERS = {
     "lineup_proposal": lineup_proposal,
     "execute": execute,
     "reconcile": reconcile_job,
+    "waiver_result": waiver_result_job,
 }

@@ -80,11 +80,7 @@ def propose_add_drop(
     fa = find_free_agent(reads, league_id, period, add_name)
     if fa is None:
         return {"ok": False, "reason": f"{add_name} is not in the free-agent pool"}
-    if fa.get("status") == "WAIVERS":
-        return {
-            "ok": False,
-            "reason": f"{fa['player']['fullName']} is on waivers; waiver claims cannot execute yet",
-        }
+    kind = "waiver" if fa.get("status") == "WAIVERS" else "add_drop"
     add_id = int(fa["player"]["id"])
     add_wk, add_ssn = _proj(fa["player"], season, period)
     add_owned = (fa["player"].get("ownership") or {}).get("percentOwned")
@@ -125,8 +121,9 @@ def propose_add_drop(
         items.append({"type": "DROP", "player_id": drop.player_id, "name": drop.name})
     expires_at = datetime.now(UTC) + timedelta(hours=24)
     gain = round((add_ssn or 0) - (drop_ssn or 0), 1)
+    verb = "Claim" if kind == "waiver" else "Add"
     headline = (
-        f"Add {fa['player']['fullName']}"
+        f"{verb} {fa['player']['fullName']}"
         + (f", drop {drop.name}" if drop else "")
         + f" ({'+' if gain >= 0 else ''}{gain} season)"
     )
@@ -142,6 +139,10 @@ def propose_add_drop(
         f"• {fa['player']['fullName']}: {add_ssn or 0:.0f} season, {add_wk or 0:.1f} this week, "
         f"{add_owned or 0:.0f}% owned, status {fa['player'].get('injuryStatus')}."
     )
+    if kind == "waiver":
+        lines.append(
+            "• On waivers: the claim processes at the league's next waiver run, by priority."
+        )
     lines.append("Expires in 24h. Detail in the thread.")
     card = "\n".join(lines)
     detail = "\n".join(
@@ -156,7 +157,7 @@ def propose_add_drop(
         proposal, outcome = create_or_supersede(
             session,
             team_id=team_id,
-            kind="add_drop",
+            kind=kind,
             scoring_period=period,
             items=items,
             reasoning=card,
@@ -197,6 +198,7 @@ def propose_add_drop(
             session.get(Proposal, proposal_id).discord_message_id = message_id
     return {
         "ok": True,
+        "kind": kind,
         "proposal_id": proposal_id,
         "version": version,
         "outcome": outcome,

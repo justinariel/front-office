@@ -111,6 +111,24 @@ class FakeWrites:
             )
         return WriteResult(200, {"status": "EXECUTED", "id": "tx"}, True, "tx")
 
+    def waiver_claim(self, league_id, team_id, period, add_id, drop_id, bid=None):
+        FakeWrites.calls += 1
+        FakeReads.payload.setdefault("transactions", []).append(
+            {
+                "id": "claim-1",
+                "type": "WAIVER",
+                "status": "PENDING",
+                "teamId": 1,
+                "items": [
+                    {"type": "ADD", "playerId": add_id},
+                    {"type": "DROP", "playerId": drop_id},
+                ],
+            }
+        )
+        return WriteResult(
+            200, {"status": "PENDING", "id": "claim-1"}, False, "claim-1", pending=True
+        )
+
     def lineup(self, league_id, team_id, period, moves):
         FakeWrites.calls += 1
         if FakeWrites.behavior == "timeout":
@@ -308,4 +326,44 @@ def test_add_drop_refused_when_target_is_on_waivers(world):
     )
     out = executor.run_execution(ex_id, "tok-1")
     assert out["failed"] == "state_changed" and FakeWrites.calls == 0
+    FakeReads.pool.clear()
+
+
+def test_waiver_claim_goes_pending_then_wins(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:waiver", "live")
+    FakeReads.pool[7777] = "WAIVERS"
+    ex_id = _approved_execution(
+        world,
+        items=[{"type": "ADD", "player_id": 7777}, {"type": "DROP", "player_id": B}],
+        kind="waiver",
+    )
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"pending": True, "claim_id": "claim-1"} and _state(ex_id)[0] == "pending_waiver"
+    with session_scope() as s:
+        assert s.query(Job).filter(Job.kind == "waiver_result").count() == 1
+    # the league processes the claim: transaction executed and the player lands on our roster
+    tx = FakeReads.payload["transactions"][0]
+    tx["status"] = "EXECUTED"
+    _apply([executor.LineupMove(B, 20, 20)])
+    team = next(t for t in FakeReads.payload["teams"] if t["id"] == 1)
+    team["roster"]["entries"] = [e for e in team["roster"]["entries"] if e["playerId"] != B]
+    team["roster"]["entries"].append(
+        {
+            "playerId": 7777,
+            "lineupSlotId": 20,
+            "playerPoolEntry": {
+                "player": {
+                    "id": 7777,
+                    "fullName": "Claimed Guy",
+                    "defaultPositionId": 2,
+                    "proTeamId": 1,
+                    "injuryStatus": "ACTIVE",
+                    "eligibleSlots": [2, 23, 20],
+                }
+            },
+        }
+    )
+    assert executor.waiver_result(ex_id) == {"won": True}
+    assert _state(ex_id)[0] == "verified"
     FakeReads.pool.clear()

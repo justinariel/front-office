@@ -56,6 +56,7 @@ class WriteResult:
     body: Any
     executed: bool
     transaction_id: str | None
+    pending: bool = False
 
 
 def lineup_request_body(
@@ -97,6 +98,21 @@ def add_drop_request_body(
         "executionType": "EXECUTE",
         "items": items,
     }
+
+
+def waiver_request_body(
+    team_id: int,
+    scoring_period: int,
+    member_id: str,
+    add_id: int,
+    drop_id: int | None,
+    bid: int | None,
+) -> dict[str, Any]:
+    """WAIVER transaction as captured 2026-09-13 (priority league: bidAmount null)."""
+    body = add_drop_request_body(team_id, scoring_period, member_id, add_id, drop_id)
+    body["type"] = "WAIVER"
+    body["bidAmount"] = bid
+    return body
 
 
 def refusal_messages(body: Any) -> list[str]:
@@ -143,6 +159,18 @@ class EspnWriteClient:
         body = add_drop_request_body(team_id, scoring_period, self.member_id, add_id, drop_id)
         return self._send(league_id, body)
 
+    def waiver_claim(
+        self,
+        league_id: int,
+        team_id: int,
+        scoring_period: int,
+        add_id: int,
+        drop_id: int | None,
+        bid: int | None = None,
+    ) -> WriteResult:
+        body = waiver_request_body(team_id, scoring_period, self.member_id, add_id, drop_id, bid)
+        return self._send(league_id, body)
+
     def _send(self, league_id: int, body: dict[str, Any]) -> WriteResult:
         r = self.http.post(self.transactions_url(league_id), json=body, headers=HEADERS)
         try:
@@ -152,12 +180,11 @@ class EspnWriteClient:
         log.info("lineup write -> %s %s", r.status_code, redact(str(data))[:300])
         if r.status_code >= 500:
             raise EspnWriteError(f"ESPN writes host returned {r.status_code}")
-        executed = (
-            r.status_code == 200 and isinstance(data, dict) and data.get("status") == "EXECUTED"
-        )
+        status = data.get("status") if isinstance(data, dict) else None
         return WriteResult(
             status_code=r.status_code,
             body=sanitized(data) if isinstance(data, dict) else data,
-            executed=executed,
+            executed=r.status_code == 200 and status == "EXECUTED",
             transaction_id=data.get("id") if isinstance(data, dict) else None,
+            pending=r.status_code == 200 and status == "PENDING",
         )

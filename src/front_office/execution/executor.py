@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -26,6 +26,7 @@ from front_office.espn.writes import (
     lineup_request_body,
     refusal_messages,
     sanitized,
+    waiver_request_body,
 )
 from front_office.execution.guards import conflicting_execution, guard_reason
 from front_office.jobs.queue import URGENT, enqueue
@@ -95,8 +96,9 @@ def _check_add_drop(
     add_id: int | None,
     drop_id: int | None,
     before: bool,
+    add_status: str = "FREEAGENT",
 ) -> list[str]:
-    """Before: add is a free agent, drop is ours and unlocked. After: add is ours, drop is gone."""
+    """Before: add has the expected status, drop is ours and unlocked. After: add ours, drop gone."""
     roster = {p.player_id: p for p in roster_players(payload, espn_team_id)}
     problems: list[str] = []
     ids = [i for i in (add_id, drop_id) if i is not None]
@@ -108,7 +110,7 @@ def _check_add_drop(
         if before:
             if e is None:
                 problems.append(f"player {add_id} not found")
-            elif e.get("status") != "FREEAGENT":
+            elif e.get("status") != add_status:
                 problems.append(f"add {add_id} is {e.get('status')} (team {e.get('onTeamId')})")
         elif add_id not in roster:
             problems.append(f"add {add_id} is not on our roster after the move")
@@ -139,6 +141,29 @@ def _check_roster(
         elif want_from and p.lineup_locked:
             problems.append(f"{p.name} is locked")
     return problems
+
+
+def _pending_claim(
+    reads: EspnReadClient,
+    league_id: int,
+    espn_team_id: int,
+    add_id: int | None,
+    drop_id: int | None,
+) -> dict[str, Any] | None:
+    """The league's PENDING WAIVER transaction matching our items, if any."""
+    payload = reads.league(league_id, views=("mSettings", "mTransactions2"))
+    for tx in payload.get("transactions", []):
+        if tx.get("type") != "WAIVER" or tx.get("teamId") != espn_team_id:
+            continue
+        adds = {i["playerId"] for i in tx.get("items", []) if i.get("type") == "ADD"}
+        drops = {i["playerId"] for i in tx.get("items", []) if i.get("type") == "DROP"}
+        if add_id in adds and (drop_id is None or drop_id in drops):
+            return tx
+    return None
+
+
+def _bid(proposal: Proposal) -> int | None:
+    return next((i.get("bid") for i in proposal.items if i.get("type") == "ADD"), None)
 
 
 def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
@@ -215,7 +240,15 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             problems = _check_roster(payload, espn_team_id, moves, want_from=True)
         else:
             problems = _check_add_drop(
-                reads, payload, league_id, espn_team_id, period, add_id, drop_id, before=True
+                reads,
+                payload,
+                league_id,
+                espn_team_id,
+                period,
+                add_id,
+                drop_id,
+                before=True,
+                add_status="WAIVERS" if kind == "waiver" else "FREEAGENT",
             )
         if snap_settings and fresh_settings != snap_settings:
             problems.append("league settings changed since the proposal")
@@ -250,6 +283,10 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
         member = cookies["SWID"]
         if kind == "lineup":
             body = lineup_request_body(espn_team_id, period, member, moves)
+        elif kind == "waiver":
+            body = waiver_request_body(
+                espn_team_id, period, member, add_id, drop_id, _bid(proposal)
+            )
         else:
             body = add_drop_request_body(espn_team_id, period, member, add_id, drop_id)
         _set_state(
@@ -288,6 +325,10 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
         try:
             if kind == "lineup":
                 result = writes.lineup(league_id, espn_team_id, period, moves)
+            elif kind == "waiver":
+                result = writes.waiver_claim(
+                    league_id, espn_team_id, period, add_id, drop_id, _bid(proposal)
+                )
             else:
                 result = writes.add_drop(league_id, espn_team_id, period, add_id, drop_id)
         except (httpx.TimeoutException, httpx.TransportError, EspnWriteError) as e:
@@ -318,9 +359,14 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
 
         time.sleep(2)
         after = reads.league(league_id)
+        claim = None
         if kind == "lineup":
             problems = _check_roster(after, espn_team_id, moves, want_from=False)
             still_before = not _check_roster(after, espn_team_id, moves, want_from=True)
+        elif kind == "waiver":
+            claim = _pending_claim(reads, league_id, espn_team_id, add_id, drop_id)
+            problems = [] if claim else ["no pending claim found on the league's books"]
+            still_before = not claim
         else:
             problems = _check_add_drop(
                 reads, after, league_id, espn_team_id, period, add_id, drop_id, before=False
@@ -338,6 +384,32 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                 if isinstance(result.body, dict)
                 else None,
             }
+        if kind == "waiver" and result.pending and claim:
+            _set_state(
+                execution_id,
+                job_token,
+                state="pending_waiver",
+                readback={**readback, "claim_id": claim.get("id")},
+            )
+            with session_scope() as session:
+                p = session.get(Proposal, proposal_id)
+                p.status = "pending"
+                _card(
+                    session.get(Team, team_db_id),
+                    p,
+                    "⏳ Claim submitted. It processes at the league's next waiver run; "
+                    "I'll update this card with the result.",
+                )
+                enqueue(
+                    session,
+                    "waiver_result",
+                    {"execution_id": execution_id},
+                    idempotency_key=f"waiver_result:{execution_id}:0",
+                    priority=URGENT,
+                    run_at=datetime.now(UTC) + timedelta(minutes=30),
+                    max_attempts=1,
+                )
+            return {"pending": True, "claim_id": claim.get("id")}
         if result.executed and not problems:
             _set_state(
                 execution_id,
@@ -421,6 +493,9 @@ def reconcile(execution_id: int) -> dict[str, Any]:
         if kind == "lineup":
             applied = not _check_roster(payload, espn_team_id, moves, want_from=False)
             not_applied = not _check_roster(payload, espn_team_id, moves, want_from=True)
+        elif kind == "waiver":
+            claim = _pending_claim(reads, league_id, espn_team_id, add_id, drop_id)
+            applied, not_applied = bool(claim), not claim
         else:
             args = (reads, payload, league_id, espn_team_id, period, add_id, drop_id)
             applied = not _check_add_drop(*args, before=False)
@@ -437,7 +512,19 @@ def reconcile(execution_id: int) -> dict[str, Any]:
             "verdicts": verdicts,
             "at": datetime.now(UTC).isoformat(),
         }
-        if verdict == "applied":
+        if verdict == "applied" and kind == "waiver":
+            ex.state, p.status = "pending_waiver", "pending"
+            _card(t, p, "⏳ Claim is on the league's books (confirmed by reconciliation).")
+            enqueue(
+                session,
+                "waiver_result",
+                {"execution_id": execution_id},
+                idempotency_key=f"waiver_result:{execution_id}:0",
+                priority=URGENT,
+                run_at=datetime.now(UTC) + timedelta(minutes=30),
+                max_attempts=1,
+            )
+        elif verdict == "applied":
             ex.state, ex.finished_at, p.status = "verified", datetime.now(UTC), "executed"
             _card(t, p, "✅ Executed and verified on ESPN (confirmed by reconciliation).")
         elif verdict == "not_applied":
@@ -463,3 +550,62 @@ def reconcile(execution_id: int) -> dict[str, Any]:
                 "check ESPN by hand. Conflicting moves stay blocked."
             )
     return {"verdict": verdict}
+
+
+def waiver_result(execution_id: int) -> dict[str, Any]:
+    """Follow a pending claim until the league processes it: won (on our roster) or lost."""
+    settings = get_settings()
+    vault = Vault(settings.secret_key)
+    with session_scope() as session:
+        ex, proposal, team, account = _load(session, execution_id)
+        if ex.state != "pending_waiver":
+            return {"skipped": ex.state}
+        cookies = espn_cookies(session, vault, account.name)
+        league_id, espn_team_id = team.league_id, team.espn_team_id
+        add_id, drop_id = _add_drop_ids(proposal)
+        claim_id = (ex.readback or {}).get("claim_id")
+        team_db_id, proposal_id = team.id, proposal.id
+        attempts = int((ex.reconciliation or {}).get("result_checks", 0)) + 1
+    reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+    payload = reads.league(league_id, views=("mSettings", "mTransactions2", "mTeam", "mRoster"))
+    roster = {p.player_id for p in roster_players(payload, espn_team_id)}
+    tx = next((t for t in payload.get("transactions", []) if t.get("id") == claim_id), None)
+    status = tx.get("status") if tx else None
+    with session_scope() as session:
+        ex = session.get(Execution, execution_id)
+        p = session.get(Proposal, proposal_id)
+        t = session.get(Team, team_db_id)
+        ex.reconciliation = {
+            **(ex.reconciliation or {}),
+            "result_checks": attempts,
+            "last_status": status,
+        }
+        if status == "EXECUTED" or (add_id in roster and status != "PENDING"):
+            ex.state, ex.finished_at, p.status = "verified", datetime.now(UTC), "executed"
+            _card(t, p, "✅ Claim won. The player is on our roster.")
+            enqueue(
+                session,
+                "lineup_proposal",
+                {"slug": t.slug, "scheduled": False},
+                idempotency_key=f"lineup_proposal:{t.slug}:after-waiver-{execution_id}",
+                priority=URGENT,
+            )
+            return {"won": True}
+        if status in ("PENDING", None) and attempts < 96 and add_id not in roster:
+            enqueue(
+                session,
+                "waiver_result",
+                {"execution_id": execution_id},
+                idempotency_key=f"waiver_result:{execution_id}:{attempts}",
+                priority=URGENT,
+                run_at=datetime.now(UTC) + timedelta(minutes=30),
+                max_attempts=1,
+            )
+            return {"pending": True, "checks": attempts}
+        ex.state, ex.finished_at, p.status = "waiver_lost", datetime.now(UTC), "lost"
+        _card(
+            t,
+            p,
+            f"Claim did not go through ({status or 'no longer pending'}). Nothing else changed.",
+        )
+        return {"won": False, "status": status}

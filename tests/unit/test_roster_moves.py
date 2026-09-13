@@ -49,3 +49,25 @@ def test_terms_hash_distinguishes_item_types():
     a = terms_hash(1, 1, [{"type": "ADD", "player_id": 5}], 1, exp)
     b = terms_hash(1, 1, [{"type": "DROP", "player_id": 5}], 1, exp)
     assert a != b
+
+
+def test_waiver_body_matches_capture():
+    from front_office.espn.writes import waiver_request_body
+
+    body = waiver_request_body(8, 1, "{S}", 4697815, 4870795, None)
+    assert body["type"] == "WAIVER" and body["bidAmount"] is None
+    assert [i["type"] for i in body["items"]] == ["ADD", "DROP"]
+
+
+def test_client_waiver_pending():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["type"] == "WAIVER"
+        return httpx.Response(200, json={"status": "PENDING", "id": "claim-1"})
+
+    c = EspnWriteClient(
+        2026,
+        {"espn_s2": "s", "SWID": "{S}"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    res = c.waiver_claim(1, 8, 1, 4697815, 4870795)
+    assert res.pending and not res.executed and res.transaction_id == "claim-1"
