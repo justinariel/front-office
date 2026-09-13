@@ -75,4 +75,19 @@ def build_scheduler() -> AsyncIOScheduler:
         id="cookie_health",
         replace_existing=True,
     )
+    sched.add_job(
+        enqueue_news_ingest, IntervalTrigger(hours=1), id="news_ingest", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_lineup_proposals,
+        CronTrigger(day_of_week="thu", hour=9, minute=0),
+        id="lineup_thu",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_lineup_proposals,
+        CronTrigger(day_of_week="sun", hour=8, minute=0),
+        id="lineup_sun",
+        replace_existing=True,
+    )
     return sched
