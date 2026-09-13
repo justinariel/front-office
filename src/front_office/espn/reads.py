@@ -72,6 +72,37 @@ class EspnReadClient:
             raise EspnError("unexpected ESPN response shape (no settings)")
         return data
 
+    def free_agents(
+        self,
+        league_id: int,
+        scoring_period: int,
+        slot_ids: list[int] | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Free agents and waiver-pending players, most owned first (the kona_player_info view)."""
+        import json
+
+        players: dict[str, Any] = {
+            "filterStatus": {"value": ["FREEAGENT", "WAIVERS"]},
+            "limit": limit,
+            "sortPercOwned": {"sortPriority": 1, "sortAsc": False},
+        }
+        if slot_ids:
+            players["filterSlotIds"] = {"value": slot_ids}
+        r = self.http.get(
+            self.league_url(league_id),
+            params=[("view", "kona_player_info"), ("scoringPeriodId", str(scoring_period))],
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "X-Fantasy-Filter": json.dumps({"players": players}),
+            },
+        )
+        if r.status_code in (401, 403):
+            raise CookieError(f"ESPN returned {r.status_code} for free agents")
+        r.raise_for_status()
+        return r.json().get("players", [])
+
     def probe(self, league_id: int) -> dict[str, Any]:
         """Cheapest authenticated read: settings only."""
         return self.league(league_id, views=("mSettings",))

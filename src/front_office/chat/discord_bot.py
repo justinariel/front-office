@@ -199,3 +199,17 @@ async def rotate_webhook(bot: FrontOfficeBot, channel_id: int, vault: Vault, nam
     with session_scope() as session:
         put_secret(session, vault, f"discord:webhook:{name}", hook.url)
     return hook.url
+
+
+def _chunks(text: str, limit: int = 1900) -> list[str]:
+    out, cur = [], ""
+    for para in text.split("\n\n"):
+        cand = (cur + "\n\n" + para) if cur else para
+        if len(cand) > limit and cur:
+            out.append(cur)
+            cur = para
+        else:
+            cur = cand
+    if cur:
+        out.append(cur)
+    return out or [text[:limit]]

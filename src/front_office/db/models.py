@@ -345,6 +345,18 @@ class Setting(Base):
     )
 
 
+class Conversation(Base):
+    """GM conversation memory, keyed by Discord channel or thread id."""
+
+    __tablename__ = "conversations"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    team_slug: Mapped[str | None] = mapped_column(String(100))
+    messages: Mapped[list[Any]] = mapped_column(JSONB, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class WatchdogAlert(Base):
     __tablename__ = "watchdog_alerts"
     key: Mapped[str] = mapped_column(String(100), primary_key=True)

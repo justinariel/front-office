@@ -1,0 +1,401 @@
+"""The GM in conversation: tools for facts, decisions in words, steering, and going live."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+from sqlalchemy import select
+
+from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt
+from front_office.agents.context import PRO_TEAMS, roster_context
+from front_office.db.models import (
+    Conversation,
+    EspnAccount,
+    LeagueSnapshot,
+    NewsItem,
+    Proposal,
+    Team,
+)
+from front_office.db.session import get_setting, session_scope, set_setting
+from front_office.espn.reads import EspnReadClient
+from front_office.espn.snapshot import POSITION_LABELS, acquisition, roster_slots, scoring_items
+from front_office.proposals.service import decide
+from front_office.secrets_store import Vault, espn_cookies
+from front_office.settings import get_settings
+
+log = logging.getLogger(__name__)
+
+MAX_HISTORY = 40
+
+
+@dataclass
+class Deps:
+    owner_id: int
+    team_slug: str | None
+    conversation_key: str
+
+
+def _latest_snapshot(session, team: Team) -> LeagueSnapshot:
+    return session.execute(
+        select(LeagueSnapshot)
+        .where(LeagueSnapshot.team_id == team.id)
+        .order_by(LeagueSnapshot.taken_at.desc())
+        .limit(1)
+    ).scalar_one()
+
+
+def _team(session, slug: str | None) -> Team:
+    if slug:
+        t = session.execute(select(Team).where(Team.slug == slug)).scalar_one_or_none()
+        if t:
+            return t
+    teams = (
+        session.execute(select(Team).where(Team.validated_at.is_not(None)).order_by(Team.id))
+        .scalars()
+        .all()
+    )
+    if len(teams) == 1:
+        return teams[0]
+    raise ValueError("say which team: " + ", ".join(t.slug for t in teams))
+
+
+def build_gm_agent() -> tuple[Agent, Any, str]:
+    instructions, prompt_hash = load_prompt("gm")
+    doctrine = (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
+    model, settings = build_model(ROLE_MODELS["gm"])
+    agent: Agent[Deps, str] = Agent(
+        model,
+        deps_type=Deps,
+        instructions=instructions
+        + "\n\nYou are in a live chat with the owner. Use tools for facts; never guess a roster, a "
+        "projection, or a status. Keep replies short: lead with the answer, then at most five "
+        "short lines. If the owner asks for a move, either create a card (propose_lineup) or, for "
+        "roster adds and drops, explain that those cards arrive with the Personnel Director and "
+        "note his wish in the playbook. If the owner approves or rejects a card in words, use "
+        "decide_card. If the owner steers ('never drop X', 'go live'), apply it with the tool and "
+        "confirm in one line.\n\nDOCTRINE:\n" + doctrine,
+    )
+
+    @agent.instructions
+    def situational(ctx: RunContext[Deps]) -> str:
+        now = datetime.now(UTC).astimezone()
+        team = ctx.deps.team_slug or "unspecified (ask, or use get_teams)"
+        return f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+
+    @agent.tool
+    def get_teams(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
+        """Our teams: slug, name, league, waiver priority."""
+        with session_scope() as s:
+            out = []
+            for t in s.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+                snap = _latest_snapshot(s, t)
+                me = next((x for x in snap.payload["teams"] if x["id"] == t.espn_team_id), {})
+                out.append(
+                    {
+                        "slug": t.slug,
+                        "name": t.team_name,
+                        "league": snap.payload["settings"].get("name"),
+                        "waiver_rank": me.get("waiverRank"),
+                        "record": me.get("record", {}).get("overall"),
+                    }
+                )
+            return out
+
+    @agent.tool
+    def get_roster(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
+        """Current roster with slots, this-week and season projections, status, ownership."""
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            snap = _latest_snapshot(s, t)
+            ctx_ = roster_context(snap.payload, t.espn_team_id)
+            ctx_["snapshot_taken_at"] = snap.taken_at.isoformat()
+            return ctx_
+
+    @agent.tool
+    def get_league_rules(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
+        """Roster slots, scoring, waiver settings, current week."""
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            snap = _latest_snapshot(s, t)
+            p = snap.payload
+            return {
+                "slots": roster_slots(p),
+                "scoring": [x for x in scoring_items(p) if not x["label"].startswith("stat-")],
+                "waivers": acquisition(p),
+                "week": p.get("scoringPeriodId"),
+                "teams": p["settings"].get("size"),
+            }
+
+    @agent.tool
+    def get_recent_news(
+        ctx: RunContext[Deps], query: str | None = None, hours: int = 48, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        """Triaged news from the last N hours. Optional query matches the headline or a player name."""  # noqa: E501
+        since = datetime.now(UTC) - timedelta(hours=hours)
+        with session_scope() as s:
+            rows = (
+                s.execute(
+                    select(NewsItem)
+                    .where(NewsItem.fetched_at >= since)
+                    .order_by(NewsItem.published_at.desc().nullslast())
+                )
+                .scalars()
+                .all()
+            )
+            out = []
+            for r in rows:
+                v = (r.triage or {}).get("verdict") or {}
+                if (
+                    query
+                    and query.lower() not in r.headline.lower()
+                    and query.lower() not in (r.body or "").lower()
+                ):
+                    continue
+                if v.get("severity") == "none":
+                    continue
+                out.append(
+                    {
+                        "published": r.published_at.isoformat() if r.published_at else None,
+                        "source": r.source,
+                        "headline": r.headline,
+                        "summary": v.get("summary"),
+                        "severity": v.get("severity"),
+                        "opportunity_for": v.get("opportunity_for"),
+                    }
+                )
+                if len(out) >= limit:
+                    break
+            return out
+
+    @agent.tool
+    def get_free_agents(
+        ctx: RunContext[Deps], position: str, team_slug: str | None = None, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        """Available players at a position (QB, RB, WR, TE, K, DST): projections, ownership, status."""  # noqa: E501
+        slot = {"QB": 0, "RB": 2, "WR": 4, "TE": 6, "K": 17, "DST": 16, "D/ST": 16}.get(
+            position.upper()
+        )
+        settings = get_settings()
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            acct = s.get(EspnAccount, t.account_id)
+            cookies = espn_cookies(s, Vault(settings.secret_key), acct.name)
+            snap = _latest_snapshot(s, t)
+            period = int(snap.payload["scoringPeriodId"])
+            season = int(snap.payload["seasonId"])
+            league_id = t.league_id
+        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+        rows = reads.free_agents(
+            league_id, period, [slot] if slot is not None else None, limit=limit
+        )
+        out = []
+        for e in rows:
+            q = e["player"]
+            own = q.get("ownership", {}) or {}
+            wk = next(
+                (
+                    x.get("appliedTotal")
+                    for x in q.get("stats", [])
+                    if x.get("statSourceId") == 1
+                    and x.get("statSplitTypeId") == 1
+                    and x.get("scoringPeriodId") == period
+                ),
+                None,
+            )
+            ssn = next(
+                (
+                    x.get("appliedTotal")
+                    for x in q.get("stats", [])
+                    if x.get("statSourceId") == 1
+                    and x.get("statSplitTypeId") == 0
+                    and x.get("seasonId") == season
+                ),
+                None,
+            )
+            out.append(
+                {
+                    "name": q.get("fullName"),
+                    "position": POSITION_LABELS.get(q.get("defaultPositionId")),
+                    "nfl_team": PRO_TEAMS.get(q.get("proTeamId")),
+                    "status": e.get("status"),
+                    "injury": q.get("injuryStatus"),
+                    "proj_week": round(wk, 1) if isinstance(wk, int | float) else None,
+                    "proj_season": round(ssn, 1) if isinstance(ssn, int | float) else None,
+                    "pct_owned": own.get("percentOwned"),
+                    "outlook": (q.get("seasonOutlook") or "")[:240],
+                }
+            )
+        return out
+
+    @agent.tool
+    def get_playbook(ctx: RunContext[Deps], team_slug: str | None = None) -> str:
+        """The team's playbook plus any owner notes added in chat."""
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            notes = get_setting(s, f"playbook_notes:{t.slug}", [])
+            text = (REPO_ROOT / "playbook" / f"{t.slug}.md").read_text()
+        return (
+            text
+            + "\n\n## Owner notes from chat\n"
+            + ("\n".join(f"- {n}" for n in notes) or "- none")
+        )
+
+    @agent.tool
+    def add_owner_note(ctx: RunContext[Deps], note: str, team_slug: str | None = None) -> str:
+        """Record a standing instruction from the owner (steering). Applies to future proposals."""
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            notes = list(get_setting(s, f"playbook_notes:{t.slug}", []))
+            notes.append(f"{datetime.now(UTC):%Y-%m-%d}: {note.strip()}")
+            set_setting(s, f"playbook_notes:{t.slug}", notes)
+        return f"noted for {t.slug}"
+
+    @agent.tool
+    def list_open_cards(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
+        """Open proposals awaiting the owner's decision."""
+        with session_scope() as s:
+            rows = (
+                s.execute(
+                    select(Proposal).where(Proposal.status == "open").order_by(Proposal.id.desc())
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                {
+                    "proposal_id": p.id,
+                    "version": p.version,
+                    "team_id": p.team_id,
+                    "kind": p.kind,
+                    "summary": (p.reasoning or "").split("\n")[0],
+                    "expires_at": p.expires_at.isoformat(),
+                    "gain": float(p.expected_gain or 0),
+                }
+                for p in rows
+            ]
+
+    @agent.tool
+    def decide_card(ctx: RunContext[Deps], proposal_id: int, decision: str) -> str:
+        """Approve or reject an open card on the owner's behalf, exactly as the button would."""
+        if decision not in ("approve", "reject"):
+            return "decision must be approve or reject"
+        with session_scope() as s:
+            p = s.get(Proposal, proposal_id)
+            if not p:
+                return "no such card"
+            out = decide(
+                s,
+                proposal_id=proposal_id,
+                version=p.version,
+                decision=decision,
+                user_id=ctx.deps.owner_id,
+                owner_id=ctx.deps.owner_id,
+                message_id=None,
+            )
+            return f"{out.status}: {out.message}"
+
+    @agent.tool
+    def set_execution_mode(ctx: RunContext[Deps], category: str, mode: str) -> str:
+        """Go live or back to shadow for a category: lineup | add_drop | waiver."""
+        if category not in ("lineup", "add_drop", "waiver") or mode not in ("shadow", "live"):
+            return "category in lineup|add_drop|waiver, mode in shadow|live"
+        with session_scope() as s:
+            set_setting(s, f"execution_mode:{category}", mode)
+        return f"{category} execution is now {mode}"
+
+    @agent.tool
+    def propose_lineup(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
+        """Run the optimizer now and post a lineup card if a move is worth it."""
+        from front_office.proposals.lineup import propose_lineup as run
+
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            slug = t.slug
+        out = run(slug, scheduled=False, post=True)
+        out.pop("detail", None)
+        return out
+
+    @agent.tool
+    def get_status(ctx: RunContext[Deps]) -> dict[str, Any]:
+        """Execution modes, kill switch, and unsettled executions."""
+        from front_office.execution.commands import owner_command
+
+        return {"status": owner_command("!status")}
+
+    return agent, settings, prompt_hash
+
+
+_AGENT: tuple[Agent, Any, str] | None = None
+
+
+def gm_agent() -> tuple[Agent, Any, str]:
+    global _AGENT
+    if _AGENT is None:
+        _AGENT = build_gm_agent()
+    return _AGENT
+
+
+def chat(key: str, team_slug: str | None, text: str, owner_id: int) -> str:
+    agent, settings, prompt_hash = gm_agent()
+    with session_scope() as s:
+        conv = s.get(Conversation, key)
+        history = (
+            ModelMessagesTypeAdapter.validate_python(conv.messages)
+            if conv and conv.messages
+            else []
+        )
+        team_id = None
+        if team_slug:
+            t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
+            team_id = t.id if t else None
+    deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
+    result = agent.run_sync(text, deps=deps, message_history=history, model_settings=settings)
+    usage = result.usage() if callable(result.usage) else result.usage
+    from front_office.agents.base import cost_usd
+    from front_office.db.models import AgentReport, ModelCall
+
+    model_name = ROLE_MODELS["gm"].split(":", 1)[1]
+    itok, otok = (
+        int(getattr(usage, "input_tokens", 0) or 0),
+        int(getattr(usage, "output_tokens", 0) or 0),
+    )
+    cost = cost_usd(model_name, itok, otok)
+    messages = result.all_messages()
+    if len(messages) > MAX_HISTORY:
+        messages = messages[-MAX_HISTORY:]
+    with session_scope() as s:
+        conv = s.get(Conversation, key) or Conversation(key=key, team_slug=team_slug, messages=[])
+        conv.messages = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
+        conv.team_slug = team_slug
+        s.add(conv)
+        report = AgentReport(
+            team_id=team_id,
+            role="gm",
+            stage="chat",
+            provider="anthropic",
+            model=model_name,
+            prompt_hash=prompt_hash,
+            input_ref={"conversation": key},
+            output={"reply": result.output[:4000]},
+            usage={"input_tokens": itok, "output_tokens": otok},
+            cost_usd=cost,
+        )
+        s.add(report)
+        s.flush()
+        s.add(
+            ModelCall(
+                report_id=report.id,
+                provider="anthropic",
+                model=model_name,
+                input_tokens=itok,
+                output_tokens=otok,
+                cost_usd=cost,
+            )
+        )
+    return result.output
