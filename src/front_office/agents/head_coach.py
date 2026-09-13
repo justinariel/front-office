@@ -15,6 +15,7 @@ class LineupExplanation(BaseModel):
     headline: str = Field(description="one line, under 18 words: the change and the projected gain")
     bullets: list[str] = Field(max_length=4, description="each under 16 words")
     flags: list[str] = Field(default_factory=list, description="risks the numbers cannot see")
+    confidence: int = Field(default=60, ge=0, le=100, description="that this change is right")
 
 
 def explain(

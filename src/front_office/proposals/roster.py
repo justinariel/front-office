@@ -50,7 +50,12 @@ def find_free_agent(
 
 
 def propose_add_drop(
-    slug: str, add_name: str, drop_name: str | None, why: list[str]
+    slug: str,
+    add_name: str,
+    drop_name: str | None,
+    why: list[str],
+    staff_confidence: int | None = None,
+    review_it: bool = True,
 ) -> dict[str, Any]:
     """Validate the move against live data and post a decision card. Returns what happened."""
     settings = get_settings()
@@ -127,8 +132,59 @@ def propose_add_drop(
         + (f", drop {drop.name}" if drop else "")
         + f" ({'+' if gain >= 0 else ''}{gain} season)"
     )
+    confidence: dict[str, Any] = {"staff": staff_confidence}
+    if review_it:
+        try:
+            from front_office.agents.reviewer import review
+
+            verdict = review(
+                team_id=team_id,
+                kind=kind,
+                evidence={
+                    "roster": [
+                        {
+                            "name": p.name,
+                            "pos": p.position,
+                            "slot": p.slot,
+                            "proj_week": p.projection,
+                            "status": p.injury_status,
+                        }
+                        for p in players
+                    ],
+                    "add": {
+                        "name": fa["player"]["fullName"],
+                        "status": fa.get("status"),
+                        "proj_week": add_wk,
+                        "proj_season": add_ssn,
+                        "pct_owned": add_owned,
+                        "outlook": (fa["player"].get("seasonOutlook") or "")[:400],
+                    },
+                    "drop": {
+                        "name": drop.name,
+                        "proj_season": drop_ssn,
+                        "pct_owned": drop_owned,
+                        "recoverable": clears_waivers_likelihood(drop_owned),
+                    }
+                    if drop
+                    else None,
+                    "owner_notes": owner_notes,
+                },
+                options=[
+                    {"label": headline},
+                    {"label": "do nothing"},
+                ],
+                proposal={"headline": headline, "reasons": why[:3], "confidence": staff_confidence},
+            )
+            confidence["second_opinion"] = {
+                k: verdict[k]
+                for k in ("model", "verdict", "confidence", "one_line", "concerns", "better_option")
+            }
+        except Exception as e:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning("reviewer unavailable for roster card: %r", e)
     lines = [f"**Decision: {headline}**"]
-    for w in why[:3]:
+    for w in why[:2]:
         lines.append(f"• {w}")
     if drop:
         lines.append(
@@ -143,6 +199,12 @@ def propose_add_drop(
         lines.append(
             "• On waivers: the claim processes at the league's next waiver run, by priority."
         )
+    from front_office.analysis.confidence import confidence_line
+
+    lines.append("• " + confidence_line(confidence))
+    so = confidence.get("second_opinion") or {}
+    if so.get("verdict") == "dissent":
+        lines.append(f"• Reviewer dissents: {so.get('one_line')}")
     lines.append("Expires in 24h. Detail in the thread.")
     card = "\n".join(lines)
     detail = "\n".join(
@@ -172,6 +234,7 @@ def propose_add_drop(
             ],
             expires_at=expires_at,
             report_id=None,
+            confidence=confidence,
         )
         if outcome == "unchanged" and proposal.discord_message_id:
             return {"ok": True, "proposal_id": proposal.id, "outcome": "unchanged"}

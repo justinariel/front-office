@@ -39,6 +39,7 @@ def create_or_supersede(
     expires_at: datetime,
     report_id: int | None,
     origin: str = "agent",
+    confidence: dict[str, Any] | None = None,
 ) -> tuple[Proposal, str]:
     """Return (proposal, outcome) where outcome is 'unchanged', 'created', or 'superseded'."""
     existing = open_proposal(session, team_id, kind)
@@ -68,6 +69,7 @@ def create_or_supersede(
         report_id=report_id,
         terms_hash=terms_hash(team_id, scoring_period, items, version, expires_at),
         origin=origin,
+        confidence=confidence,
     )
     session.add(proposal)
     session.flush()

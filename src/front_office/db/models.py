@@ -181,6 +181,7 @@ class Proposal(Base):
     report_id: Mapped[int | None] = mapped_column(ForeignKey("agent_reports.id"))
     terms_hash: Mapped[str] = mapped_column(String(64))
     origin: Mapped[str] = mapped_column(String(20), default="agent")
+    confidence: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     discord_message_id: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = _now()
     __table_args__ = (UniqueConstraint("proposal_key", "version", name="uq_proposal_version"),)

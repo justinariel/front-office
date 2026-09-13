@@ -361,6 +361,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         add_name: str,
         drop_name: str | None,
         reasons: list[str],
+        confidence: int,
         team_slug: str | None = None,
     ) -> dict[str, Any]:
         """Post a one-decision add/drop card. Only after the owner asks for the move."""
@@ -369,9 +370,16 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug = t.slug
-        out = run(slug, add_name, drop_name, reasons[:3])
+        out = run(slug, add_name, drop_name, reasons[:3], staff_confidence=confidence)
         out.pop("card", None)
         return out
+
+    @agent.tool
+    def cross_check(ctx: RunContext[Deps], question: str, my_answer: str) -> dict[str, Any]:
+        """Independent second opinion from a different model family on a consequential answer."""
+        from front_office.agents.reviewer import cross_check as run
+
+        return run(question, my_answer)
 
     @agent.tool
     def get_status(ctx: RunContext[Deps]) -> dict[str, Any]:

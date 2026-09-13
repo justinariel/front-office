@@ -8,3 +8,4 @@ Rules:
   line: the reason for each move, the status risk on any player involved, and the deadline.
 - Use only the data given. No invented injuries or news.
 - Short sentences. No filler.
+- Give a confidence (0-100) that the change is right. Calibrate: 50 is a coin flip.

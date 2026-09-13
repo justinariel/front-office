@@ -10,9 +10,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from front_office.agents.head_coach import explain
+from front_office.agents.reviewer import review
+from front_office.analysis.confidence import confidence_line, lineup_odds
 from front_office.chat.cards import post_decision_card
 from front_office.chat.surface import post_message
-from front_office.db.models import EspnAccount, Proposal, Team
+from front_office.db.models import DecisionRecord, EspnAccount, Proposal, Team
 from front_office.db.session import session_scope
 from front_office.espn.reads import EspnReadClient
 from front_office.espn.scoreboard import kickoffs
@@ -35,7 +37,9 @@ def _fmt_pt(dt: datetime | None, tz: str) -> str:
     )
 
 
-def propose_lineup(slug: str, scheduled: bool = False, post: bool = True) -> dict[str, Any]:
+def propose_lineup(
+    slug: str, scheduled: bool = False, post: bool = True, review_it: bool = True
+) -> dict[str, Any]:
     settings = get_settings()
     vault = Vault(settings.secret_key)
     with session_scope() as session:
@@ -110,8 +114,63 @@ def propose_lineup(slug: str, scheduled: bool = False, post: bool = True) -> dic
     }
     explanation, report_id = explain(team_id, context)
 
+    confidence: dict[str, Any] = {
+        "staff": explanation.confidence,
+        "projection_odds": lineup_odds(result.gain, len(result.moves)),
+    }
+    if review_it:
+        try:
+            verdict = review(
+                team_id=team_id,
+                kind="lineup",
+                evidence={
+                    "players_involved": context["players_involved"],
+                    "current_lineup": [
+                        {
+                            "slot": SLOT_LABELS.get(p.slot, p.slot),
+                            "name": p.name,
+                            "proj": p.projection,
+                        }
+                        for p in players
+                        if p.slot not in (20, 21)
+                    ],
+                    "proposed_lineup": [
+                        {
+                            "slot": SLOT_LABELS.get(a.slot, a.slot),
+                            "name": a.player.name if a.player else None,
+                        }
+                        for a in result.assignments
+                    ],
+                    "gain": result.gain,
+                    "flags": result.flags,
+                },
+                options=[
+                    {
+                        "label": "proposed lineup",
+                        "moves": context["moves"],
+                        "projected": result.total_projected,
+                    },
+                    {"label": "keep current lineup", "projected": result.current_projected},
+                ],
+                proposal={
+                    "headline": explanation.headline,
+                    "bullets": explanation.bullets,
+                    "confidence": explanation.confidence,
+                },
+            )
+            confidence["second_opinion"] = {
+                k: verdict[k]
+                for k in ("model", "verdict", "confidence", "one_line", "concerns", "better_option")
+            }
+        except Exception as e:  # noqa: BLE001
+            log.warning("reviewer unavailable for lineup card: %r", e)
+
     card_lines = [f"**Decision: {explanation.headline}**"]
-    card_lines += [f"• {b}" for b in explanation.bullets[:4]]
+    card_lines += [f"• {b}" for b in explanation.bullets[:3]]
+    card_lines.append("• " + confidence_line(confidence))
+    so = confidence.get("second_opinion") or {}
+    if so.get("verdict") == "dissent":
+        card_lines.append(f"• Reviewer dissents: {so.get('one_line')}")
     card_lines.append(f"Expires {context['expires_pt']} PT. Detail in the thread.")
     card = "\n".join(card_lines)
     detail_lines = [f"Lineup change for {team_name}, week {period}", ""]
@@ -150,9 +209,40 @@ def propose_lineup(slug: str, scheduled: bool = False, post: bool = True) -> dic
             ],
             expires_at=expires_at,
             report_id=report_id,
+            confidence=confidence,
         )
         if outcome == "unchanged" and proposal.discord_message_id:
             return {"moves": len(result.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
+        session.add(
+            DecisionRecord(
+                team_id=team_id,
+                proposal_id=proposal.id,
+                snapshot_id=snapshot_id,
+                projection_ids=projection_ids,
+                news_ids=[],
+                feasible_set=[],
+                staff_choice={
+                    "lineup": {
+                        SLOT_LABELS.get(a.slot, a.slot): (a.player.player_id if a.player else None)
+                        for a in result.assignments
+                    }
+                },
+                unchanged_choice={
+                    "lineup": {p.player_id: p.slot for p in players if p.slot not in (20, 21)}
+                },
+                optimizer_choice={
+                    "lineup": {
+                        SLOT_LABELS.get(a.slot, a.slot): (a.player.player_id if a.player else None)
+                        for a in result.assignments
+                    }
+                },
+                expected_points={
+                    "staff": result.total_projected,
+                    "unchanged": result.current_projected,
+                    "optimizer": result.total_projected,
+                },
+            )
+        )
         proposal_id, version = proposal.id, proposal.version
         old_msg = None
         if outcome == "superseded" and proposal.supersedes_id:
