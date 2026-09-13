@@ -37,7 +37,7 @@ services:
     runtime: python
     region: ohio
     schedule: "*/2 * * * *"
-    buildCommand: pip install "httpx>=0.27" "psycopg[binary]>=3.2"
+    buildCommand: pip install "httpx>=0.27" "psycopg[binary]>=3.2" "cryptography>=43"
     startCommand: python watchdog/check.py
     envVars:
       - key: PYTHON_VERSION
@@ -46,7 +46,7 @@ services:
         fromDatabase:
           name: front-office-db
           property: connectionString
-      - key: FO_DISCORD_WEBHOOK_OPS
+      - key: FO_SECRET_KEY
         sync: false
 
 databases:

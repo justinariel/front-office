@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import httpx
 
@@ -29,9 +30,18 @@ def post_webhook(
     params: dict = {"wait": "true"}
     if thread_id:
         params["thread_id"] = str(thread_id)
-    r = httpx.post(url, json=body, params=params, timeout=15)
+    for attempt in range(4):
+        r = httpx.post(url, json=body, params=params, timeout=15)
+        if r.status_code == 429 and attempt < 3:
+            try:
+                wait = float(r.json().get("retry_after", 2))
+            except ValueError:
+                wait = 2.0 * (attempt + 1)
+            time.sleep(min(wait, 10))
+            continue
+        break
     if r.status_code >= 300:
-        raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:200]}")
+        raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:120]}")
     return int(r.json()["id"])
 
 

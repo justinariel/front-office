@@ -49,8 +49,8 @@ uv run fo db upgrade
    uv run fo discord setup
    ```
    This creates `#front-office`, `#alerts`, `#briefings`, `#ops`, and one `#team-<slug>` per validated team.
-   Webhook URLs are stored encrypted. The `#ops` webhook URL is also what the watchdog uses:
-   `uv run fo secrets list` shows the names; the value is needed once for Render (step 5).
+   Webhook URLs are stored encrypted. The watchdog reads the `#ops` webhook from the vault, so the
+   URL never needs to be displayed. If a webhook URL is ever exposed: `uv run fo discord rotate-webhook ops`.
 
 ## 4. Run locally
 
@@ -64,8 +64,8 @@ uv run fo sync        # take snapshots now
 
 1. New > Blueprint > pick the repo. Render reads `render.yaml` and creates the worker, the Postgres, and the cron.
 2. Set the `sync: false` environment variables in the dashboard: `FO_SECRET_KEY` (a new key from `fo keygen`,
-   different from local), `FO_DISCORD_BOT_TOKEN`, `FO_DISCORD_GUILD_ID`, `FO_DISCORD_OWNER_ID`,
-   and for the cron `FO_DISCORD_WEBHOOK_OPS`.
+   different from local), `FO_DISCORD_BOT_TOKEN`, `FO_DISCORD_GUILD_ID`, `FO_DISCORD_OWNER_ID`, the two model
+   API keys, and on the cron the same `FO_SECRET_KEY` as the worker.
 3. After the first deploy, open the worker's Shell tab and enter the cookies for each account:
    ```bash
    uv run fo secrets set-espn --account main

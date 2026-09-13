@@ -397,8 +397,30 @@ def discord_setup() -> None:
     asyncio.run(one_shot(settings, action))
     with session_scope() as session:
         url = get_secret(session, vault, "discord:webhook:ops")
-    post_webhook(url, f"Front Office online ({__version__}). Channels ready.")
-    console.print("[green]posted hello to #ops[/green]")
+    try:
+        post_webhook(url, f"Front Office online ({__version__}). Channels ready.")
+        console.print("[green]posted hello to #ops[/green]")
+    except RuntimeError as e:
+        console.print(f"[yellow]channels ready; hello not posted ({e})[/yellow]")
+
+
+@discord_app.command("rotate-webhook")
+def discord_rotate_webhook(channel: str) -> None:
+    """Replace a channel's webhook with a new one. Use after a webhook URL has been exposed."""
+    from front_office.chat.discord_bot import one_shot, rotate_webhook
+
+    settings = get_settings()
+    vault = _vault()
+    with session_scope() as session:
+        channel_id = get_setting(session, f"discord:channel:{channel}")
+    if not channel_id:
+        raise typer.BadParameter(f"channel {channel!r} not set up")
+
+    async def action(bot) -> None:
+        await rotate_webhook(bot, int(channel_id), vault, channel)
+
+    asyncio.run(one_shot(settings, action))
+    console.print(f"[green]rotated webhook for #{channel}; old URL is dead[/green]")
 
 
 @discord_app.command("purge")

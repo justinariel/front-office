@@ -137,3 +137,15 @@ async def webhook_message_ids(
         if m.webhook_id == hook_id:
             ids.append(m.id)
     return ids
+
+
+async def rotate_webhook(bot: FrontOfficeBot, channel_id: int, vault: Vault, name: str) -> str:
+    """Delete every webhook we own in a channel and create a fresh one. Invalidates leaked URLs."""
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    for hook in await channel.webhooks():
+        if hook.name == WEBHOOK_NAME:
+            await hook.delete(reason="rotated")
+    hook = await channel.create_webhook(name=WEBHOOK_NAME)
+    with session_scope() as session:
+        put_secret(session, vault, f"discord:webhook:{name}", hook.url)
+    return hook.url

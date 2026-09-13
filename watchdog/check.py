@@ -25,8 +25,34 @@ def db_url() -> str:
     return url.replace("postgresql+psycopg://", "postgresql://")
 
 
+_HOOK: str | None = None
+
+
+def webhook_url() -> str | None:
+    """Env var if set; otherwise decrypt discord:webhook:ops from the vault with FO_SECRET_KEY."""
+    global _HOOK
+    if _HOOK:
+        return _HOOK
+    _HOOK = os.environ.get("FO_DISCORD_WEBHOOK_OPS") or None
+    key = os.environ.get("FO_SECRET_KEY")
+    if not _HOOK and key:
+        try:
+            from cryptography.fernet import Fernet
+
+            with psycopg.connect(db_url(), connect_timeout=10) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "select value_enc from secrets where name = %s", ("discord:webhook:ops",)
+                )
+                row = cur.fetchone()
+            if row:
+                _HOOK = Fernet(key.encode()).decrypt(row[0].encode()).decode()
+        except Exception as e:  # noqa: BLE001
+            print(f"[vault webhook unavailable] {type(e).__name__}: {e}")
+    return _HOOK
+
+
 def post(content: str) -> None:
-    hook = os.environ.get("FO_DISCORD_WEBHOOK_OPS")
+    hook = webhook_url()
     if not hook:
         print(f"[no webhook] {content}")
         return
