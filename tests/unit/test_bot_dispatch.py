@@ -1,4 +1,4 @@
-"""The bot must hand owner messages to the GM. This test exists because a silent edit once didn't."""
+"""The bot must hand owner messages to the GM. A silent edit once left this unwired."""
 
 from __future__ import annotations
 
