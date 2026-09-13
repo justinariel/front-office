@@ -141,18 +141,12 @@ def latest_draft_report(slug: str) -> tuple[int, str, dict]:
 
 
 def render_card(slug: str, draft: PlaybookDraft) -> str:
-    """One card, one decision: confirm the untouchables. The rest is context in the thread."""
+    """No decision: the staff owns the playbook (D42). This is a one-line notice with a thread."""
     names = ", ".join(c.player for c in draft.untouchables)
-    lines = [
-        f"**Decision: are these untouchable? {names}**",
-        "Untouchable means the staff never proposes trading or dropping them.",
-        "Reply `yes` or `no`, or name who to add or remove.",
-        f"Context in the thread. File: `playbook/{slug}.proposed.md`",
-    ]
-    return "\n".join(lines)
+    return f"**No action needed.** Playbook adopted. Untouchable: {names}. Detail in the thread."
 
 
 def write_proposed(slug: str, text: str) -> Path:
-    path = REPO_ROOT / "playbook" / f"{slug}.proposed.md"
+    path = REPO_ROOT / "playbook" / f"{slug}.md"
     path.write_text(text)
     return path

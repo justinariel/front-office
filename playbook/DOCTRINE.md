@@ -71,8 +71,9 @@ Style points do not count. Being early counts.
 
 ## Owner-specific sections
 
-The GM drafts these for each team from the roster, the league, and the season, and the owner approves
-or edits them: untouchables, handcuff list, watchlist, and risk posture per slot.
+The GM decides these for each team from the roster, the league, and the season, and revises them as
+evidence changes: untouchables, handcuff list, watchlist, and risk posture per slot. The owner is not
+asked to approve playbooks. The owner approves moves.
 
 ## Owner communication
 

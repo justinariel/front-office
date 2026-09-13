@@ -470,6 +470,12 @@ Each entry: what we decided, what else we considered, why, and when to revisit. 
 
 **D40. Playbooks are agent-drafted and owner-approved.** Justin asked that the staff be methodical, precise, and winners, and that it determine what is needed rather than ask him to write preferences. A standing doctrine file sets the rules for every team; the GM proposes the team-specific sections as a playbook proposal that goes through the same approve or reject card as a move. Considered owner-written playbooks; rejected because the owner's time is better spent approving than authoring. Revisit if proposals show the doctrine is missing something only the owner knows.
 
+**D42. Playbooks are decided by the staff, not approved by the owner.** On 2026-09-12 the owner answered the first playbook card with "If you think so, do the assessment and answer." Playbook sections are the GM's call, revised with evidence; the owner's decisions are moves only. Cards exist for moves. Supersedes the approval step in D40.
+
+**D43. One card, one decision; all Discord posting through the bot API.** The owner's first two corrections: cards were too long, then bundled several decisions. Every card asks one yes-or-no. Webhook posts from Render hit Discord's edge rate limit (Cloudflare 429), so every post, thread, and delete goes through the bot's authenticated API; webhooks remain only as a local fallback.
+
+**D44. Gate spike passed 2026-09-12.** One captured lineup POST replayed on The Mambas: EXECUTED, readback verified, reversed, verified. The write path in section 11.5 is no longer a hypothesis for lineup changes. Cookie lifetime and recapture time remain hypotheses.
+
 **D41. This league: priority waivers, no FAAB, order resets weekly; both owner teams in one league.** Personnel reasons about when to spend priority, not how much to bid. The staff never proposes trades between the two owner teams and flags shared free-agent targets. Waiver processing runs on ESPN's schedule read from settings and verified against the site.
 
 **D39. Gate spike in M0; vertical slice as M1; hypotheses labeled.** The write path is the hardest dependency and the cheapest to test, so it is tested first, and the first milestone is one team from recommendation through verified execution with failure tests. The read-only organization follows. "An afternoon" for the spike and "as a byproduct" for other teams are estimates; each account and league is validated on its own. Revisit the order if the spike fails, in which case browser automation becomes the M1 subject.
