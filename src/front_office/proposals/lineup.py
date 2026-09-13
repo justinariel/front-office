@@ -38,7 +38,12 @@ def _fmt_pt(dt: datetime | None, tz: str) -> str:
 
 
 def propose_lineup(
-    slug: str, scheduled: bool = False, post: bool = True, review_it: bool = True
+    slug: str,
+    scheduled: bool = False,
+    post: bool = True,
+    review_it: bool = True,
+    fast: bool = False,
+    trigger: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     vault = Vault(settings.secret_key)
@@ -112,7 +117,25 @@ def propose_lineup(
         "flags": result.flags,
         "expires_pt": _fmt_pt(expires_at, settings.timezone),
     }
-    explanation, report_id = explain(team_id, context)
+    if fast:
+        from front_office.agents.head_coach import LineupExplanation
+
+        why = "; ".join(f"{c['name']} now {c['to']}" for c in (trigger or [])) or "status change"
+        explanation = LineupExplanation(
+            headline=f"{context['moves'][0]} (+{result.gain})"
+            if context["moves"]
+            else "Lineup change",
+            bullets=[
+                f"Trigger: {why}.",
+                f"Projected {result.current_projected} → {result.total_projected}.",
+            ],
+            flags=result.flags,
+            confidence=lineup_odds(result.gain, len(result.moves)),
+        )
+        report_id = None
+        review_it = False
+    else:
+        explanation, report_id = explain(team_id, context)
 
     confidence: dict[str, Any] = {
         "staff": explanation.confidence,
@@ -210,6 +233,7 @@ def propose_lineup(
             expires_at=expires_at,
             report_id=report_id,
             confidence=confidence,
+            origin="fast_path" if fast else "agent",
         )
         if outcome == "unchanged" and proposal.discord_message_id:
             return {"moves": len(result.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
@@ -263,8 +287,26 @@ def propose_lineup(
             role="head_coach",
             thread_name=f"Lineup week {period}: {team_name}",
         )
+        from front_office.chat.cards import LAST_THREAD
+
         with session_scope() as session:
-            session.get(Proposal, proposal_id).discord_message_id = message_id
+            prop = session.get(Proposal, proposal_id)
+            prop.discord_message_id = message_id
+            prop.discord_thread_id = LAST_THREAD.get("id")
+            if fast:
+                from front_office.execution.policy import schedule_policy_check
+                from front_office.jobs.queue import NORMAL, enqueue
+
+                bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+                if any(c.get("to") in bad for c in (trigger or [])) and kicks:
+                    schedule_policy_check(session, prop, min(kicks))
+                enqueue(
+                    session,
+                    "lineup_explain",
+                    {"proposal_id": proposal_id, "context": context},
+                    idempotency_key=f"lineup_explain:{proposal_id}",
+                    priority=NORMAL,
+                )
     return {
         "moves": len(result.moves),
         "proposal_id": proposal_id,
@@ -272,3 +314,29 @@ def propose_lineup(
         "outcome": outcome,
         "gain": result.gain,
     }
+
+
+def explain_in_thread(proposal_id: int, context: dict[str, Any]) -> dict[str, Any]:
+    """After a fast card: the Head Coach's explanation lands in the card's thread."""
+    from front_office.chat.surface import post_chunks
+
+    settings = get_settings()
+    with session_scope() as session:
+        prop = session.get(Proposal, proposal_id)
+        if prop is None or not prop.discord_thread_id:
+            return {"skipped": "no thread"}
+        team_id, thread_id = prop.team_id, prop.discord_thread_id
+    explanation, report_id = explain(team_id, context)
+    text = "\n".join(
+        [f"**{explanation.headline}**"]
+        + [f"• {b}" for b in explanation.bullets[:4]]
+        + [f"Coach confidence: {explanation.confidence}%"]
+    )
+    if settings.discord_bot_token:
+        post_chunks(settings.discord_bot_token, thread_id, text, role="head_coach")
+    with session_scope() as session:
+        prop = session.get(Proposal, proposal_id)
+        conf = dict(prop.confidence or {})
+        conf["staff"] = explanation.confidence
+        prop.confidence = conf
+    return {"report_id": report_id}

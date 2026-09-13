@@ -163,7 +163,28 @@ def roster_scan_job(payload: dict[str, Any]) -> dict[str, Any]:
     return roster_scan(payload["slug"])
 
 
+def status_check_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.news.kickoff import status_check
+
+    return status_check(payload["slug"])
+
+
+def policy_check_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.execution.policy import policy_check
+
+    return policy_check(int(payload["proposal_id"]), int(payload["policy_version_id"]))
+
+
+def lineup_explain_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.proposals.lineup import explain_in_thread
+
+    return explain_in_thread(int(payload["proposal_id"]), payload["context"])
+
+
 HANDLERS = {
+    "status_check": status_check_job,
+    "policy_check": policy_check_job,
+    "lineup_explain": lineup_explain_job,
     "roster_scan": roster_scan_job,
     "research_flagged": research_flagged_job,
     "news_ingest": news_ingest,

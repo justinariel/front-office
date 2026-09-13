@@ -143,6 +143,9 @@ def decide(
         session.rollback()
         return DecisionOutcome("already_decided", proposal_id, message="Already decided.")
 
+    from front_office.execution.policy import record_owner_decision
+
+    record_owner_decision(session, proposal.id, decision)
     if decision == "reject":
         proposal.status = "rejected"
         session.flush()

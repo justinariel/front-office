@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from front_office.db.models import Team
 from front_office.db.session import session_scope
-from front_office.jobs.queue import BACKGROUND, NORMAL, enqueue, occurrence_key
+from front_office.jobs.queue import BACKGROUND, NORMAL, URGENT, enqueue, occurrence_key
 from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
@@ -70,6 +70,25 @@ def enqueue_roster_scans() -> None:
         _enqueue_occurrence("roster_scan", slug, {"slug": slug}, NORMAL)
 
 
+def kickoff_tick() -> None:
+    """Every 30 seconds: queue a status check for each team with a starter near kickoff."""
+    from front_office.news.kickoff import active_windows
+
+    now = datetime.now(UTC)
+    bucket = now.strftime("%Y%m%dT%H%M") + ("a" if now.second < 30 else "b")
+    for w in active_windows(now):
+        with session_scope() as session:
+            enqueue(
+                session,
+                "status_check",
+                {"slug": w["slug"]},
+                idempotency_key=f"status_check:{w['slug']}:{bucket}",
+                priority=URGENT,
+                deadline=now + timedelta(seconds=90),
+                max_attempts=1,
+            )
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -97,6 +116,9 @@ def build_scheduler() -> AsyncIOScheduler:
         CronTrigger(hour=6, minute=30),
         id="research_flagged",
         replace_existing=True,
+    )
+    sched.add_job(
+        kickoff_tick, IntervalTrigger(seconds=30), id="kickoff_tick", replace_existing=True
     )
     sched.add_job(
         enqueue_roster_scans,

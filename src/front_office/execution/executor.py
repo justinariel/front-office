@@ -49,8 +49,14 @@ def _load(session, execution_id: int) -> tuple[Execution, Proposal, Team, EspnAc
     ex = session.execute(
         select(Execution).where(Execution.id == execution_id).with_for_update()
     ).scalar_one()
-    approval = session.get(Approval, ex.authorization_ref)
-    proposal = session.get(Proposal, approval.proposal_id)
+    if ex.authorization_kind == "policy":
+        from front_office.db.models import PolicyFiring
+
+        firing = session.get(PolicyFiring, ex.authorization_ref)
+        proposal = session.get(Proposal, int(firing.event_ref.split(":")[1]))
+    else:
+        approval = session.get(Approval, ex.authorization_ref)
+        proposal = session.get(Proposal, approval.proposal_id)
     team = session.get(Team, ex.team_id)
     account = session.get(EspnAccount, ex.account_id)
     return ex, proposal, team, account

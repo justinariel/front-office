@@ -8,6 +8,7 @@ EXPECTED = {
     "lineup_sun",
     "research_flagged",
     "roster_scan",
+    "kickoff_tick",
 }
 
 

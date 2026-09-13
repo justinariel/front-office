@@ -42,6 +42,9 @@ def post_ops(text: str, *, role: str = "ops") -> int | None:
     return post_message(token, channel_id_for("ops"), text, role=role)
 
 
+LAST_THREAD: dict[str, int | None] = {"id": None}
+
+
 def post_decision_card(
     channel_id: int,
     card: str,
@@ -59,11 +62,13 @@ def post_decision_card(
     message_id = post_message(
         token, channel_id, card, role=role, components=decision_buttons(proposal_id, version)
     )
+    thread_id = None
     try:
         thread_id = create_thread(token, channel_id, message_id, thread_name)
         post_chunks(token, thread_id, detail, role=role)
     except RuntimeError:
         pass
+    LAST_THREAD["id"] = thread_id
     return message_id
 
 
