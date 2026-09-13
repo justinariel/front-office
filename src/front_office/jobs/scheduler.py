@@ -105,6 +105,57 @@ def enqueue_prune() -> None:
     _enqueue_occurrence("prune_snapshots", "all", {}, BACKGROUND)
 
 
+def plan_game_day() -> None:
+    """Each morning (and at startup): book today's game-day updates from real kickoff times."""
+    from front_office.analysis.gameday import plan_updates
+    from front_office.db.models import LeagueSnapshot
+    from front_office.news.kickoff import cached_kickoffs
+    from front_office.projections.ingest import BENCH, IR, roster_players
+
+    tz = get_settings().timezone
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        teams = session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars().all()
+        for team in teams:
+            snap = session.execute(
+                select(LeagueSnapshot)
+                .where(LeagueSnapshot.team_id == team.id)
+                .order_by(LeagueSnapshot.taken_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if not snap:
+                continue
+            payload = snap.payload
+            season, week = int(payload["seasonId"]), int(payload["scoringPeriodId"])
+            ko = cached_kickoffs(session, season, week)
+            involved: set[str] = set()
+            opponent = None
+            for m in payload.get("schedule", []):
+                if m.get("matchupPeriodId") == week and "away" in m:
+                    if m["home"]["teamId"] == team.espn_team_id:
+                        opponent = m["away"]["teamId"]
+                    elif m["away"]["teamId"] == team.espn_team_id:
+                        opponent = m["home"]["teamId"]
+            for tid in (team.espn_team_id, opponent):
+                if tid is None:
+                    continue
+                involved |= {
+                    p.nfl_team for p in roster_players(payload, tid) if p.slot not in (BENCH, IR)
+                }
+            for label, when in plan_updates(ko, involved, now, tz):
+                if when <= now:
+                    continue
+                enqueue(
+                    session,
+                    "game_day_update",
+                    {"slug": team.slug, "label": label},
+                    idempotency_key=f"game_day_update:{team.slug}:{when.astimezone(UTC):%Y%m%d}:{label}",
+                    priority=NORMAL,
+                    run_at=when,
+                    max_attempts=1,
+                )
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -120,6 +171,9 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_prune, CronTrigger(hour=3, minute=0), id="prune_snapshots", replace_existing=True
+    )
+    sched.add_job(
+        plan_game_day, CronTrigger(hour=6, minute=5), id="plan_game_day", replace_existing=True
     )
     sched.add_job(
         enqueue_cookie_health,

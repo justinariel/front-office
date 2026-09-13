@@ -13,6 +13,7 @@ EXPECTED = {
     "weekly_review",
     "spend_report",
     "prune_snapshots",
+    "plan_game_day",
 }
 
 

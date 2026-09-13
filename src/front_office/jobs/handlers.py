@@ -231,7 +231,14 @@ def spend_report_job(payload: dict[str, Any]) -> dict[str, Any]:
     return post_spend_report()
 
 
+def game_day_update_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.agents.game_update import game_day_update
+
+    return game_day_update(payload["slug"], payload.get("label", "final"))
+
+
 HANDLERS = {
+    "game_day_update": game_day_update_job,
     "briefing": briefing_job,
     "weekly_review": weekly_review_job,
     "spend_report": spend_report_job,

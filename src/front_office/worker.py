@@ -20,6 +20,7 @@ from front_office.jobs.scheduler import (
     enqueue_lineup_proposals,
     enqueue_news_ingest,
     enqueue_research,
+    plan_game_day,
 )
 from front_office.redaction import configure_logging
 from front_office.settings import get_settings
@@ -116,6 +117,10 @@ async def run_worker() -> None:
     enqueue_lineup_proposals(scheduled=False)
     enqueue_news_ingest()
     enqueue_research()
+    try:
+        plan_game_day()
+    except Exception:  # noqa: BLE001
+        log.exception("game-day planning failed at startup")
 
     if settings.discord_bot_token and settings.secret_key:
         from front_office.secrets_store import Vault, get_secret, put_secret
