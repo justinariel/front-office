@@ -23,7 +23,6 @@ from front_office.projections.ingest import roster_players
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
-
 UPDATE_INSTRUCTIONS = (
     "\n\nYou are writing the owner's game-day update after today's games. Lead with the score and "
     "the state of the matchup (final, or what is still to play for both sides). Name who carried "
