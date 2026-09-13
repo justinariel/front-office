@@ -55,6 +55,9 @@ def propose_lineup(
         payload = reads.league(team.league_id)
         snap, _ = store_snapshot(session, team, payload)
         players = roster_players(payload, team.espn_team_id)
+        from front_office.news.verdicts import apply_to_players
+
+        research_overrides = apply_to_players(session, players)
         period = int(payload["scoringPeriodId"])
         ko = kickoffs(int(payload["seasonId"]), period)
         for p in players:
@@ -114,7 +117,8 @@ def propose_lineup(
             }
             for p in moved
         ],
-        "flags": result.flags,
+        "flags": result.flags
+        + [f"{o['player']}: OUT per research ({o['reason']})" for o in research_overrides],
         "expires_pt": _fmt_pt(expires_at, settings.timezone),
     }
     if fast:

@@ -114,8 +114,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             snap = _latest_snapshot(s, t)
-            ctx_ = roster_context(snap.payload, t.espn_team_id)
-            ctx_["snapshot_taken_at"] = snap.taken_at.isoformat()
+            ctx_ = roster_context(snap.payload, t.espn_team_id, session=s)
+            ctx_["snapshot_taken_at"] = (snap.last_seen_at or snap.taken_at).isoformat()
+            ctx_["note"] = "injury_label and research are authoritative over ESPN's status tag"
             return ctx_
 
     @agent.tool

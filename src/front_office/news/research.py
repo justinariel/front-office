@@ -127,7 +127,12 @@ def research_flagged(max_players: int = 8, min_age_hours: int = 20) -> dict[str,
                 player_ids=[pid],
                 content_hash=h,
                 triage={
-                    "meta": {"report_id": report_id, "expected_return": verdict.expected_return},
+                    "meta": {
+                        "report_id": report_id,
+                        "availability": verdict.availability,
+                        "reason": verdict.reason,
+                        "expected_return": verdict.expected_return,
+                    },
                     "scope": {"reason": "rostered", "team_ids": [team_id], "player_ids": [pid]},
                 },
             )

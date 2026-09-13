@@ -63,7 +63,9 @@ def _stat(
     return None
 
 
-def roster_context(payload: dict[str, Any], espn_team_id: int) -> dict[str, Any]:
+def roster_context(
+    payload: dict[str, Any], espn_team_id: int, session: Any | None = None
+) -> dict[str, Any]:
     season = int(payload["seasonId"])
     period = int(payload["scoringPeriodId"])
     team = next(t for t in payload["teams"] if t["id"] == espn_team_id)
@@ -99,6 +101,17 @@ def roster_context(payload: dict[str, Any], espn_team_id: int) -> dict[str, Any]
                 "espn_outlook": (p.get("seasonOutlook") or "")[:600],
             }
         )
+    if session is not None:
+        from front_office.news.verdicts import latest_verdicts
+
+        ids = [int(e["playerId"]) for e in team["roster"]["entries"]]
+        verdicts = latest_verdicts(session, ids)
+        for row, e in zip(players, team["roster"]["entries"], strict=True):
+            v = verdicts.get(int(e["playerId"]))
+            if v:
+                row["research"] = v
+                if (v.get("availability") or "").lower() in ("out", "suspended", "exempt"):
+                    row["injury_label"] = f"OUT per research: {v.get('reason')}"
     order = {
         "QB": 0,
         "RB": 1,

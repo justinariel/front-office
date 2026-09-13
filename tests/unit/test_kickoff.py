@@ -31,3 +31,21 @@ def test_bench_changes_are_ignored():
     _set_status(before, 1003, "ACTIVE")
     _set_status(after, 1003, "OUT")  # Bench Three is on the bench
     assert status_changes(before, after, 1) == []
+
+
+def test_research_overlay_marks_out(monkeypatch):
+    from front_office.news import verdicts
+    from front_office.projections.ingest import RosterPlayer
+
+    players = [
+        RosterPlayer(1, "Tagged", "RB", "GB", 20, [2, 20], 0.0, "DAY_TO_DAY", False),
+        RosterPlayer(2, "Fine", "RB", "GB", 2, [2, 20], 12.0, "ACTIVE", False),
+    ]
+    monkeypatch.setattr(
+        verdicts,
+        "latest_verdicts",
+        lambda s, ids, days=7: {1: {"availability": "out", "reason": "exempt list"}},
+    )
+    changed = verdicts.apply_to_players(None, players)
+    assert [c["player"] for c in changed] == ["Tagged"] and players[0].injury_status == "OUT"
+    assert players[1].injury_status == "ACTIVE"

@@ -13,4 +13,6 @@ For each item you are given, judge:
 - summary: one line under 18 words, plain facts, no hype.
 
 Use only the text given. Do not invent injuries or outcomes. Contract extensions and betting content
-are severity none unless they change who plays.
+are severity none unless they change who plays. Arrests, court dates, pleas, suspensions, exempt
+list, holdouts, and trades are availability news: severity high and status_change true whenever
+they touch a rostered player, even with no injury.
