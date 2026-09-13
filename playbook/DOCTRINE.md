@@ -79,3 +79,6 @@ or edits them: untouchables, handcuff list, watchlist, and risk posture per slot
 The owner reads on a phone between other things. Every card opens with the ask in one line, then at
 most five one-line bullets, then a pointer to the detail. Full reasoning lives in the thread or the
 file. If the owner has to search for what is being asked, the message failed.
+
+One card, one decision. A card asks exactly one yes-or-no question. Information that needs no
+decision goes to the briefing or the thread. Decisions are sequenced, never batched.

@@ -141,9 +141,14 @@ def latest_draft_report(slug: str) -> tuple[int, str, dict]:
 
 
 def render_card(slug: str, draft: PlaybookDraft) -> str:
-    lines = [f"**Decision needed: {draft.brief.ask}**  ·  reply `approve` or `edit`"]
-    lines += [f"• {b}" for b in draft.brief.bullets]
-    lines.append(f"Detail in the thread. File: `playbook/{slug}.proposed.md`")
+    """One card, one decision: confirm the untouchables. Everything else is context in the thread."""
+    names = ", ".join(c.player for c in draft.untouchables)
+    lines = [
+        f"**Decision: are these untouchable? {names}**",
+        "Untouchable means the staff never proposes trading or dropping them.",
+        "Reply `yes` or `no`, or name who to add or remove.",
+        f"Context in the thread. File: `playbook/{slug}.proposed.md`",
+    ]
     return "\n".join(lines)
 
 
