@@ -15,9 +15,7 @@ ESPN_NFL_NEWS = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/news
 ESPN_PLAYER_NEWS = "https://site.web.api.espn.com/apis/fantasy/v2/games/ffl/news/players"
 SLEEPER_TRENDING = "https://api.sleeper.app/v1/players/nfl/trending/add"
 SLEEPER_PLAYERS = "https://api.sleeper.app/v1/players/nfl"
-UA = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:155.0) Gecko/20100101 Firefox/155.0"
-}  # noqa: E501
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15) Gecko/20100101 Firefox/155.0"}
 
 LEAGUE_TX_LABELS = {
     "FREEAGENT": "free-agent move",
