@@ -64,6 +64,17 @@ def scan(
         )
 
     opportunities = []
+    bench_all = [p for p in ours if p.slot == BENCH and p.position not in ("K", "D/ST")]
+    drop_candidates = [
+        {
+            "name": p.name,
+            "position": p.position,
+            "season": round(my_season(p.player_id), 1),
+            "pct_owned": my_owned(p.player_id),
+            "recoverable": clears_waivers_likelihood(my_owned(p.player_id)),
+        }
+        for p in sorted(bench_all, key=lambda p: my_season(p.player_id))[:4]
+    ]
     for pos, slot in SLOT_FOR.items():
         pool = reads.free_agents(league_id, period, [slot], limit=per_position)
         our_pos = [p for p in ours if p.position == pos and p.slot != IR]
@@ -172,5 +183,6 @@ def scan(
         "week": period,
         "thresholds": {"season_gain": MIN_SEASON_GAIN, "week_gain": MIN_WEEK_GAIN},
         "opportunities": opportunities[:12],
-        "note": "drop_recoverable estimates whether a dropped player would clear waivers back to us",
+        "drop_candidates": drop_candidates,
+        "note": "drop_recoverable estimates whether a dropped player clears waivers back to us",
     }
