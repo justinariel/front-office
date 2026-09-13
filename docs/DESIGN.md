@@ -283,7 +283,7 @@ Jobs carry a priority: **urgent** (approval handling, executions, reconciliation
 | --- | --- | --- |
 | League sync, per team | Every 10 minutes; every 5 minutes through the waiver processing window | normal |
 | Kickoff-window status check, per team | Every 30 seconds from 120 minutes before any kickoff involving a rostered player until kickoff | urgent |
-| News ingest | Every 5 minutes; every 2 minutes inside kickoff windows | normal, urgent in windows |
+| News ingest | Hourly (owner's call, 2026-09-13, to ease API load); more often only inside kickoff windows | normal, urgent in windows |
 | Sleeper player dump | Daily 5:00am | background |
 | Sleeper trending | Hourly | background |
 | Scout triage | On each new item in scope | normal |
