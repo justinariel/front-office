@@ -116,6 +116,7 @@ def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
     if last and datetime.fromisoformat(last) > datetime.now(UTC) - timedelta(hours=20):
         return 0
     data = sleeper_players(http)
+    log.info("sleeper dump: %d entries", len(data))
     n = 0
     for sid, p in data.items():
         espn_id = p.get("espn_id")
@@ -199,15 +200,27 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
         }
 
         items: list[Item] = []
+        counts: dict[str, int] = {}
         try:
-            items += espn_nfl_news(http)
+            got = espn_nfl_news(http)
+            counts["espn_nfl"] = len(got)
+            items += got
         except Exception as e:  # noqa: BLE001
-            log.warning("espn nfl news failed: %s", e)
+            log.warning("espn nfl news failed: %r", e)
+        player_items = 0
+        player_fail = 0
         for pid in list(rostered):
             try:
-                items += espn_player_news(http, pid, limit=3)
+                got = espn_player_news(http, pid, limit=3)
+                player_items += len(got)
+                items += got
             except Exception as e:  # noqa: BLE001
-                log.warning("player news %s failed: %s", pid, e)
+                player_fail += 1
+                if player_fail <= 2:
+                    log.warning("player news %s failed: %r", pid, e)
+        counts["espn_player"] = player_items
+        counts["espn_player_failures"] = player_fail
+        counts["rostered"] = len(rostered)
         seen_leagues: set[int] = set()
         for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
             if team.league_id in seen_leagues:
@@ -232,6 +245,7 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
 
         new_rows = store_items(session, items)
         stats["new"] = len(new_rows)
+        stats["fetched"] = {**counts, "total": len(items)}
         scoped_ids = []
         for row in new_rows:
             scope = in_scope(row, rostered, candidates)

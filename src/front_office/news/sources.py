@@ -75,7 +75,7 @@ def espn_nfl_news(http: httpx.Client, limit: int = 50) -> list[Item]:
 def espn_player_news(http: httpx.Client, player_id: int, limit: int = 5) -> list[Item]:
     r = http.get(ESPN_PLAYER_NEWS, params={"playerId": player_id, "limit": limit}, headers=UA)
     if r.status_code != 200:
-        return []
+        raise RuntimeError(f"player news {player_id}: HTTP {r.status_code} {r.text[:80]!r}")
     out = []
     for x in r.json().get("feed", []):
         out.append(
