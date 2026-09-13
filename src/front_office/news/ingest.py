@@ -1,0 +1,252 @@
+"""Ingest news from every source, dedupe, resolve players, and mark items in triage scope."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from front_office.db.models import Candidate, EspnAccount, LeagueSnapshot, NewsItem, Player, Team
+from front_office.db.session import get_setting, session_scope, set_setting
+from front_office.espn.reads import EspnReadClient
+from front_office.espn.snapshot import team_display_name
+from front_office.news.sources import (
+    Item,
+    espn_nfl_news,
+    espn_player_news,
+    league_transactions,
+    sleeper_players,
+    sleeper_trending,
+)
+from front_office.secrets_store import Vault, espn_cookies
+from front_office.settings import get_settings
+
+log = logging.getLogger(__name__)
+
+POSITIONS = {"QB", "RB", "WR", "TE", "K", "DEF"}
+
+
+def _hash(item: Item) -> str:
+    """Same story from two feeds counts once: normalized headline plus publish day."""
+    if item.source == "league":
+        key = f"league|{item.source_id}"
+    else:
+        head = re.sub(r"[^a-z0-9 ]+", "", item.headline.lower())[:120]
+        day = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
+        key = f"{head}|{day}"
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def rostered_player_ids(session: Session) -> dict[int, set[int]]:
+    """player_id -> our team ids that roster him, from the latest snapshot per team."""
+    out: dict[int, set[int]] = {}
+    for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+        snap = session.execute(
+            select(LeagueSnapshot)
+            .where(LeagueSnapshot.team_id == team.id)
+            .order_by(LeagueSnapshot.taken_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if not snap:
+            continue
+        t = next((t for t in snap.payload["teams"] if t["id"] == team.espn_team_id), None)
+        for e in (t or {}).get("roster", {}).get("entries", []):
+            out.setdefault(int(e["playerId"]), set()).add(team.id)
+    return out
+
+
+def store_items(session: Session, items: list[Item]) -> list[NewsItem]:
+    new: list[NewsItem] = []
+    seen_hashes: set[str] = set()
+    for it in items:
+        if not it.headline:
+            continue
+        h = _hash(it)
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
+        if session.execute(select(NewsItem.id).where(NewsItem.content_hash == h)).first():
+            continue
+        if session.execute(
+            select(NewsItem.id).where(
+                NewsItem.source == it.source, NewsItem.source_id == it.source_id
+            )
+        ).first():
+            continue
+        row = NewsItem(
+            source=it.source,
+            source_id=it.source_id,
+            published_at=it.published_at,
+            headline=it.headline[:2000],
+            body=it.body,
+            player_ids=it.player_ids,
+            content_hash=h,
+            triage={"meta": it.meta},
+        )
+        session.add(row)
+        session.flush()
+        new.append(row)
+    return new
+
+
+def in_scope(item: NewsItem, rostered: dict[int, set[int]], candidates: set[int]) -> dict[str, Any]:
+    pids = {int(p) for p in (item.player_ids or [])}
+    teams: set[int] = set()
+    for pid in pids:
+        teams |= rostered.get(pid, set())
+    reason = None
+    if teams:
+        reason = "rostered"
+    elif pids & candidates:
+        reason = "candidate"
+    elif item.source == "league":
+        reason = "league"
+    return {"reason": reason, "team_ids": sorted(teams), "player_ids": sorted(pids)}
+
+
+def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
+    """Daily: identity map, depth chart, and injury fields into `players`."""
+    last = get_setting(session, "sleeper_dump_at")
+    if last and datetime.fromisoformat(last) > datetime.now(UTC) - timedelta(hours=20):
+        return 0
+    data = sleeper_players(http)
+    n = 0
+    for sid, p in data.items():
+        espn_id = p.get("espn_id")
+        if not espn_id or p.get("position") not in POSITIONS:
+            continue
+        fields = dict(
+            sleeper_id=str(sid),
+            name=p.get("full_name")
+            or f"{p.get('first_name', '')} {p.get('last_name', '')}".strip(),
+            nfl_team=p.get("team"),
+            position=p.get("position"),
+            status=p.get("injury_status") or p.get("status"),
+            depth_chart_position=p.get("depth_chart_position"),
+            depth_chart_order=p.get("depth_chart_order"),
+        )
+        row = session.get(Player, int(espn_id))
+        if row:
+            for k, v in fields.items():
+                setattr(row, k, v)
+        else:
+            session.add(Player(espn_id=int(espn_id), **fields))
+        n += 1
+        if n % 500 == 0:
+            session.flush()
+    set_setting(session, "sleeper_dump_at", datetime.now(UTC).isoformat())
+    return n
+
+
+def trending_candidates(session: Session, http: httpx.Client) -> int:
+    """Hourly: top trending adds become candidates for three days."""
+    rows = sleeper_trending(http)
+    sleeper_ids = [str(r["player_id"]) for r in rows]
+    players = (
+        session.execute(select(Player).where(Player.sleeper_id.in_(sleeper_ids))).scalars().all()
+    )
+    n = 0
+    now = datetime.now(UTC)
+    for p in players:
+        exists = session.execute(
+            select(Candidate.id).where(Candidate.player_id == p.espn_id, Candidate.expires_at > now)
+        ).first()
+        if not exists:
+            session.add(
+                Candidate(
+                    player_id=p.espn_id, reason="trending", expires_at=now + timedelta(days=3)
+                )
+            )
+            n += 1
+    return n
+
+
+def active_candidate_ids(session: Session) -> set[int]:
+    now = datetime.now(UTC)
+    return {
+        c.player_id
+        for c in session.execute(select(Candidate).where(Candidate.expires_at > now)).scalars()
+    }
+
+
+def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
+    """One pass: NFL feed, per-player news for rostered players, league transactions, trending."""
+    settings = get_settings()
+    http = httpx.Client(timeout=20)
+    stats: dict[str, Any] = {"new": 0, "in_scope": 0}
+    with session_scope() as session:
+        try:
+            stats["sleeper_dump"] = refresh_sleeper_dump(session, http)
+        except Exception as e:  # noqa: BLE001
+            log.warning("sleeper dump failed: %s", e)
+        try:
+            stats["trending_new"] = trending_candidates(session, http)
+        except Exception as e:  # noqa: BLE001
+            log.warning("trending failed: %s", e)
+        rostered = rostered_player_ids(session)
+        candidates = active_candidate_ids(session)
+        names = {
+            p.espn_id: p.name
+            for p in session.execute(
+                select(Player).where(Player.espn_id.in_(list(rostered)))
+            ).scalars()
+        }
+
+        items: list[Item] = []
+        try:
+            items += espn_nfl_news(http)
+        except Exception as e:  # noqa: BLE001
+            log.warning("espn nfl news failed: %s", e)
+        for pid in list(rostered):
+            try:
+                items += espn_player_news(http, pid, limit=3)
+            except Exception as e:  # noqa: BLE001
+                log.warning("player news %s failed: %s", pid, e)
+        seen_leagues: set[int] = set()
+        for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+            if team.league_id in seen_leagues:
+                continue
+            seen_leagues.add(team.league_id)
+            account = session.get(EspnAccount, team.account_id)
+            try:
+                cookies = espn_cookies(session, Vault(settings.secret_key), account.name)
+                reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+                payload = reads.league(
+                    team.league_id, views=("mSettings", "mTransactions2", "mTeam", "mRoster")
+                )
+                team_names = {t["id"]: team_display_name(t) for t in payload.get("teams", [])}
+                player_names = dict(names)
+                for t in payload.get("teams", []):
+                    for e in t.get("roster", {}).get("entries", []):
+                        p = e["playerPoolEntry"]["player"]
+                        player_names[int(e["playerId"])] = p.get("fullName", str(e["playerId"]))
+                items += league_transactions(payload, team_names, player_names)
+            except Exception as e:  # noqa: BLE001
+                log.warning("league transactions failed: %s", e)
+
+        new_rows = store_items(session, items)
+        stats["new"] = len(new_rows)
+        scoped_ids = []
+        for row in new_rows:
+            scope = in_scope(row, rostered, candidates)
+            row.triage = {**(row.triage or {}), "scope": scope}
+            if scope["reason"]:
+                scoped_ids.append(row.id)
+        stats["in_scope"] = len(scoped_ids)
+        if scoped_ids:
+            from front_office.jobs.queue import NORMAL, URGENT, enqueue
+
+            enqueue(
+                session,
+                "scout_triage",
+                {"news_ids": scoped_ids},
+                idempotency_key=f"scout_triage:{min(scoped_ids)}-{max(scoped_ids)}",
+                priority=URGENT if kickoff_window else NORMAL,
+            )
+    return stats

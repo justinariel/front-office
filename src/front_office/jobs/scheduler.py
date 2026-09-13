@@ -52,6 +52,10 @@ def enqueue_lineup_proposals(scheduled: bool = True) -> None:
         _enqueue_occurrence("lineup_proposal", slug, {"slug": slug, "scheduled": scheduled}, NORMAL)
 
 
+def enqueue_news_ingest() -> None:
+    _enqueue_occurrence("news_ingest", "all", {}, NORMAL)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 

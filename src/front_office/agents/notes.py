@@ -1,0 +1,122 @@
+"""GM notes: what the staff noticed and intends to do. One team, a few lines, no decision asked."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
+from sqlalchemy import select
+
+from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.context import roster_context
+from front_office.chat.surface import post_message
+from front_office.db.models import LeagueSnapshot, NewsItem, Team
+from front_office.db.session import session_scope
+from front_office.settings import get_settings
+
+
+NOTE_INSTRUCTIONS = (
+    "\n\nYou are writing a short note to the owner about news the Scout flagged. Say what it "
+    "means for this team and what you intend to do. Only claim an action you can take now, which "
+    "is a lineup change. Roster adds and drops are proposals for later: say 'I want to', not "
+    "'I am'. If nothing changes what we should do, set worth_telling false."
+)
+
+
+class Note(BaseModel):
+    worth_telling: bool = Field(description="false if nothing here changes what we should do")
+    headline: str = Field(description="one line under 16 words")
+    bullets: list[str] = Field(
+        max_length=3, description="each under 16 words: fact, so-what, intent"
+    )
+    intent: str = Field(
+        description="one of: watch | propose_lineup | consider_add | consider_drop | none"
+    )
+
+
+def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
+    settings = get_settings()
+    with session_scope() as session:
+        team = session.get(Team, team_id) if team_id else None
+        rows = session.execute(select(NewsItem).where(NewsItem.id.in_(news_ids))).scalars().all()
+        already = [r for r in rows if (r.triage or {}).get("notified_at")]
+        rows = [r for r in rows if r not in already]
+        if not rows:
+            return {"posted": False, "reason": "already notified"}
+        items = [
+            {
+                "headline": r.headline,
+                "summary": (r.triage or {}).get("verdict", {}).get("summary"),
+                "severity": (r.triage or {}).get("verdict", {}).get("severity"),
+                "opportunity_for": (r.triage or {}).get("verdict", {}).get("opportunity_for"),
+                "published": r.published_at.isoformat() if r.published_at else None,
+                "source": r.source,
+            }
+            for r in rows
+        ]
+        ctx: dict[str, Any] = {"news": items}
+        channel_id = None
+        if team:
+            snap = session.execute(
+                select(LeagueSnapshot)
+                .where(LeagueSnapshot.team_id == team.id)
+                .order_by(LeagueSnapshot.taken_at.desc())
+                .limit(1)
+            ).scalar_one()
+            ctx["team"] = roster_context(snap.payload, team.espn_team_id)
+            ctx["playbook"] = (REPO_ROOT / "playbook" / f"{team.slug}.md").read_text()[:6000]
+            channel_id = team.discord_channel_id
+        row_ids = [r.id for r in rows]
+
+    instructions, prompt_hash = load_prompt("gm")
+    model, ms = build_model(ROLE_MODELS["gm"])
+    agent = Agent(
+        model,
+        output_type=Note,
+        instructions=instructions + NOTE_INSTRUCTIONS,
+    )
+    prompt = "NEWS AND CONTEXT:\n" + json.dumps(ctx, indent=1, default=str)
+    note, report_id = run_recorded(
+        "gm",
+        agent,
+        prompt,
+        team_id=team_id or None,
+        stage="note",
+        prompt_hash=prompt_hash,
+        input_ref={"news_ids": row_ids},
+        model_settings=ms,
+    )
+
+    with session_scope() as session:
+        for rid in row_ids:
+            r = session.get(NewsItem, rid)
+            r.triage = {
+                **(r.triage or {}),
+                "notified_at": datetime.now(UTC).isoformat(),
+                "note_report_id": report_id,
+                "worth_telling": note.worth_telling,
+            }
+        if note.worth_telling and note.intent == "propose_lineup" and team:
+            from front_office.jobs.queue import URGENT, enqueue
+
+            enqueue(
+                session,
+                "lineup_proposal",
+                {"slug": team.slug, "scheduled": False},
+                idempotency_key=f"lineup_proposal:{team.slug}:note-{report_id}",
+                priority=URGENT,
+            )
+    if note.worth_telling and channel_id and settings.discord_bot_token:
+        text = f"**{note.headline}**\n" + "\n".join(f"• {b}" for b in note.bullets[:3])
+        if note.intent == "propose_lineup":
+            text += "\nA lineup card follows if the numbers agree."
+        elif note.intent in ("consider_add", "consider_drop"):
+            text += (
+                "\nRoster moves go through the Personnel Director; a card follows if it's worth it."
+            )
+        post_message(settings.discord_bot_token, channel_id, text, role="gm")
+        return {"posted": True, "intent": note.intent, "report_id": report_id}
+    return {"posted": False, "intent": note.intent, "worth_telling": note.worth_telling}

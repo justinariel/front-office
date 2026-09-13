@@ -127,7 +127,28 @@ def reconcile_job(payload: dict[str, Any]) -> dict[str, Any]:
     return reconcile(int(payload["execution_id"]))
 
 
+def news_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.news.ingest import ingest_all
+
+    return ingest_all(kickoff_window=bool(payload.get("kickoff_window")))
+
+
+def scout_triage(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.news.triage import run_triage
+
+    return run_triage([int(i) for i in payload["news_ids"]])
+
+
+def gm_notes_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.agents.notes import gm_notes
+
+    return gm_notes(int(payload.get("team_id") or 0), [int(i) for i in payload["news_ids"]])
+
+
 HANDLERS = {
+    "news_ingest": news_ingest,
+    "scout_triage": scout_triage,
+    "gm_notes": gm_notes_job,
     "league_sync": league_sync,
     "cookie_health": cookie_health,
     "lineup_proposal": lineup_proposal,
