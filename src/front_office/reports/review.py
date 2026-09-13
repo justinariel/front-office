@@ -169,15 +169,20 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
         ]
         mae = round(sum(proj_err) / len(proj_err), 1) if proj_err else None
         channel_id, team_name = team.discord_channel_id, team.team_name
-    lines = [
-        f"**Week {week} review: {'W' if result and result['won'] else 'L' if result else '?'} {result['us'] if result else started}–{result['them'] if result else '?'}**"
-    ]
+    if result:
+        outcome = "W" if result["won"] else "L"
+        score = f"{result['us']}–{result['them']}"
+    else:
+        outcome, score = "?", f"{started}–?"
+    lines = [f"**Week {week} review: {outcome} {score}**"]
     lines.append(
         f"• Started {started} · best possible {best} · left on bench {round(best - started, 1)}."
     )
     if records:
+        sign = "+" if realized_delta >= 0 else ""
         lines.append(
-            f"• Staff cards: expected +{round(expected_delta, 1)} at decision time, realized {'+' if realized_delta >= 0 else ''}{round(realized_delta, 1)} vs your unchanged lineup."
+            f"• Staff cards: expected +{round(expected_delta, 1)} at decision time, "
+            f"realized {sign}{round(realized_delta, 1)} vs your unchanged lineup."
         )
     else:
         lines.append(
@@ -186,8 +191,9 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
     by_status: dict[str, int] = {}
     for p in props:
         by_status[p.status] = by_status.get(p.status, 0) + 1
+    statuses = ", ".join(f"{k} {v}" for k, v in by_status.items()) or "none"
     lines.append(
-        f"• Cards: {len(props)} ({', '.join(f'{k} {v}' for k, v in by_status.items()) or 'none'}) · executions verified {exec_ok}/{len(execs)}."
+        f"• Cards: {len(props)} ({statuses}) · executions verified {exec_ok}/{len(execs)}."
     )
     if mae is not None:
         lines.append(f"• Projection error on starters: {mae} pts per player (ESPN).")
