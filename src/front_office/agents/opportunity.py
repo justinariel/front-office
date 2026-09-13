@@ -22,7 +22,8 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 
-def roster_scan(slug: str) -> dict[str, Any]:
+def personnel_context(slug: str) -> dict[str, Any]:
+    """Everything the Personnel Director looks at: scan, roster, landscape, playbook, notes."""
     settings = get_settings()
     with session_scope() as s:
         team = s.execute(select(Team).where(Team.slug == slug)).scalar_one()
@@ -39,23 +40,14 @@ def roster_scan(slug: str) -> dict[str, Any]:
             for x in s.execute(select(Team).where(Team.league_id == team.league_id)).scalars()
         }
         payload, league_id, espn_team_id = snap.payload, team.league_id, team.espn_team_id
-        team_id, team_name = team.id, team.team_name
-        recent = get_setting(s, f"opportunity_notes:{slug}", {})
+        team_name = team.team_name
         playbook = (REPO_ROOT / "playbook" / f"{slug}.md").read_text()[:5000]
         notes = get_setting(s, f"playbook_notes:{slug}", [])
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     result = scan(reads, payload, league_id, espn_team_id)
-    fresh_cutoff = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-    opportunities = [o for o in result["opportunities"] if recent.get(o["add"], "") < fresh_cutoff]
-    if not opportunities:
-        return {
-            "opportunities": len(result["opportunities"]),
-            "posted": False,
-            "reason": "none new",
-        }
-    ctx = {
+    return {
         "team": team_name,
-        "opportunities": opportunities[:8],
+        "opportunities": result["opportunities"][:8],
         "drop_candidates": result.get("drop_candidates", []),
         "roster": roster_context(payload, espn_team_id)["roster"],
         "landscape_summary": [
@@ -65,6 +57,21 @@ def roster_scan(slug: str) -> dict[str, Any]:
         "playbook": playbook,
         "owner_notes": notes,
     }
+
+
+def roster_scan(slug: str) -> dict[str, Any]:
+    with session_scope() as s:
+        team = s.execute(select(Team).where(Team.slug == slug)).scalar_one()
+        team_id = team.id
+        recent = get_setting(s, f"opportunity_notes:{slug}", {})
+    ctx = personnel_context(slug)
+    fresh_cutoff = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    ctx["opportunities"] = [
+        o for o in ctx["opportunities"] if recent.get(o["add"], "") < fresh_cutoff
+    ]
+    if not ctx["opportunities"]:
+        return {"opportunities": 0, "posted": False, "reason": "none new"}
+    opportunities = ctx["opportunities"]
     decision, report_id = decide_roster_move(team_id, ctx)
     if decision.decision != "propose" or not decision.add:
         log.info("personnel holds for %s: %s", slug, decision.what_would_change_my_mind)

@@ -27,6 +27,7 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-opus-5": (5.0, 25.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-haiku-4-5": (1.0, 5.0),
+    "gpt-6-astra": (10.0, 50.0),
     "gpt-5.6-sol": (4.0, 20.0),
     "gpt-5.6-terra": (2.0, 12.0),
     "gpt-5.6-luna": (0.20, 1.20),
@@ -38,7 +39,7 @@ ROLE_MODELS: dict[str, str] = {
     "head_coach": "anthropic:claude-fable-5-1",  # lineup cards; the fast card itself is code
     "scout_briefing": "anthropic:claude-sonnet-5",
     "scout_triage": "openai:gpt-5.6-luna",
-    "reviewer": "openai:gpt-5.6-sol",
+    "reviewer": "openai:gpt-6-astra",  # second opinion as strong as the first, other family
 }
 
 

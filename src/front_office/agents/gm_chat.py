@@ -375,6 +375,22 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         return out
 
     @agent.tool
+    def ask_personnel(
+        ctx: RunContext[Deps], question: str, team_slug: str | None = None
+    ) -> dict[str, Any]:
+        """Put a roster question (add, drop, claim, hold) to the Personnel Director on Fable."""
+        from front_office.agents.opportunity import personnel_context
+        from front_office.agents.personnel import decide_roster_move
+
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            slug, team_id = t.slug, t.id
+        context = personnel_context(slug)
+        context["owner_question"] = question
+        decision, report_id = decide_roster_move(team_id, context)
+        return {**decision.model_dump(), "report_id": report_id, "model": ROLE_MODELS["personnel"]}
+
+    @agent.tool
     def cross_check(ctx: RunContext[Deps], question: str, my_answer: str) -> dict[str, Any]:
         """Independent second opinion from a different model family on a consequential answer."""
         from front_office.agents.reviewer import cross_check as run
