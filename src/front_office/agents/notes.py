@@ -17,7 +17,6 @@ from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
 from front_office.settings import get_settings
 
-
 NOTE_INSTRUCTIONS = (
     "\n\nYou are writing a short note to the owner about news the Scout flagged. Say what it "
     "means for this team and what you intend to do. Only claim an action you can take now, which "
