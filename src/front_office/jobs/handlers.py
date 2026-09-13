@@ -89,6 +89,38 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
     log.info("lineup change worth %.1f for %s; proposal queued", result.gain, team.slug)
 
 
+def prune_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep the last snapshot per team per scoring period plus the newest 40 per team; drop the rest
+    once they are older than two days. Executions and decisions reference ids that we keep."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import text
+
+    keep_days = int(payload.get("keep_days", 2))
+    with session_scope() as session:
+        res = session.execute(
+            text(
+                """
+                delete from league_snapshots s
+                where s.taken_at < :cutoff
+                  and s.id not in (
+                    select max(id) from league_snapshots group by team_id, scoring_period
+                  )
+                  and s.id not in (
+                    select id from (
+                      select id, row_number() over (partition by team_id order by taken_at desc) rn
+                      from league_snapshots
+                    ) r where r.rn <= 40
+                  )
+                  and s.id not in (select snapshot_id from decision_records)
+                  and s.id not in (select snapshot_id from projections)
+                """
+            ),
+            {"cutoff": datetime.now(UTC) - timedelta(days=keep_days)},
+        )
+        return {"deleted": res.rowcount}
+
+
 def cookie_health(payload: dict[str, Any]) -> dict[str, Any]:
     results: dict[str, Any] = {}
     with session_scope() as session:
@@ -212,6 +244,7 @@ HANDLERS = {
     "scout_triage": scout_triage,
     "gm_notes": gm_notes_job,
     "league_sync": league_sync,
+    "prune_snapshots": prune_snapshots,
     "cookie_health": cookie_health,
     "lineup_proposal": lineup_proposal,
     "execute": execute,

@@ -99,6 +99,35 @@ def settings_hash(payload: dict[str, Any]) -> str:
     return sha256(canonical(subset))
 
 
+def roster_hash(payload: dict[str, Any], espn_team_id: int | None = None) -> str:
+    """Hash of what decisions depend on: every roster's players, slots, status and locks, plus
+    scoring period and settings. Ownership and projection drift do not change it."""
+    teams = payload.get("teams", [])
+    if espn_team_id is not None:
+        teams = [t for t in teams if t.get("id") == espn_team_id] or teams
+    rows = []
+    for t in teams:
+        for e in t.get("roster", {}).get("entries", []):
+            pe = e.get("playerPoolEntry", {})
+            rows.append(
+                (
+                    t.get("id"),
+                    e.get("playerId"),
+                    e.get("lineupSlotId"),
+                    (pe.get("player") or {}).get("injuryStatus"),
+                    pe.get("lineupLocked"),
+                    pe.get("rosterLocked"),
+                )
+            )
+    rows.sort(key=lambda r: (r[0] or 0, r[1] or 0))
+    subset = {
+        "period": payload.get("scoringPeriodId"),
+        "settings": settings_hash(payload),
+        "rows": rows,
+    }
+    return sha256(canonical(subset))
+
+
 def team_display_name(team: dict[str, Any]) -> str:
     name = team.get("name")
     if name:

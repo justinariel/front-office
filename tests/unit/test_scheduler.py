@@ -12,6 +12,7 @@ EXPECTED = {
     "briefing",
     "weekly_review",
     "spend_report",
+    "prune_snapshots",
 }
 
 

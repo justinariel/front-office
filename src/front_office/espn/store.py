@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from front_office.db.models import EspnAccount, LeagueSnapshot, Team
-from front_office.espn.snapshot import content_hash, settings_hash
+from front_office.espn.snapshot import content_hash, roster_hash, settings_hash
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +29,14 @@ def store_snapshot(
 ) -> tuple[LeagueSnapshot, bool]:
     """Insert a new snapshot unless the payload is byte-identical to the latest one."""
     chash = content_hash(payload)
+    rhash = roster_hash(payload)
     last = latest_snapshot(session, team.id)
-    if last and last.content_hash == chash:
+    if last and (last.content_hash == chash or last.roster_hash == rhash):
+        # Nothing a decision depends on changed: refresh the payload in place, keep one row.
+        last.payload = payload
+        last.content_hash = chash
+        last.last_seen_at = datetime.now(UTC)
+        session.flush()
         return last, False
     snap = LeagueSnapshot(
         team_id=team.id,
@@ -39,6 +45,8 @@ def store_snapshot(
         payload=payload,
         content_hash=chash,
         settings_hash=settings_hash(payload),
+        roster_hash=rhash,
+        last_seen_at=datetime.now(UTC),
     )
     session.add(snap)
     session.flush()

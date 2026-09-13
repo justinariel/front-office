@@ -81,6 +81,8 @@ class LeagueSnapshot(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     content_hash: Mapped[str] = mapped_column(String(64))
     settings_hash: Mapped[str] = mapped_column(String(64))
+    roster_hash: Mapped[str | None] = mapped_column(String(64))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (Index("ix_snapshots_team_taken", "team_id", "taken_at"),)
 
 

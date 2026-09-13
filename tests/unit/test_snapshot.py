@@ -48,3 +48,22 @@ def test_summary_contents():
     names = [r["name"] for r in s["my_team"]["roster"]]
     assert names[-1] == "Bench Three", "bench sorts after starters"
     assert any(r["label"] == "stat-999" for r in s["scoring"]), "unknown stats kept raw"
+
+
+def test_roster_hash_ignores_ownership_and_projection_drift():
+    from front_office.espn.snapshot import roster_hash
+
+    base = roster_hash(FIXTURE)
+    drifted = copy.deepcopy(FIXTURE)
+    entry = drifted["teams"][0]["roster"]["entries"][0]["playerPoolEntry"]["player"]
+    entry["ownership"] = {"percentOwned": 1.0}
+    entry["stats"] = [
+        {"statSourceId": 1, "statSplitTypeId": 1, "scoringPeriodId": 2, "appliedTotal": 99}
+    ]
+    assert roster_hash(drifted) == base
+    moved = copy.deepcopy(FIXTURE)
+    moved["teams"][0]["roster"]["entries"][0]["lineupSlotId"] = 20
+    assert roster_hash(moved) != base
+    hurt = copy.deepcopy(FIXTURE)
+    hurt["teams"][0]["roster"]["entries"][0]["playerPoolEntry"]["player"]["injuryStatus"] = "OUT"
+    assert roster_hash(hurt) != base

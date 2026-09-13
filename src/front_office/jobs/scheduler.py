@@ -101,6 +101,10 @@ def enqueue_spend_report() -> None:
     _enqueue_occurrence("spend_report", "all", {}, BACKGROUND)
 
 
+def enqueue_prune() -> None:
+    _enqueue_occurrence("prune_snapshots", "all", {}, BACKGROUND)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -115,6 +119,9 @@ def build_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
     sched.add_job(
+        enqueue_prune, CronTrigger(hour=3, minute=0), id="prune_snapshots", replace_existing=True
+    )
+    sched.add_job(
         enqueue_cookie_health,
         CronTrigger(hour=6, minute=0),
         id="cookie_health",
@@ -122,6 +129,12 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_news_ingest, IntervalTrigger(hours=1), id="news_ingest", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_news_ingest,
+        CronTrigger(day_of_week="sun", hour="9-20", minute="15,30,45"),
+        id="news_ingest_sunday",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_research,
@@ -161,7 +174,7 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_lineup_proposals,
-        CronTrigger(day_of_week="sun", hour=8, minute=0),
+        CronTrigger(day_of_week="sun", hour=8, minute=45),
         id="lineup_sun",
         replace_existing=True,
     )
