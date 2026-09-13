@@ -151,7 +151,14 @@ def research_flagged_job(payload: dict[str, Any]) -> dict[str, Any]:
     return research_flagged()
 
 
+def roster_scan_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.agents.opportunity import roster_scan
+
+    return roster_scan(payload["slug"])
+
+
 HANDLERS = {
+    "roster_scan": roster_scan_job,
     "research_flagged": research_flagged_job,
     "news_ingest": news_ingest,
     "scout_triage": scout_triage,

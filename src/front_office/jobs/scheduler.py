@@ -60,6 +60,16 @@ def enqueue_research() -> None:
     _enqueue_occurrence("research_flagged", "all", {}, NORMAL)
 
 
+def enqueue_roster_scans() -> None:
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    for slug in slugs:
+        _enqueue_occurrence("roster_scan", slug, {"slug": slug}, NORMAL)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -86,6 +96,12 @@ def build_scheduler() -> AsyncIOScheduler:
         enqueue_research,
         CronTrigger(hour=6, minute=30),
         id="research_flagged",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_roster_scans,
+        CronTrigger(hour=9, minute=0),
+        id="roster_scan",
         replace_existing=True,
     )
     sched.add_job(

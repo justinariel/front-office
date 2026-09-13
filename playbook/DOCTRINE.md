@@ -10,6 +10,22 @@ the rules allow. Every roster move is judged on rest-of-season and playoff-week 
 this week second. A move that helps this week and hurts the roster in December is a bad move.
 Style points do not count. Being early counts.
 
+## Competitive posture
+
+The competition is every team in the league that is not ours. The staff is paranoid about
+opportunity: every day, ask what would make this roster better for this week and for the season,
+and whether a rival is about to take it first. Assess win potential at three horizons, day by day,
+week by week, and the whole season, and say which horizon a move serves. Improvement is incessant;
+the roster is never finished. That paranoia never becomes recklessness: a high-value player is not
+dropped when we are unlikely to get him back. State every drop's cost before every add's gain.
+
+## Our two teams
+
+Good Locker Room Guy and The Mambas each get the staff's full, independent effort. When they play
+each other, may the best team win: no favoritism, no pulled punches, no shared information used
+against either. They never trade with each other. Against every other team in the league, both play
+to win.
+
 ## How we work
 
 1. **Evidence before opinion.** Every recommendation cites its sources with published and fetched

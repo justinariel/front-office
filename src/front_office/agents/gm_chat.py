@@ -323,6 +323,39 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         return out
 
     @agent.tool
+    def get_league_landscape(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
+        """Every team's strength, this week's matchups and win odds, ESPN odds, rival needs."""
+        from front_office.analysis.league import landscape, rival_needs
+
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            snap = _latest_snapshot(s, t)
+            ours = {
+                x.espn_team_id
+                for x in s.execute(select(Team).where(Team.league_id == t.league_id)).scalars()
+            }
+            out = landscape(snap.payload, ours)
+            out["rival_needs"] = rival_needs(snap.payload, ours)
+            return out
+
+    @agent.tool
+    def get_upgrade_opportunities(
+        ctx: RunContext[Deps], team_slug: str | None = None
+    ) -> dict[str, Any]:
+        """Available players who beat our bench or a starter, with the drop and its cost."""
+        from front_office.analysis.upgrades import scan
+
+        settings = get_settings()
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            acct = s.get(EspnAccount, t.account_id)
+            cookies = espn_cookies(s, Vault(settings.secret_key), acct.name)
+            snap = _latest_snapshot(s, t)
+            payload, league_id, espn_team_id = snap.payload, t.league_id, t.espn_team_id
+        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+        return scan(reads, payload, league_id, espn_team_id)
+
+    @agent.tool
     def get_status(ctx: RunContext[Deps]) -> dict[str, Any]:
         """Execution modes, kill switch, and unsettled executions."""
         from front_office.execution.commands import owner_command
