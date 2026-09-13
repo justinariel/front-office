@@ -1,3 +1,4 @@
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from front_office.db.models import EspnAccount, PolicyFiring, Proposal, Team
@@ -28,7 +29,7 @@ def _team(db):
 
 def _proposal(db, team):
     p = Proposal(
-        proposal_key="k",
+        proposal_key=str(uuid.uuid4()),
         team_id=team.id,
         kind="lineup",
         scoring_period=1,
@@ -46,7 +47,7 @@ def test_enablement_needs_three_matches_and_no_mismatch(db):
     team = _team(db)
     policy = ensure_policy(db, team.id)
     assert ensure_policy(db, team.id).id == policy.id, "one policy per team"
-    for i in range(REQUIRED_MATCHES):
+    for _i in range(REQUIRED_MATCHES):
         p = _proposal(db, team)
         db.add(
             PolicyFiring(policy_version_id=policy.id, event_ref=f"proposal:{p.id}", mode="shadow")

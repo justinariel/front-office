@@ -39,7 +39,7 @@ def cached_kickoffs(session, season: int, week: int) -> dict[str, datetime]:
 
 
 def active_windows(now: datetime | None = None) -> list[dict[str, Any]]:
-    """Teams with a starter whose game kicks off within the next two hours (from the latest snapshot)."""
+    """Teams with a starter whose game kicks off within two hours, from the latest snapshot."""
     now = now or datetime.now(UTC)
     out = []
     with session_scope() as session:
@@ -108,7 +108,7 @@ def status_changes(
 
 
 def status_check(slug: str) -> dict[str, Any]:
-    """One thirty-second check: fresh roster read, diff against the last snapshot, fast card if needed."""
+    """One check: fresh roster read, diff against the last snapshot, fast card if needed."""
     settings = get_settings()
     with session_scope() as session:
         team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
