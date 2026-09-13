@@ -28,6 +28,7 @@ def _bot(monkeypatch, calls):
         "chat_fn",
         staticmethod(lambda key, slug, text, owner: calls.append((key, slug, text)) or "reply"),
     )
+    monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: True))
     return bot
 
 
@@ -40,7 +41,7 @@ def _message(author_id, content, channel_name="team-mambas", sent=None):
     channel = SimpleNamespace(id=555, name=channel_name, typing=lambda: _Typing(), send=send)
     author = SimpleNamespace(id=author_id, bot=False)
     return SimpleNamespace(
-        author=author, content=content, channel=channel, mentions=[], reference=None
+        id=9001, author=author, content=content, channel=channel, mentions=[], reference=None
     ), sent
 
 
@@ -61,3 +62,12 @@ def test_stranger_and_ops_channel_are_ignored(monkeypatch):
     msg, _ = _message(OWNER, "hi", channel_name="ops")
     asyncio.run(bot.on_message(msg))
     assert calls == []
+
+
+def test_unclaimed_message_is_skipped(monkeypatch):
+    calls = []
+    bot = _bot(monkeypatch, calls)
+    monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: False))
+    msg, sent = _message(OWNER, "hello?")
+    asyncio.run(bot.on_message(msg))
+    assert calls == [] and sent == []

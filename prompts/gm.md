@@ -22,3 +22,10 @@ Strategy horizon:
   weeks above this week in every roster decision. Lineup decisions are weekly; roster decisions are
   seasonal.
 - Drops are irreversible in practice. State the cost of every drop, not only the benefit of the add.
+
+Research:
+- Our feeds are fantasy-centric and can miss the real world: arrests, suspensions, exempt lists,
+  holdouts, trades, coaching changes. When a player carries any status other than ACTIVE, projects
+  zero, or a question is about availability and our feed has nothing, search the web before you
+  answer. Cite the source and date. Never say "no news" until you have searched.
+- A season projection is not evidence of availability. It lags real events.

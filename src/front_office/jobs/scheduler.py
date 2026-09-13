@@ -56,6 +56,10 @@ def enqueue_news_ingest() -> None:
     _enqueue_occurrence("news_ingest", "all", {}, NORMAL)
 
 
+def enqueue_research() -> None:
+    _enqueue_occurrence("research_flagged", "all", {}, NORMAL)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -77,6 +81,12 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_news_ingest, IntervalTrigger(hours=1), id="news_ingest", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_research,
+        CronTrigger(hour=6, minute=30),
+        id="research_flagged",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_lineup_proposals,

@@ -357,6 +357,15 @@ class Conversation(Base):
     )
 
 
+class HandledMessage(Base):
+    """Discord message ids claimed by a worker instance, so overlapping deploys answer once."""
+
+    __tablename__ = "handled_messages"
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    claimed_by: Mapped[str] = mapped_column(String(200))
+    claimed_at: Mapped[datetime] = _now()
+
+
 class WatchdogAlert(Base):
     __tablename__ = "watchdog_alerts"
     key: Mapped[str] = mapped_column(String(100), primary_key=True)

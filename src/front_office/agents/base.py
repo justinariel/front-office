@@ -62,6 +62,14 @@ def build_model(spec: str, effort: str | None = None):
     raise ValueError(f"unknown provider in {spec!r}")
 
 
+def web_search(max_uses: int = 4):
+    """Live web research as a native tool. Anthropic-operated; bills per search."""
+    from pydantic_ai import WebSearchTool
+    from pydantic_ai.capabilities import NativeTool
+
+    return NativeTool(WebSearchTool(max_uses=max_uses))
+
+
 def load_prompt(role: str) -> tuple[str, str]:
     text = (REPO_ROOT / "prompts" / f"{role}.md").read_text()
     return text, hashlib.sha256(text.encode()).hexdigest()

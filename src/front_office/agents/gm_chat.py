@@ -12,7 +12,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from sqlalchemy import select
 
-from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt
+from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt, web_search
 from front_office.agents.context import PRO_TEAMS, roster_context
 from front_office.db.models import (
     Conversation,
@@ -80,6 +80,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         "note his wish in the playbook. If the owner approves or rejects a card in words, use "
         "decide_card. If the owner steers ('never drop X', 'go live'), apply it with the tool and "
         "confirm in one line.\n\nDOCTRINE:\n" + doctrine,
+        capabilities=[web_search(max_uses=5)],
     )
 
     @agent.instructions

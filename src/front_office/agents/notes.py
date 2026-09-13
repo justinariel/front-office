@@ -10,7 +10,14 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import select
 
-from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.base import (
+    REPO_ROOT,
+    ROLE_MODELS,
+    build_model,
+    load_prompt,
+    run_recorded,
+    web_search,
+)
 from front_office.agents.context import roster_context
 from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
@@ -76,6 +83,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         model,
         output_type=Note,
         instructions=instructions + NOTE_INSTRUCTIONS,
+        capabilities=[web_search(max_uses=3)],
     )
     prompt = "NEWS AND CONTEXT:\n" + json.dumps(ctx, indent=1, default=str)
     note, report_id = run_recorded(

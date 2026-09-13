@@ -102,6 +102,9 @@ class FrontOfficeBot(discord.Client):
         """Owner commands (!...) and conversation with the GM."""
         if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
+        if not await asyncio.to_thread(self.claim_fn, message.id):
+            log.info("message %s already claimed by another instance", message.id)
+            return
         log.info(
             "owner message in %s: %d chars",
             getattr(message.channel, "name", "?"),
@@ -156,6 +159,12 @@ class FrontOfficeBot(discord.Client):
             mentions_bot=any(m.id == self.user.id for m in message.mentions),
             replies_to_bot=replies_to_bot,
         )
+
+    @staticmethod
+    def claim_fn(message_id: int) -> bool:
+        from front_office.chat.claims import claim_message
+
+        return claim_message(message_id)
 
     @staticmethod
     def chat_fn(key: str, team_slug: str | None, text: str, owner_id: int) -> str:

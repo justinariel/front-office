@@ -19,6 +19,7 @@ from front_office.jobs.scheduler import (
     enqueue_league_sync_all,
     enqueue_lineup_proposals,
     enqueue_news_ingest,
+    enqueue_research,
 )
 from front_office.redaction import configure_logging
 from front_office.settings import get_settings
@@ -114,6 +115,7 @@ async def run_worker() -> None:
     enqueue_league_sync_all()
     enqueue_lineup_proposals(scheduled=False)
     enqueue_news_ingest()
+    enqueue_research()
 
     if settings.discord_bot_token and settings.secret_key:
         from front_office.secrets_store import Vault, get_secret, put_secret

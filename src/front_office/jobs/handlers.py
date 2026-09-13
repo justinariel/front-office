@@ -145,7 +145,14 @@ def gm_notes_job(payload: dict[str, Any]) -> dict[str, Any]:
     return gm_notes(int(payload.get("team_id") or 0), [int(i) for i in payload["news_ids"]])
 
 
+def research_flagged_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.news.research import research_flagged
+
+    return research_flagged()
+
+
 HANDLERS = {
+    "research_flagged": research_flagged_job,
     "news_ingest": news_ingest,
     "scout_triage": scout_triage,
     "gm_notes": gm_notes_job,
