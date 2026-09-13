@@ -21,7 +21,6 @@ jobs:
     env:
       FO_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/front_office_test
       FO_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/front_office_test
-      FO_SECRET_KEY: ci-placeholder-not-a-real-key
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
