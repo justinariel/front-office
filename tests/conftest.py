@@ -14,7 +14,7 @@ TEST_URL = normalize_db_url(
 )
 # The application's own sessions (session_scope) must hit the test database too.
 os.environ["FO_DATABASE_URL"] = TEST_URL
-os.environ["FO_SECRET_KEY"] = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="  # tests never depend on the ambient key
+os.environ["FO_SECRET_KEY"] = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
 os.environ.setdefault("FO_DISCORD_BOT_TOKEN", "")
 
 
