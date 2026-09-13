@@ -98,7 +98,7 @@ def _check_add_drop(
     before: bool,
     add_status: str = "FREEAGENT",
 ) -> list[str]:
-    """Before: add has the expected status, drop is ours and unlocked. After: add ours, drop gone."""
+    """Before: add has the expected status, drop is ours and unlocked. After: swapped."""
     roster = {p.player_id: p for p in roster_players(payload, espn_team_id)}
     problems: list[str] = []
     ids = [i for i in (add_id, drop_id) if i is not None]
