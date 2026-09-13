@@ -399,6 +399,21 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         return run(question, my_answer)
 
     @agent.tool
+    def get_live_score(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
+        """During games: live score, ESPN's projected finals, and every player's points."""
+        from front_office.analysis.live import LIVE_VIEWS, live_matchup
+
+        settings = get_settings()
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            acct = s.get(EspnAccount, t.account_id)
+            cookies = espn_cookies(s, Vault(settings.secret_key), acct.name)
+            league_id, espn_team_id = t.league_id, t.espn_team_id
+        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+        payload = reads.league(league_id, views=LIVE_VIEWS)
+        return live_matchup(payload, espn_team_id) or {"error": "no matchup found for this week"}
+
+    @agent.tool
     def get_status(ctx: RunContext[Deps]) -> dict[str, Any]:
         """Execution modes, kill switch, and unsettled executions."""
         from front_office.execution.commands import owner_command
