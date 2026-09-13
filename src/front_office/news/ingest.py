@@ -141,6 +141,9 @@ def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
         n += 1
         if n % 500 == 0:
             session.flush()
+    if n == 0:
+        log.warning("sleeper dump returned no usable players; will retry next pass")
+        return 0
     set_setting(session, "sleeper_dump_at", datetime.now(UTC).isoformat())
     return n
 
