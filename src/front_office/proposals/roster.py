@@ -1,0 +1,204 @@
+"""Add/drop proposals: one card, one decision, the drop's cost stated (DOCTRINE)."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+
+from front_office.agents.base import REPO_ROOT
+from front_office.analysis.upgrades import _proj, clears_waivers_likelihood
+from front_office.chat.cards import post_decision_card
+from front_office.db.models import EspnAccount, Proposal, Team
+from front_office.db.session import get_setting, session_scope
+from front_office.espn.reads import EspnReadClient
+from front_office.espn.store import store_snapshot
+from front_office.projections.ingest import roster_players
+from front_office.proposals.service import create_or_supersede
+from front_office.secrets_store import Vault, espn_cookies
+from front_office.settings import get_settings
+
+
+def untouchables(slug: str) -> set[str]:
+    """Names under '## Untouchables' in the team playbook."""
+    text = (REPO_ROOT / "playbook" / f"{slug}.md").read_text()
+    m = re.search(r"## Untouchables\n(.*?)(?:\n## |\Z)", text, re.S)
+    if not m:
+        return set()
+    names = set()
+    for line in m.group(1).splitlines():
+        mm = re.match(r"- \*\*([^*]+)\*\*", line.strip())
+        if mm:
+            names.add(mm.group(1).strip().lower())
+    return names
+
+
+def find_free_agent(
+    reads: EspnReadClient, league_id: int, period: int, name: str
+) -> dict[str, Any] | None:
+    pool = reads.free_agents(league_id, period, None, limit=300)
+    wanted = name.strip().lower()
+    for e in pool:
+        if (e["player"].get("fullName") or "").lower() == wanted:
+            return e
+    for e in pool:
+        if wanted in (e["player"].get("fullName") or "").lower():
+            return e
+    return None
+
+
+def propose_add_drop(
+    slug: str, add_name: str, drop_name: str | None, why: list[str]
+) -> dict[str, Any]:
+    """Validate the move against live data and post a decision card. Returns what happened."""
+    settings = get_settings()
+    vault = Vault(settings.secret_key)
+    with session_scope() as session:
+        team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
+        account = session.get(EspnAccount, team.account_id)
+        cookies = espn_cookies(session, vault, account.name)
+        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+        payload = reads.league(team.league_id)
+        snap, _ = store_snapshot(session, team, payload)
+        period, season = int(payload["scoringPeriodId"]), int(payload["seasonId"])
+        players = roster_players(payload, team.espn_team_id)
+        counts = payload["settings"]["rosterSettings"]["lineupSlotCounts"]
+        max_roster = sum(int(c) for s_, c in counts.items() if int(s_) != 21)
+        roster_full = len([p for p in players if p.slot != 21]) >= max_roster
+        team_id, channel_id, team_name, league_id, espn_team_id = (
+            team.id,
+            team.discord_channel_id,
+            team.team_name,
+            team.league_id,
+            team.espn_team_id,
+        )
+        snapshot_id, settings_hash = snap.id, snap.settings_hash
+        owner_notes = get_setting(session, f"playbook_notes:{slug}", [])
+
+    fa = find_free_agent(reads, league_id, period, add_name)
+    if fa is None:
+        return {"ok": False, "reason": f"{add_name} is not in the free-agent pool"}
+    if fa.get("status") == "WAIVERS":
+        return {
+            "ok": False,
+            "reason": f"{fa['player']['fullName']} is on waivers; waiver claims cannot execute yet",
+        }
+    add_id = int(fa["player"]["id"])
+    add_wk, add_ssn = _proj(fa["player"], season, period)
+    add_owned = (fa["player"].get("ownership") or {}).get("percentOwned")
+
+    drop = None
+    if drop_name:
+        wanted = drop_name.strip().lower()
+        drop = next((p for p in players if p.name.lower() == wanted), None) or next(
+            (p for p in players if wanted in p.name.lower()), None
+        )
+        if drop is None:
+            return {"ok": False, "reason": f"{drop_name} is not on {team_name}"}
+        if drop.name.lower() in untouchables(slug):
+            return {
+                "ok": False,
+                "reason": f"{drop.name} is untouchable in the playbook; not proposing that drop",
+            }
+        if drop.lineup_locked or drop.roster_locked:
+            return {"ok": False, "reason": f"{drop.name} is locked (his game has started)"}
+    elif roster_full:
+        return {"ok": False, "reason": "roster is full; name the drop"}
+
+    drop_owned = None
+    drop_ssn = None
+    if drop:
+        entry = next(
+            e
+            for e in next(t for t in payload["teams"] if t["id"] == espn_team_id)["roster"][
+                "entries"
+            ]
+            if e["playerId"] == drop.player_id
+        )
+        drop_owned = (entry["playerPoolEntry"]["player"].get("ownership") or {}).get("percentOwned")
+        _, drop_ssn = _proj(entry["playerPoolEntry"]["player"], season, period)
+
+    items = [{"type": "ADD", "player_id": add_id, "name": fa["player"]["fullName"]}]
+    if drop:
+        items.append({"type": "DROP", "player_id": drop.player_id, "name": drop.name})
+    expires_at = datetime.now(UTC) + timedelta(hours=24)
+    gain = round((add_ssn or 0) - (drop_ssn or 0), 1)
+    headline = (
+        f"Add {fa['player']['fullName']}"
+        + (f", drop {drop.name}" if drop else "")
+        + f" ({'+' if gain >= 0 else ''}{gain} season)"
+    )
+    lines = [f"**Decision: {headline}**"]
+    for w in why[:3]:
+        lines.append(f"• {w}")
+    if drop:
+        lines.append(
+            f"• Drop cost: {drop.name} projects {drop_ssn or 0:.0f}, {drop_owned or 0:.0f}% owned, "
+            f"{clears_waivers_likelihood(drop_owned)}."
+        )
+    lines.append(
+        f"• {fa['player']['fullName']}: {add_ssn or 0:.0f} season, {add_wk or 0:.1f} this week, "
+        f"{add_owned or 0:.0f}% owned, status {fa['player'].get('injuryStatus')}."
+    )
+    lines.append("Expires in 24h. Detail in the thread.")
+    card = "\n".join(lines)
+    detail = "\n".join(
+        ["Roster move for " + team_name, ""]
+        + [f"- {i['type']}: {i['name']}" for i in items]
+        + ["", "Why:"]
+        + [f"- {w}" for w in why]
+        + ["", "Owner notes: " + ("; ".join(owner_notes) if owner_notes else "none")]
+    )
+
+    with session_scope() as session:
+        proposal, outcome = create_or_supersede(
+            session,
+            team_id=team_id,
+            kind="add_drop",
+            scoring_period=period,
+            items=items,
+            reasoning=card,
+            expected_gain=gain,
+            sources=[
+                {
+                    "source": "espn_snapshot",
+                    "snapshot_id": snapshot_id,
+                    "scoring_period": period,
+                    "settings_hash": settings_hash,
+                }
+            ],
+            expires_at=expires_at,
+            report_id=None,
+        )
+        if outcome == "unchanged" and proposal.discord_message_id:
+            return {"ok": True, "proposal_id": proposal.id, "outcome": "unchanged"}
+        proposal_id, version = proposal.id, proposal.version
+        old_msg = None
+        if outcome == "superseded" and proposal.supersedes_id:
+            old = session.get(Proposal, proposal.supersedes_id)
+            old_msg = old.discord_message_id if old else None
+    if channel_id and settings.discord_bot_token:
+        from front_office.chat.cards import update_card
+
+        if old_msg:
+            update_card(channel_id, old_msg, "Superseded by a newer card below.")
+        message_id = post_decision_card(
+            channel_id,
+            card,
+            detail,
+            proposal_id=proposal_id,
+            version=version,
+            role="gm",
+            thread_name=f"Roster move: {headline[:60]}",
+        )
+        with session_scope() as session:
+            session.get(Proposal, proposal_id).discord_message_id = message_id
+    return {
+        "ok": True,
+        "proposal_id": proposal_id,
+        "version": version,
+        "outcome": outcome,
+        "card": card,
+    }

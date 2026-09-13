@@ -79,6 +79,35 @@ def sanitized(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def add_drop_request_body(
+    team_id: int, scoring_period: int, member_id: str, add_id: int | None, drop_id: int | None
+) -> dict[str, Any]:
+    """FREEAGENT transaction as captured 2026-09-13: ADD and DROP items in one request."""
+    items: list[dict[str, Any]] = []
+    if add_id is not None:
+        items.append({"playerId": add_id, "type": "ADD", "toTeamId": team_id})
+    if drop_id is not None:
+        items.append({"playerId": drop_id, "type": "DROP", "fromTeamId": team_id})
+    return {
+        "isLeagueManager": False,
+        "teamId": team_id,
+        "type": "FREEAGENT",
+        "memberId": member_id,
+        "scoringPeriodId": scoring_period,
+        "executionType": "EXECUTE",
+        "items": items,
+    }
+
+
+def refusal_messages(body: Any) -> list[str]:
+    """ESPN refuses with a details list: [{message, type, resolution}]."""
+    if isinstance(body, dict) and isinstance(body.get("details"), list):
+        return [str(d.get("message") or d.get("type")) for d in body["details"]]
+    if isinstance(body, dict) and body.get("messages"):
+        return [str(m) for m in body["messages"]]
+    return []
+
+
 class EspnWriteClient:
     def __init__(
         self,
@@ -101,6 +130,20 @@ class EspnWriteClient:
         self, league_id: int, team_id: int, scoring_period: int, moves: list[LineupMove]
     ) -> WriteResult:
         body = lineup_request_body(team_id, scoring_period, self.member_id, moves)
+        return self._send(league_id, body)
+
+    def add_drop(
+        self,
+        league_id: int,
+        team_id: int,
+        scoring_period: int,
+        add_id: int | None,
+        drop_id: int | None,
+    ) -> WriteResult:
+        body = add_drop_request_body(team_id, scoring_period, self.member_id, add_id, drop_id)
+        return self._send(league_id, body)
+
+    def _send(self, league_id: int, body: dict[str, Any]) -> WriteResult:
         r = self.http.post(self.transactions_url(league_id), json=body, headers=HEADERS)
         try:
             data = r.json()

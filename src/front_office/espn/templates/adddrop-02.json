@@ -1,0 +1,108 @@
+{
+  "host": "lm-api-writes.fantasy.espn.com",
+  "method": "POST",
+  "path": "/apis/v3/games/ffl/seasons/2026/segments/0/leagues/1619287430/transactions/",
+  "query": "platformVersion=5a90d30cd38deb765f269b68b6109e99dd51d6b3",
+  "request_body": {
+    "executionType": "EXECUTE",
+    "isLeagueManager": false,
+    "items": [
+      {
+        "playerId": 4360078,
+        "toTeamId": 8,
+        "type": "ADD"
+      },
+      {
+        "fromTeamId": 8,
+        "playerId": 4697815,
+        "type": "DROP"
+      }
+    ],
+    "memberId": "{SWID}",
+    "scoringPeriodId": 1,
+    "teamId": 8,
+    "type": "FREEAGENT"
+  },
+  "request_headers": {
+    "accept": "application/json",
+    "accept-encoding": "gzip, deflate, br, zstd",
+    "accept-language": "en-US,en;q=0.9",
+    "connection": "keep-alive",
+    "content-type": "application/json",
+    "origin": "https://fantasy.espn.com",
+    "priority": "u=0",
+    "referer": "https://fantasy.espn.com/",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-site",
+    "sec-gpc": "1",
+    "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:155.0) Gecko/20100101 Firefox/155.0",
+    "x-fantasy-platform": "espn-fantasy-web",
+    "x-fantasy-source": "kona"
+  },
+  "response_body": {
+    "bidAmount": 0,
+    "executionType": "EXECUTE",
+    "id": "03a34c07-67d2-4dce-8a8b-e76cf82e8492",
+    "isActingAsTeamOwner": false,
+    "isLeagueManager": false,
+    "isPending": false,
+    "items": [
+      {
+        "fromLineupSlotId": -1,
+        "fromTeamId": 0,
+        "isKeeper": false,
+        "overallPickNumber": 0,
+        "playerId": 4360078,
+        "toLineupSlotId": 20,
+        "toTeamId": 8,
+        "type": "ADD"
+      },
+      {
+        "fromLineupSlotId": 20,
+        "fromTeamId": 8,
+        "isKeeper": false,
+        "overallPickNumber": 0,
+        "playerId": 4697815,
+        "toLineupSlotId": -1,
+        "toTeamId": 0,
+        "type": "DROP"
+      }
+    ],
+    "memberId": "{SWID}",
+    "proposedDate": 1789313271682,
+    "rating": 0,
+    "scoringPeriodId": 1,
+    "skipTransactionCounters": false,
+    "status": "EXECUTED",
+    "subOrder": 0,
+    "teamId": 8,
+    "type": "FREEAGENT"
+  },
+  "response_headers": {
+    "access-control-allow-credentials": "true",
+    "access-control-allow-methods": "GET,PUT,POST,DELETE,OPTIONS,HEAD",
+    "access-control-allow-origin": "https://fantasy.espn.com",
+    "access-control-expose-headers": "location,content-length,etag,if-none-match,X-Fantasy-Filter-Player-Count,X-Fantasy-Filter-Communication-Count,X-Fantasy-Filter-Schedule-Count,X-Fantasy-Filter-Transaction-Count,X-Fantasy-Role,X-Fantasy-Last-Update-League,X-Fantasy-Server-Time,X-Fantasy-Filter-TopicType-NOTE-Count,X-Fantasy-Filter-TopicType-POLL-Count,X-Fantasy-Filter-TopicType-MSG_BOARD-Count,X-Fantasy-Filter-TopicType-CHAT-Count,X-Fantasy-Filter-TopicType-EMAIL-Count,X-Fantasy-Filter-TopicType-OTHER-Count,X-Fantasy-Filter-TopicType-ACTIVITY_TRANSACTIONS-Count,X-Fantasy-Filter-TopicType-ACTIVITY_SETTINGS-Count,X-Fantasy-Filter-TopicType-ACTIVITY_STATUS-Count,X-Fantasy-Filter-TopicType-ACTIVITY_SCHEDULE-Count,X-Fantasy-Filter-TopicType-MSG_BOARD_GROUP-Count,X-Fantasy-Filter-TopicType-MSG_BOARD_MATCHUP-Count,X-Fantasy-Filter-TopicType-REMINDER_ACTIVATE-Count,X-Fantasy-Filter-TopicType-REMINDER_SCHEDULE-Count,X-Fantasy-Filter-TopicType-CHAT_ALL_MEMBERS-Count,X-Fantasy-Filter-TopicType-CHAT_DIRECT_MESSAGE-Count,Polling-Interval",
+    "cache-control": "must-revalidate",
+    "content-encoding": "gzip",
+    "content-type": "application/json;charset=utf-8",
+    "date": "Sun, 13 Sep 2026 15:27:51 GMT",
+    "expires": "-1",
+    "pragma": "no-cache",
+    "vary": "origin,accept-encoding",
+    "via": "1.1 7f5e874108eb5d210081683d61250340.cloudfront.net (CloudFront)",
+    "x-amz-cf-id": "DnDx3Ft_z38TZzr0MQAkgpj7-p2B-YPMFdI2qaO2VDcNXnoPWScFVg==",
+    "x-amz-cf-pop": "LAX54-P8",
+    "x-cache": "Miss from cloudfront",
+    "x-content-type-options": "nosniff",
+    "x-fantasy-role": "NONE",
+    "x-fantasy-server-time": "Sun, 13 Sep 2026 15:27:51 GMT",
+    "x-firefox-spdy": "h2",
+    "x-frame-options": "DENY",
+    "x-xss-protection": "0"
+  },
+  "response_status": 200,
+  "started": "2026-09-13T08:27:51.624-07:00",
+  "time_ms": 78
+}

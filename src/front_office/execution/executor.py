@@ -22,7 +22,9 @@ from front_office.espn.writes import (
     EspnWriteClient,
     EspnWriteError,
     LineupMove,
+    add_drop_request_body,
     lineup_request_body,
+    refusal_messages,
     sanitized,
 )
 from front_office.execution.guards import conflicting_execution, guard_reason
@@ -70,10 +72,56 @@ def _card(team: Team, proposal: Proposal, text_: str) -> None:
 
 
 def _moves(proposal: Proposal) -> list[LineupMove]:
+    if proposal.kind != "lineup":
+        return []
     return [
         LineupMove(int(i["player_id"]), int(i["from_slot"]), int(i["to_slot"]))
         for i in proposal.items
     ]
+
+
+def _add_drop_ids(proposal: Proposal) -> tuple[int | None, int | None]:
+    add = next((int(i["player_id"]) for i in proposal.items if i.get("type") == "ADD"), None)
+    drop = next((int(i["player_id"]) for i in proposal.items if i.get("type") == "DROP"), None)
+    return add, drop
+
+
+def _check_add_drop(
+    reads: EspnReadClient,
+    payload: dict[str, Any],
+    league_id: int,
+    espn_team_id: int,
+    period: int,
+    add_id: int | None,
+    drop_id: int | None,
+    before: bool,
+) -> list[str]:
+    """Before: add is a free agent, drop is ours and unlocked. After: add is ours, drop is gone."""
+    roster = {p.player_id: p for p in roster_players(payload, espn_team_id)}
+    problems: list[str] = []
+    ids = [i for i in (add_id, drop_id) if i is not None]
+    status = {}
+    if ids:
+        status = {int(e["player"]["id"]): e for e in reads.player_entries(league_id, period, ids)}
+    if add_id is not None:
+        e = status.get(add_id)
+        if before:
+            if e is None:
+                problems.append(f"player {add_id} not found")
+            elif e.get("status") != "FREEAGENT":
+                problems.append(f"add {add_id} is {e.get('status')} (team {e.get('onTeamId')})")
+        elif add_id not in roster:
+            problems.append(f"add {add_id} is not on our roster after the move")
+    if drop_id is not None:
+        p = roster.get(drop_id)
+        if before:
+            if p is None:
+                problems.append(f"drop {drop_id} is not on our roster")
+            elif p.lineup_locked or p.roster_locked:
+                problems.append(f"{p.name} is locked")
+        elif p is not None:
+            problems.append(f"drop {drop_id} is still on our roster")
+    return problems
 
 
 def _check_roster(
@@ -123,6 +171,8 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             ex.mode,
         )
         moves = _moves(proposal)
+        kind = proposal.kind
+        add_id, drop_id = _add_drop_ids(proposal)
         period = int(proposal.scoring_period)
         snap_settings = None
         src = (proposal.sources or [{}])[0]
@@ -159,10 +209,14 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             t = session.get(Team, team_db_id)
             snap, _ = store_snapshot(session, t, payload)
             fresh_settings = snap.settings_hash
-            conflict = conflicting_execution(
-                session, team_db_id, {m.player_id for m in moves}, execution_id
+            touched = {m.player_id for m in moves} | {i for i in (add_id, drop_id) if i}
+            conflict = conflicting_execution(session, team_db_id, touched, execution_id)
+        if kind == "lineup":
+            problems = _check_roster(payload, espn_team_id, moves, want_from=True)
+        else:
+            problems = _check_add_drop(
+                reads, payload, league_id, espn_team_id, period, add_id, drop_id, before=True
             )
-        problems = _check_roster(payload, espn_team_id, moves, want_from=True)
         if snap_settings and fresh_settings != snap_settings:
             problems.append("league settings changed since the proposal")
         if conflict:
@@ -181,19 +235,23 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                 p = session.get(Proposal, proposal_id)
                 p.status = "stale"
                 t = session.get(Team, team_db_id)
-                _card(t, p, "Not executed: the roster changed. A fresh card will follow.")
-                enqueue(
-                    session,
-                    "lineup_proposal",
-                    {"slug": t.slug, "scheduled": False},
-                    idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
-                    priority=URGENT,
-                )
+                _card(t, p, "Not executed: the situation changed. " + "; ".join(problems)[:300])
+                if kind == "lineup":
+                    enqueue(
+                        session,
+                        "lineup_proposal",
+                        {"slug": t.slug, "scheduled": False},
+                        idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
+                        priority=URGENT,
+                    )
             return {"failed": "state_changed", "problems": problems}
 
         # ---- persist intent before any network call
         member = cookies["SWID"]
-        body = lineup_request_body(espn_team_id, period, member, moves)
+        if kind == "lineup":
+            body = lineup_request_body(espn_team_id, period, member, moves)
+        else:
+            body = add_drop_request_body(espn_team_id, period, member, add_id, drop_id)
         _set_state(
             execution_id,
             job_token,
@@ -210,7 +268,7 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                 _card(
                     session.get(Team, team_db_id),
                     p,
-                    "Shadow mode: validated, nothing sent. Flip lineup to live to execute.",
+                    f"Shadow mode: validated, nothing sent. Go live on {kind} moves to execute.",
                 )
             return {"shadow": True}
 
@@ -228,7 +286,10 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             if res.rowcount != 1:
                 return {"aborted": "lost ownership before send"}
         try:
-            result = writes.lineup(league_id, espn_team_id, period, moves)
+            if kind == "lineup":
+                result = writes.lineup(league_id, espn_team_id, period, moves)
+            else:
+                result = writes.add_drop(league_id, espn_team_id, period, add_id, drop_id)
         except (httpx.TimeoutException, httpx.TransportError, EspnWriteError) as e:
             _set_state(
                 execution_id,
@@ -257,7 +318,16 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
 
         time.sleep(2)
         after = reads.league(league_id)
-        problems = _check_roster(after, espn_team_id, moves, want_from=False)
+        if kind == "lineup":
+            problems = _check_roster(after, espn_team_id, moves, want_from=False)
+            still_before = not _check_roster(after, espn_team_id, moves, want_from=True)
+        else:
+            problems = _check_add_drop(
+                reads, after, league_id, espn_team_id, period, add_id, drop_id, before=False
+            )
+            still_before = not _check_add_drop(
+                reads, after, league_id, espn_team_id, period, add_id, drop_id, before=True
+            )
         with session_scope() as session:
             t = session.get(Team, team_db_id)
             snap_after, _ = store_snapshot(session, t, after)
@@ -281,12 +351,8 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                 p.status = "executed"
                 _card(session.get(Team, team_db_id), p, "✅ Executed and verified on ESPN.")
             return {"verified": True}
-        if (
-            not result.executed
-            and result.status_code < 500
-            and not _check_roster(after, espn_team_id, moves, want_from=True)
-        ):
-            msg = (result.body or {}).get("messages") if isinstance(result.body, dict) else None
+        if not result.executed and result.status_code < 500 and still_before:
+            msg = refusal_messages(result.body) or None
             _set_state(
                 execution_id,
                 job_token,
@@ -344,13 +410,21 @@ def reconcile(execution_id: int) -> dict[str, Any]:
         cookies = espn_cookies(session, vault, account.name)
         league_id, espn_team_id = team.league_id, team.espn_team_id
         moves = _moves(proposal)
+        kind = proposal.kind
+        add_id, drop_id = _add_drop_ids(proposal)
+        period = int(proposal.scoring_period)
         team_db_id, proposal_id = team.id, proposal.id
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     verdicts = []
     for _ in range(2):
         payload = reads.league(league_id)
-        applied = not _check_roster(payload, espn_team_id, moves, want_from=False)
-        not_applied = not _check_roster(payload, espn_team_id, moves, want_from=True)
+        if kind == "lineup":
+            applied = not _check_roster(payload, espn_team_id, moves, want_from=False)
+            not_applied = not _check_roster(payload, espn_team_id, moves, want_from=True)
+        else:
+            args = (reads, payload, league_id, espn_team_id, period, add_id, drop_id)
+            applied = not _check_add_drop(*args, before=False)
+            not_applied = not _check_add_drop(*args, before=True)
         verdicts.append("applied" if applied else "not_applied" if not_applied else "ambiguous")
         time.sleep(5)
     verdict = verdicts[-1] if verdicts[0] == verdicts[1] else "ambiguous"
@@ -374,13 +448,14 @@ def reconcile(execution_id: int) -> dict[str, Any]:
                 "Not applied at ESPN. Nothing is resent automatically; "
                 "a fresh card will follow if still useful.",
             )
-            enqueue(
-                session,
-                "lineup_proposal",
-                {"slug": t.slug, "scheduled": False},
-                idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
-                priority=URGENT,
-            )
+            if kind == "lineup":
+                enqueue(
+                    session,
+                    "lineup_proposal",
+                    {"slug": t.slug, "scheduled": False},
+                    idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
+                    priority=URGENT,
+                )
         else:
             ex.state = "uncertain"
             post_ops(

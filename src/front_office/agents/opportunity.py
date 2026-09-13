@@ -126,7 +126,7 @@ def roster_scan(slug: str) -> dict[str, Any]:
         text = f"**Opportunity ({note.horizon}): {note.headline}**\n" + "\n".join(
             f"• {b}" for b in note.bullets[:4]
         )
-        text += "\nSay `do it` and I log it; the add/drop card follows once roster moves execute."
+        text += "\nSay `do it` and a card with Approve and Reject follows."
         post_message(settings.discord_bot_token, channel_id, text, role="gm")
     return {
         "opportunities": len(opportunities),

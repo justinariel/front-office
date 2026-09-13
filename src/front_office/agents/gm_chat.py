@@ -356,6 +356,24 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         return scan(reads, payload, league_id, espn_team_id)
 
     @agent.tool
+    def propose_add_drop(
+        ctx: RunContext[Deps],
+        add_name: str,
+        drop_name: str | None,
+        reasons: list[str],
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        """Post a one-decision add/drop card. Only after the owner asks for the move."""
+        from front_office.proposals.roster import propose_add_drop as run
+
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            slug = t.slug
+        out = run(slug, add_name, drop_name, reasons[:3])
+        out.pop("card", None)
+        return out
+
+    @agent.tool
     def get_status(ctx: RunContext[Deps]) -> dict[str, Any]:
         """Execution modes, kill switch, and unsettled executions."""
         from front_office.execution.commands import owner_command

@@ -103,6 +103,26 @@ class EspnReadClient:
         r.raise_for_status()
         return r.json().get("players", [])
 
+    def player_entries(
+        self, league_id: int, scoring_period: int, player_ids: list[int]
+    ) -> list[dict[str, Any]]:
+        """Current status for specific players: ONTEAM (with onTeamId), FREEAGENT, or WAIVERS."""
+        import json
+
+        r = self.http.get(
+            self.league_url(league_id),
+            params=[("view", "kona_player_info"), ("scoringPeriodId", str(scoring_period))],
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "X-Fantasy-Filter": json.dumps({"players": {"filterIds": {"value": player_ids}}}),
+            },
+        )
+        if r.status_code in (401, 403):
+            raise CookieError(f"ESPN returned {r.status_code} for player lookup")
+        r.raise_for_status()
+        return r.json().get("players", [])
+
     def probe(self, league_id: int) -> dict[str, Any]:
         """Cheapest authenticated read: settings only."""
         return self.league(league_id, views=("mSettings",))

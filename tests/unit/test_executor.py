@@ -55,9 +55,27 @@ class FakeReads:
         pass
 
     payload = None
+    pool = {}  # player_id -> status for players not on our roster
 
     def league(self, league_id, **kw):
         return copy.deepcopy(FakeReads.payload)
+
+    def player_entries(self, league_id, period, ids):
+        team = next(t for t in FakeReads.payload["teams"] if t["id"] == 1)
+        ours = {e["playerId"] for e in team["roster"]["entries"]}
+        out = []
+        for pid in ids:
+            if pid in ours:
+                out.append({"player": {"id": pid}, "status": "ONTEAM", "onTeamId": 1})
+            else:
+                out.append(
+                    {
+                        "player": {"id": pid},
+                        "status": FakeReads.pool.get(pid, "FREEAGENT"),
+                        "onTeamId": 0,
+                    }
+                )
+        return out
 
 
 class FakeWrites:
@@ -66,6 +84,32 @@ class FakeWrites:
 
     def __init__(self, *a, **k):
         pass
+
+    def add_drop(self, league_id, team_id, period, add_id, drop_id):
+        FakeWrites.calls += 1
+        if FakeWrites.behavior == "reject":
+            return WriteResult(409, {"details": [{"message": "Too many players"}]}, False, None)
+        team = next(t for t in FakeReads.payload["teams"] if t["id"] == 1)
+        entries = team["roster"]["entries"]
+        entries[:] = [e for e in entries if e["playerId"] != drop_id]
+        if add_id is not None:
+            entries.append(
+                {
+                    "playerId": add_id,
+                    "lineupSlotId": 20,
+                    "playerPoolEntry": {
+                        "player": {
+                            "id": add_id,
+                            "fullName": "New Guy",
+                            "defaultPositionId": 3,
+                            "proTeamId": 1,
+                            "injuryStatus": "ACTIVE",
+                            "eligibleSlots": [4, 23, 20],
+                        }
+                    },
+                }
+            )
+        return WriteResult(200, {"status": "EXECUTED", "id": "tx"}, True, "tx")
 
     def lineup(self, league_id, team_id, period, moves):
         FakeWrites.calls += 1
@@ -134,12 +178,12 @@ def executor_settings_hash():
     return settings_hash(FIXTURE)
 
 
-def _approved_execution(ids, items=None):
+def _approved_execution(ids, items=None, kind="lineup"):
     with session_scope() as s:
         p, _ = create_or_supersede(
             s,
             team_id=ids["team"],
-            kind="lineup",
+            kind=kind,
             scoring_period=2,
             items=items
             or [
@@ -238,3 +282,30 @@ def test_kill_switch_blocks(world):
     ex_id = _approved_execution(world)
     out = executor.run_execution(ex_id, "tok-1")
     assert out == {"failed": "kill_switch"} and FakeWrites.calls == 0
+
+
+def test_add_drop_happy_path(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:add_drop", "live")
+    ex_id = _approved_execution(
+        world,
+        items=[{"type": "ADD", "player_id": 5555}, {"type": "DROP", "player_id": B}],
+        kind="add_drop",
+    )
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"verified": True} and FakeWrites.calls == 1
+    assert _state(ex_id)[0] == "verified"
+
+
+def test_add_drop_refused_when_target_is_on_waivers(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:add_drop", "live")
+    FakeReads.pool[5556] = "WAIVERS"
+    ex_id = _approved_execution(
+        world,
+        items=[{"type": "ADD", "player_id": 5556}, {"type": "DROP", "player_id": B}],
+        kind="add_drop",
+    )
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out["failed"] == "state_changed" and FakeWrites.calls == 0
+    FakeReads.pool.clear()

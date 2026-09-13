@@ -27,6 +27,7 @@ class RosterPlayer:
     injury_status: str
     lineup_locked: bool
     kickoff: datetime | None = None
+    roster_locked: bool = False
 
     @property
     def playable(self) -> bool:
@@ -65,6 +66,7 @@ def roster_players(payload: dict[str, Any], espn_team_id: int) -> list[RosterPla
                 projection=_weekly_projection(p, season, period),
                 injury_status=p.get("injuryStatus", "ACTIVE") or "ACTIVE",
                 lineup_locked=bool(pe.get("lineupLocked")),
+                roster_locked=bool(pe.get("rosterLocked")),
             )
         )
     return out
