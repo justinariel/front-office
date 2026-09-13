@@ -9,6 +9,9 @@ EXPECTED = {
     "research_flagged",
     "roster_scan",
     "kickoff_tick",
+    "briefing",
+    "weekly_review",
+    "spend_report",
 }
 
 

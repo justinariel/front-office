@@ -1,0 +1,216 @@
+"""Tuesday review: decision quality at decision time, realized outcomes, and hindsight, per team."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+
+from front_office.chat.surface import post_message
+from front_office.db.models import (
+    DecisionRecord,
+    EspnAccount,
+    Execution,
+    LeagueSnapshot,
+    Outcome,
+    Proposal,
+    Team,
+)
+from front_office.db.session import session_scope
+from front_office.espn.reads import EspnReadClient
+from front_office.optimizer.lineup import optimize
+from front_office.projections.ingest import BENCH, IR, RosterPlayer, roster_players
+from front_office.secrets_store import Vault, espn_cookies
+from front_office.settings import get_settings
+
+
+def actual_points(payload: dict[str, Any], espn_team_id: int, period: int) -> dict[int, float]:
+    """Actual fantasy points (ESPN stat source 0) per rostered player for a scoring period."""
+    out: dict[int, float] = {}
+    team = next(t for t in payload["teams"] if t["id"] == espn_team_id)
+    for e in team["roster"]["entries"]:
+        p = e["playerPoolEntry"]["player"]
+        for r in p.get("stats", []):
+            if (
+                r.get("statSourceId") == 0
+                and r.get("statSplitTypeId") == 1
+                and r.get("scoringPeriodId") == period
+            ):
+                v = r.get("appliedTotal")
+                if isinstance(v, int | float):
+                    out[int(p["id"])] = float(v)
+    return out
+
+
+def lineup_points(
+    players: list[RosterPlayer],
+    actual: dict[int, float],
+    slots_by_player: dict[int, int] | None = None,
+) -> float:
+    total = 0.0
+    for p in players:
+        slot = slots_by_player.get(p.player_id, p.slot) if slots_by_player else p.slot
+        if slot not in (BENCH, IR):
+            total += actual.get(p.player_id, 0.0)
+    return round(total, 1)
+
+
+def hindsight_optimal(
+    players: list[RosterPlayer], actual: dict[int, float], slot_counts: dict
+) -> float:
+    replay = [
+        RosterPlayer(
+            p.player_id,
+            p.name,
+            p.position,
+            p.nfl_team,
+            p.slot,
+            p.eligible_slots,
+            actual.get(p.player_id, 0.0),
+            "ACTIVE",
+            False,
+        )
+        for p in players
+    ]
+    return optimize(replay, slot_counts).total_projected
+
+
+def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
+    settings = get_settings()
+    with session_scope() as session:
+        team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
+        acct = session.get(EspnAccount, team.account_id)
+        cookies = espn_cookies(session, Vault(settings.secret_key), acct.name)
+        snap = session.execute(
+            select(LeagueSnapshot)
+            .where(LeagueSnapshot.team_id == team.id)
+            .order_by(LeagueSnapshot.taken_at.desc())
+            .limit(1)
+        ).scalar_one()
+        current = int(snap.payload["scoringPeriodId"])
+        week = period or max(1, current - 1)
+        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+        payload = reads.league(team.league_id, scoring_period=week)
+        players = roster_players(payload, team.espn_team_id)
+        actual = actual_points(payload, team.espn_team_id, week)
+        started = lineup_points(players, actual)
+        best = hindsight_optimal(
+            players, actual, payload["settings"]["rosterSettings"]["lineupSlotCounts"]
+        )
+        match = next(
+            (
+                m
+                for m in payload.get("schedule", [])
+                if m.get("matchupPeriodId") == week
+                and team.espn_team_id
+                in (m.get("home", {}).get("teamId"), m.get("away", {}).get("teamId"))
+            ),
+            None,
+        )
+        result = None
+        if match:
+            side = "home" if match["home"]["teamId"] == team.espn_team_id else "away"
+            other = "away" if side == "home" else "home"
+            us, them = match[side].get("totalPoints"), match[other].get("totalPoints")
+            result = {
+                "us": us,
+                "them": them,
+                "won": match.get("winner", "").upper() == side.upper(),
+            }
+        # decision quality from frozen records for cards made during that week
+        records = (
+            session.execute(
+                select(DecisionRecord)
+                .join(Proposal, Proposal.id == DecisionRecord.proposal_id)
+                .where(DecisionRecord.team_id == team.id, Proposal.scoring_period == week)
+            )
+            .scalars()
+            .all()
+        )
+        expected_delta = sum(
+            float(r.expected_points.get("staff", 0)) - float(r.expected_points.get("unchanged", 0))
+            for r in records
+        )
+        realized_delta = 0.0
+        for r in records:
+            unchanged = {
+                int(k): int(v) for k, v in (r.unchanged_choice.get("lineup") or {}).items()
+            }
+            staff_slots = {}
+            for _slot_label, pid in (r.staff_choice.get("lineup") or {}).items():
+                if pid is not None:
+                    staff_slots[int(pid)] = 0  # any starting slot counts
+            staff_pts = sum(actual.get(pid, 0.0) for pid in staff_slots)
+            unchanged_pts = sum(
+                actual.get(pid, 0.0) for pid, slot in unchanged.items() if slot not in (BENCH, IR)
+            )
+            realized_delta += staff_pts - unchanged_pts
+            session.add(
+                Outcome(
+                    decision_record_id=r.id,
+                    realized_points={"staff": staff_pts, "unchanged": unchanged_pts},
+                )
+            )
+        props = (
+            session.execute(
+                select(Proposal).where(Proposal.team_id == team.id, Proposal.scoring_period == week)
+            )
+            .scalars()
+            .all()
+        )
+        execs = (
+            session.execute(select(Execution).where(Execution.team_id == team.id)).scalars().all()
+        )
+        exec_ok = sum(1 for e in execs if e.state == "verified")
+        proj_err = [
+            abs((p.projection or 0.0) - actual.get(p.player_id, 0.0))
+            for p in players
+            if p.slot not in (BENCH, IR) and p.projection is not None
+        ]
+        mae = round(sum(proj_err) / len(proj_err), 1) if proj_err else None
+        channel_id, team_name = team.discord_channel_id, team.team_name
+    lines = [
+        f"**Week {week} review: {'W' if result and result['won'] else 'L' if result else '?'} {result['us'] if result else started}–{result['them'] if result else '?'}**"
+    ]
+    lines.append(
+        f"• Started {started} · best possible {best} · left on bench {round(best - started, 1)}."
+    )
+    if records:
+        lines.append(
+            f"• Staff cards: expected +{round(expected_delta, 1)} at decision time, realized {'+' if realized_delta >= 0 else ''}{round(realized_delta, 1)} vs your unchanged lineup."
+        )
+    else:
+        lines.append(
+            "• No lineup card was needed this week; the lineup was already optimal on projections."
+        )
+    by_status: dict[str, int] = {}
+    for p in props:
+        by_status[p.status] = by_status.get(p.status, 0) + 1
+    lines.append(
+        f"• Cards: {len(props)} ({', '.join(f'{k} {v}' for k, v in by_status.items()) or 'none'}) · executions verified {exec_ok}/{len(execs)}."
+    )
+    if mae is not None:
+        lines.append(f"• Projection error on starters: {mae} pts per player (ESPN).")
+    text = "\n".join(lines)
+    if channel_id and settings.discord_bot_token:
+        post_message(settings.discord_bot_token, channel_id, text, role="gm")
+    return {
+        "week": week,
+        "started": started,
+        "best": best,
+        "result": result,
+        "expected_delta": expected_delta,
+        "realized_delta": realized_delta,
+        "cards": len(props),
+        "mae": mae,
+        "team": team_name,
+    }
+
+
+def weekly_reviews() -> dict[str, Any]:
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    return {slug: team_review(slug) for slug in slugs}

@@ -181,7 +181,28 @@ def lineup_explain_job(payload: dict[str, Any]) -> dict[str, Any]:
     return explain_in_thread(int(payload["proposal_id"]), payload["context"])
 
 
+def briefing_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.agents.briefing import morning_briefing
+
+    return morning_briefing()
+
+
+def weekly_review_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.reports.review import weekly_reviews
+
+    return weekly_reviews()
+
+
+def spend_report_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.reports.spend import post_spend_report
+
+    return post_spend_report()
+
+
 HANDLERS = {
+    "briefing": briefing_job,
+    "weekly_review": weekly_review_job,
+    "spend_report": spend_report_job,
     "status_check": status_check_job,
     "policy_check": policy_check_job,
     "lineup_explain": lineup_explain_job,

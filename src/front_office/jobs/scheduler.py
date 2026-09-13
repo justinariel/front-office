@@ -89,6 +89,18 @@ def kickoff_tick() -> None:
             )
 
 
+def enqueue_briefing() -> None:
+    _enqueue_occurrence("briefing", "all", {}, NORMAL)
+
+
+def enqueue_weekly_review() -> None:
+    _enqueue_occurrence("weekly_review", "all", {}, BACKGROUND)
+
+
+def enqueue_spend_report() -> None:
+    _enqueue_occurrence("spend_report", "all", {}, BACKGROUND)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -119,6 +131,21 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         kickoff_tick, IntervalTrigger(seconds=30), id="kickoff_tick", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_briefing, CronTrigger(hour=7, minute=30), id="briefing", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_weekly_review,
+        CronTrigger(day_of_week="tue", hour=9, minute=0),
+        id="weekly_review",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_spend_report,
+        CronTrigger(day_of_week="mon", hour=9, minute=0),
+        id="spend_report",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_roster_scans,
