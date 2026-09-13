@@ -38,13 +38,53 @@ def _persona(role: str, content: str) -> str:
     return (f"**{name}**\n{content}" if name else content)[:2000]
 
 
-def post_message(token: str, channel_id: int, content: str, *, role: str = "ops") -> int:
-    r = _request(
-        token, "POST", f"/channels/{channel_id}/messages", json={"content": _persona(role, content)}
-    )
+def post_message(
+    token: str,
+    channel_id: int,
+    content: str,
+    *,
+    role: str = "ops",
+    components: list[dict] | None = None,
+) -> int:
+    body: dict = {"content": _persona(role, content)}
+    if components:
+        body["components"] = components
+    r = _request(token, "POST", f"/channels/{channel_id}/messages", json=body)
     if r.status_code >= 300:
         raise RuntimeError(f"discord post failed: {r.status_code} {r.text[:120]}")
     return int(r.json()["id"])
+
+
+def edit_message(
+    token: str,
+    channel_id: int,
+    message_id: int,
+    content: str,
+    *,
+    role: str = "gm",
+    clear_buttons: bool = True,
+) -> bool:
+    body: dict = {"content": _persona(role, content)}
+    if clear_buttons:
+        body["components"] = []
+    r = _request(token, "PATCH", f"/channels/{channel_id}/messages/{message_id}", json=body)
+    return r.status_code < 300
+
+
+def decision_buttons(proposal_id: int, version: int) -> list[dict]:
+    approve = {
+        "type": 2,
+        "style": 3,
+        "label": "Approve & Execute",
+        "custom_id": f"approve:{proposal_id}:{version}",
+    }
+    reject = {
+        "type": 2,
+        "style": 4,
+        "label": "Reject",
+        "custom_id": f"reject:{proposal_id}:{version}",
+    }
+    return [{"type": 1, "components": [approve, reject]}]
 
 
 def create_thread(token: str, channel_id: int, message_id: int, name: str) -> int:

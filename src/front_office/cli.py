@@ -532,6 +532,35 @@ def _publish_playbook(team: str, post: bool) -> None:
 
 
 @app.command()
+def propose(
+    team: str = typer.Option(..., help="team slug"),
+    scheduled: bool = False,
+    post: bool = typer.Option(True, help="post the card to Discord"),
+) -> None:
+    """Run the lineup proposal pipeline for one team now."""
+    from front_office.proposals.lineup import propose_lineup
+
+    out = propose_lineup(team, scheduled=scheduled, post=post)
+    for k, v in out.items():
+        console.print(f"{k}: {v}")
+
+
+@app.command()
+def executions(limit: int = 10) -> None:
+    """Recent executions and their states."""
+    from front_office.db.models import Execution
+
+    with session_scope() as session:
+        for ex in session.execute(
+            select(Execution).order_by(Execution.id.desc()).limit(limit)
+        ).scalars():
+            console.print(
+                f"#{ex.id} team {ex.team_id} {ex.authorization_kind}:{ex.authorization_ref} "
+                f"{ex.state} ({ex.mode}) {ex.reconciliation or ''}"
+            )
+
+
+@app.command()
 def worker() -> None:
     """Run the worker: heartbeat, jobs, scheduler, and the Discord bot."""
     from front_office.worker import main

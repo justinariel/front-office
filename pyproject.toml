@@ -20,6 +20,7 @@ dependencies = [
     "pydantic-ai>=1.0",
     "anthropic>=1.0",
     "openai>=1.50",
+    "scipy>=1.18.1",
 ]
 
 [project.scripts]

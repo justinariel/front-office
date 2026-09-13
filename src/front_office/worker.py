@@ -14,7 +14,11 @@ from front_office.db.models import Heartbeat
 from front_office.db.session import session_scope
 from front_office.jobs import queue
 from front_office.jobs.handlers import HANDLERS
-from front_office.jobs.scheduler import build_scheduler, enqueue_league_sync_all
+from front_office.jobs.scheduler import (
+    build_scheduler,
+    enqueue_league_sync_all,
+    enqueue_lineup_proposals,
+)
 from front_office.redaction import configure_logging
 from front_office.settings import get_settings
 
@@ -67,7 +71,7 @@ async def _run_job(job_id: int, kind: str, payload: dict, token: str, lease: int
 
     ka = asyncio.create_task(keepalive())
     try:
-        result = await asyncio.to_thread(handler, payload)
+        result = await asyncio.to_thread(handler, {**payload, "_job_token": token})
         with session_scope() as session:
             if queue.complete(session, job_id, token, result if isinstance(result, dict) else None):
                 log.info("job %s %s done: %s", job_id, kind, result)
@@ -107,6 +111,7 @@ async def run_worker() -> None:
     sched = build_scheduler()
     sched.start()
     enqueue_league_sync_all()
+    enqueue_lineup_proposals(scheduled=False)
 
     if settings.discord_bot_token and settings.secret_key:
         from front_office.secrets_store import Vault, get_secret, put_secret

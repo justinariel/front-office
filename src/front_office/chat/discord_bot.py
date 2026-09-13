@@ -49,14 +49,64 @@ def invite_url(client_id: int) -> str:
     return discord.utils.oauth_url(client_id, permissions=bot_permissions(), scopes=("bot",))
 
 
+class DecisionButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"(?P<action>approve|reject):(?P<pid>[0-9]+):(?P<ver>[0-9]+)",
+):
+    """Approve or Reject button on a proposal card. Survives restarts: matched by custom_id."""
+
+    def __init__(self, action: str, pid: int, ver: int):
+        style = discord.ButtonStyle.success if action == "approve" else discord.ButtonStyle.danger
+        label = "Approve & Execute" if action == "approve" else "Reject"
+        super().__init__(
+            discord.ui.Button(label=label, style=style, custom_id=f"{action}:{pid}:{ver}")
+        )
+        self.action, self.pid, self.ver = action, pid, ver
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Button, match, /
+    ):
+        return cls(match["action"], int(match["pid"]), int(match["ver"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        from front_office.execution.decisions import handle_decision
+
+        await interaction.response.defer(ephemeral=True)
+        outcome = await asyncio.to_thread(
+            handle_decision,
+            self.action,
+            self.pid,
+            self.ver,
+            interaction.user.id,
+            interaction.message.id,
+        )
+        await interaction.followup.send(outcome.message, ephemeral=True)
+
+
 class FrontOfficeBot(discord.Client):
     def __init__(self, settings: Settings):
         intents = discord.Intents.default()
+        intents.message_content = True
         super().__init__(intents=intents)
         self.settings = settings
 
+    async def setup_hook(self) -> None:
+        self.add_dynamic_items(DecisionButton)
+
     async def on_ready(self) -> None:
         log.info("discord connected as %s", self.user)
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Owner commands; see execution/commands.py."""
+        if message.author.id != self.settings.discord_owner_id or not message.content.startswith(
+            "!"
+        ):
+            return
+        from front_office.execution.commands import owner_command
+
+        reply = await asyncio.to_thread(owner_command, message.content)
+        await message.reply(reply[:1900], mention_author=False)
 
 
 async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:

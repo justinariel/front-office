@@ -168,6 +168,7 @@ class Proposal(Base):
     proposal_key: Mapped[str] = mapped_column(String(36), index=True)
     team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"))
     kind: Mapped[str] = mapped_column(String(30))
+    scoring_period: Mapped[int] = mapped_column(Integer, default=0)
     version: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(30), default="open")
     items: Mapped[list[Any]] = mapped_column(JSONB)

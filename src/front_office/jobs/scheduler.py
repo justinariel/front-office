@@ -42,6 +42,16 @@ def enqueue_league_sync_all() -> None:
         _enqueue_occurrence("league_sync", slug, {"slug": slug}, NORMAL)
 
 
+def enqueue_lineup_proposals(scheduled: bool = True) -> None:
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    for slug in slugs:
+        _enqueue_occurrence("lineup_proposal", slug, {"slug": slug, "scheduled": scheduled}, NORMAL)
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 

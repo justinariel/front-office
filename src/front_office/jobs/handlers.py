@@ -40,6 +40,8 @@ def league_sync(payload: dict[str, Any]) -> dict[str, Any]:
         mark_account(session, account, ok=True)
         snap, inserted = store_snapshot(session, team, data)
         summary = summarize(data, team.team_name)
+        if inserted:
+            _maybe_propose(session, team, data)
         return {
             "snapshot_id": snap.id,
             "inserted": inserted,
@@ -47,6 +49,44 @@ def league_sync(payload: dict[str, Any]) -> dict[str, Any]:
             "settings_hash": snap.settings_hash,
             "my_team": (summary.get("my_team") or {}).get("name"),
         }
+
+
+MIN_GAIN = 1.0
+
+
+def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
+    """Event-driven cards: when a fresh snapshot shows a worthwhile move, queue a proposal."""
+    from front_office.jobs.queue import NORMAL, enqueue
+    from front_office.optimizer.lineup import optimize
+    from front_office.projections.ingest import roster_players
+    from front_office.proposals.binding import canonical_items
+    from front_office.proposals.service import open_proposal
+
+    if not team.espn_team_id:
+        return
+    players = roster_players(payload, team.espn_team_id)
+    result = optimize(players, payload["settings"]["rosterSettings"]["lineupSlotCounts"])
+    if not result.moves or result.gain < MIN_GAIN:
+        return
+    items = [
+        {"player_id": m.player_id, "from_slot": m.from_slot, "to_slot": m.to_slot}
+        for m in result.moves
+    ]
+    current = open_proposal(session, team.id, "lineup")
+    if current and canonical_items(current.items) == canonical_items(items):
+        return
+    import hashlib
+
+    digest = hashlib.sha256(str(canonical_items(items)).encode()).hexdigest()[:12]
+    key = f"lineup_proposal:{team.slug}:sync-{payload.get('scoringPeriodId')}-{digest}"
+    enqueue(
+        session,
+        "lineup_proposal",
+        {"slug": team.slug, "scheduled": False},
+        idempotency_key=key,
+        priority=NORMAL,
+    )
+    log.info("lineup change worth %.1f for %s; proposal queued", result.gain, team.slug)
 
 
 def cookie_health(payload: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +109,28 @@ def cookie_health(payload: dict[str, Any]) -> dict[str, Any]:
     return results
 
 
+def lineup_proposal(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.proposals.lineup import propose_lineup
+
+    return propose_lineup(payload["slug"], scheduled=bool(payload.get("scheduled")))
+
+
+def execute(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.execution.executor import run_execution
+
+    return run_execution(int(payload["execution_id"]), payload["_job_token"])
+
+
+def reconcile_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.execution.executor import reconcile
+
+    return reconcile(int(payload["execution_id"]))
+
+
 HANDLERS = {
     "league_sync": league_sync,
     "cookie_health": cookie_health,
+    "lineup_proposal": lineup_proposal,
+    "execute": execute,
+    "reconcile": reconcile_job,
 }

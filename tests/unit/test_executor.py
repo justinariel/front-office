@@ -1,0 +1,240 @@
+"""Executor scenarios against fakes: recheck, uncertain and reconcile, ownership, verified."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import delete
+
+from front_office.db.models import (
+    Approval,
+    EspnAccount,
+    Execution,
+    Job,
+    LeagueSnapshot,
+    Projection,
+    Proposal,
+    Secret,
+    Setting,
+    Team,
+)
+from front_office.db.session import session_scope, set_setting
+from front_office.espn.writes import WriteResult
+from front_office.execution import executor
+from front_office.proposals.service import create_or_supersede, decide
+from front_office.secrets_store import Vault, set_espn_cookies
+from front_office.settings import get_settings
+
+CLEANUP = (
+    Job,
+    Execution,
+    Approval,
+    Proposal,
+    Projection,
+    LeagueSnapshot,
+    Team,
+    EspnAccount,
+    Setting,
+    Secret,
+)
+
+FIXTURE = json.loads(
+    (Path(__file__).parent.parent / "recorded_espn" / "league_minimal.json").read_text()
+)
+OWNER = 801687583599230996
+A, B = 1002, 1003  # Runner Two (RB slot 2), Bench Three (bench 20) in the fixture
+
+
+class FakeReads:
+    def __init__(self, *a, **k):
+        pass
+
+    payload = None
+
+    def league(self, league_id, **kw):
+        return copy.deepcopy(FakeReads.payload)
+
+
+class FakeWrites:
+    behavior = "ok"
+    calls = 0
+
+    def __init__(self, *a, **k):
+        pass
+
+    def lineup(self, league_id, team_id, period, moves):
+        FakeWrites.calls += 1
+        if FakeWrites.behavior == "timeout":
+            _apply(moves)  # ESPN applied it but we never saw the response
+            raise httpx.ReadTimeout("timeout")
+        if FakeWrites.behavior == "reject":
+            return WriteResult(400, {"messages": ["locked"]}, False, None)
+        _apply(moves)
+        return WriteResult(200, {"status": "EXECUTED", "id": "tx"}, True, "tx")
+
+
+def _apply(moves):
+    team = next(t for t in FakeReads.payload["teams"] if t["id"] == 1)
+    for e in team["roster"]["entries"]:
+        for m in moves:
+            if e["playerId"] == m.player_id:
+                e["lineupSlotId"] = m.to_slot
+
+
+@pytest.fixture
+def world(engine, monkeypatch):
+    FakeReads.payload = copy.deepcopy(FIXTURE)
+    FakeWrites.behavior, FakeWrites.calls = "ok", 0
+    monkeypatch.setattr(executor, "EspnReadClient", FakeReads)
+    monkeypatch.setattr(executor, "EspnWriteClient", FakeWrites)
+    monkeypatch.setattr(executor, "post_ops", lambda *a, **k: None)
+    monkeypatch.setattr(executor, "update_card", lambda *a, **k: True)
+    with session_scope() as s:
+        for model in CLEANUP:
+            s.execute(delete(model))
+        vault = Vault(get_settings().secret_key)
+        set_espn_cookies(s, vault, "acct", "AEB" + "x" * 60, "{abc}")
+        acct = s.query(EspnAccount).one()
+        team = Team(
+            slug="tt",
+            league_id=111111,
+            espn_team_id=1,
+            team_name="Justin's Juggernauts",
+            account_id=acct.id,
+            validated_at=datetime.now(UTC),
+        )
+        s.add(team)
+        s.flush()
+        snap = LeagueSnapshot(
+            team_id=team.id,
+            season=2026,
+            scoring_period=1,
+            payload=FIXTURE,
+            content_hash="c",
+            settings_hash=executor_settings_hash(),
+        )
+        s.add(snap)
+        s.flush()
+        set_setting(s, "execution_mode:lineup", "live")
+        ids = {"team": team.id, "snap": snap.id}
+    yield ids
+    with session_scope() as s:
+        for model in CLEANUP:
+            s.execute(delete(model))
+
+
+def executor_settings_hash():
+    from front_office.espn.snapshot import settings_hash
+
+    return settings_hash(FIXTURE)
+
+
+def _approved_execution(ids, items=None):
+    with session_scope() as s:
+        p, _ = create_or_supersede(
+            s,
+            team_id=ids["team"],
+            kind="lineup",
+            scoring_period=2,
+            items=items
+            or [
+                {"player_id": A, "from_slot": 2, "to_slot": 20},
+                {"player_id": B, "from_slot": 20, "to_slot": 2},
+            ],
+            reasoning="**Decision: swap**",
+            expected_gain=1.0,
+            sources=[{"source": "espn_snapshot", "snapshot_id": ids["snap"], "scoring_period": 2}],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            report_id=None,
+        )
+        out = decide(
+            s,
+            proposal_id=p.id,
+            version=1,
+            decision="approve",
+            user_id=OWNER,
+            owner_id=OWNER,
+            message_id=1,
+        )
+        assert out.status == "approved", out
+        return out.execution_id
+
+
+def _state(execution_id):
+    with session_scope() as s:
+        ex = s.get(Execution, execution_id)
+        return ex.state, ex.reconciliation
+
+
+def test_happy_path_verified(world):
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"verified": True} and FakeWrites.calls == 1
+    assert _state(ex_id)[0] == "verified"
+
+
+def test_shadow_mode_sends_nothing(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:lineup", "shadow")
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"shadow": True} and FakeWrites.calls == 0 and _state(ex_id)[0] == "shadow"
+
+
+def test_recheck_stops_when_roster_changed(world):
+    ex_id = _approved_execution(world)
+    _apply(
+        [executor.LineupMove(A, 2, 20), executor.LineupMove(B, 20, 2)]
+    )  # someone already made the move
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out["failed"] == "state_changed" and FakeWrites.calls == 0
+    with session_scope() as s:
+        assert s.query(Job).filter(Job.kind == "lineup_proposal").count() == 1, (
+            "a fresh proposal is queued"
+        )
+
+
+def test_espn_rejection_is_failed_not_uncertain(world):
+    FakeWrites.behavior = "reject"
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out["failed"] == "espn_rejected" and _state(ex_id)[0] == "failed"
+
+
+def test_timeout_after_apply_becomes_uncertain_then_reconciles_applied(world, monkeypatch):
+    FakeWrites.behavior = "timeout"
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"uncertain": True} and _state(ex_id)[0] == "uncertain"
+    # a second approval for the same players is refused while uncertain (AT-6)
+    from front_office.execution.guards import conflicting_execution
+
+    with session_scope() as s:
+        assert conflicting_execution(s, world["team"], {A}, exclude_id=-1) is not None
+    assert executor.reconcile(ex_id) == {"verdict": "applied"}
+    assert _state(ex_id)[0] == "verified" and FakeWrites.calls == 1, "never resent"
+
+
+def test_stale_owner_cannot_send(world):
+    ex_id = _approved_execution(world)
+    with session_scope() as s:
+        ex = s.get(Execution, ex_id)
+        ex.state, ex.owner_token = "intent_persisted", "someone-else"
+        ex.request = {"items": []}
+    out = executor.run_execution(ex_id, "tok-2")
+    # state is past queued: a reclaiming worker reconciles instead of sending
+    assert FakeWrites.calls == 0 and out.get("verdict") == "not_applied"
+
+
+def test_kill_switch_blocks(world):
+    with session_scope() as s:
+        set_setting(s, "kill_switch", True)
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out == {"failed": "kill_switch"} and FakeWrites.calls == 0

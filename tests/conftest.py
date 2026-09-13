@@ -12,6 +12,10 @@ from front_office.settings import normalize_db_url
 TEST_URL = normalize_db_url(
     os.environ.get("FO_TEST_DATABASE_URL", "postgresql+psycopg://localhost/front_office_test")
 )
+# The application's own sessions (session_scope) must hit the test database too.
+os.environ["FO_DATABASE_URL"] = TEST_URL
+os.environ.setdefault("FO_SECRET_KEY", "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+os.environ.setdefault("FO_DISCORD_BOT_TOKEN", "")
 
 
 @pytest.fixture(scope="session")

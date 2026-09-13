@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from front_office.chat.surface import create_thread, post_chunks, post_message
+from front_office.chat.surface import (
+    create_thread,
+    decision_buttons,
+    edit_message,
+    post_chunks,
+    post_message,
+)
 from front_office.db.session import get_setting, session_scope
 from front_office.settings import get_settings
 
@@ -34,3 +40,35 @@ def post_ops(text: str, *, role: str = "ops") -> int | None:
     if not token:
         return None
     return post_message(token, channel_id_for("ops"), text, role=role)
+
+
+def post_decision_card(
+    channel_id: int,
+    card: str,
+    detail: str,
+    *,
+    proposal_id: int,
+    version: int,
+    role: str,
+    thread_name: str,
+) -> int:
+    """One decision, two buttons, detail in a thread."""
+    token = get_settings().discord_bot_token
+    if not token:
+        raise RuntimeError("FO_DISCORD_BOT_TOKEN is not set")
+    message_id = post_message(
+        token, channel_id, card, role=role, components=decision_buttons(proposal_id, version)
+    )
+    try:
+        thread_id = create_thread(token, channel_id, message_id, thread_name)
+        post_chunks(token, thread_id, detail, role=role)
+    except RuntimeError:
+        pass
+    return message_id
+
+
+def update_card(channel_id: int, message_id: int, content: str, *, role: str = "gm") -> bool:
+    token = get_settings().discord_bot_token
+    if not token:
+        return False
+    return edit_message(token, channel_id, message_id, content, role=role)
