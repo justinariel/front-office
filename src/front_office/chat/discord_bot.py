@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 import discord
 from sqlalchemy import select
 
+from front_office.chat.engage import Incoming, should_engage
 from front_office.chat.personas import STANDARD_CHANNELS, team_channel
 from front_office.db.models import Team
 from front_office.db.session import session_scope, set_setting
@@ -98,15 +99,69 @@ class FrontOfficeBot(discord.Client):
         log.info("discord connected as %s", self.user)
 
     async def on_message(self, message: discord.Message) -> None:
-        """Owner commands; see execution/commands.py."""
-        if message.author.id != self.settings.discord_owner_id or not message.content.startswith(
-            "!"
-        ):
+        """Owner commands (!...) and conversation with the GM."""
+        if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
-        from front_office.execution.commands import owner_command
+        log.info(
+            "owner message in %s: %d chars",
+            getattr(message.channel, "name", "?"),
+            len(message.content or ""),
+        )
+        if message.content.startswith("!"):
+            from front_office.execution.commands import owner_command
 
-        reply = await asyncio.to_thread(owner_command, message.content)
-        await message.reply(reply[:1900], mention_author=False)
+            reply = await asyncio.to_thread(owner_command, message.content)
+            await message.reply(reply[:1900], mention_author=False)
+            return
+        incoming = self._incoming(message)
+        if not should_engage(incoming, self.settings.discord_owner_id):
+            log.info("not engaging: %s", incoming)
+            return
+        team_slug = None
+        if incoming.channel_name and incoming.channel_name.startswith("team-"):
+            team_slug = incoming.channel_name[5:]
+        text = message.content.replace(f"<@{self.user.id}>", "").strip()
+        log.info("engaging GM for %s in %s", team_slug, incoming.channel_name)
+        async with message.channel.typing():
+            try:
+                reply = await asyncio.to_thread(
+                    self.chat_fn, str(message.channel.id), team_slug, text, message.author.id
+                )
+            except Exception as e:  # noqa: BLE001
+                log.exception("gm chat failed")
+                reply = (
+                    f"I hit an error answering that ({type(e).__name__}). Try again in a moment."
+                )
+        for chunk in _chunks(reply):
+            await message.channel.send(chunk)
+
+    def _incoming(self, message: discord.Message) -> Incoming:
+        channel = message.channel
+        is_thread = isinstance(channel, discord.Thread)
+        parent = channel.parent if is_thread else None
+        channel_name = parent.name if parent is not None else getattr(channel, "name", None)
+        replies_to_bot = False
+        ref = getattr(message, "reference", None)
+        resolved = getattr(ref, "resolved", None) if ref else None
+        if resolved is not None and getattr(resolved, "author", None) is not None:
+            replies_to_bot = resolved.author.id == self.user.id
+        return Incoming(
+            author_id=message.author.id,
+            content=message.content or "",
+            channel_name=channel_name,
+            is_thread=is_thread,
+            thread_owner_is_bot=bool(
+                is_thread and getattr(channel, "owner_id", None) == self.user.id
+            ),
+            mentions_bot=any(m.id == self.user.id for m in message.mentions),
+            replies_to_bot=replies_to_bot,
+        )
+
+    @staticmethod
+    def chat_fn(key: str, team_slug: str | None, text: str, owner_id: int) -> str:
+        from front_office.agents.gm_chat import chat
+
+        return chat(key, team_slug, text, owner_id)
 
 
 async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:
