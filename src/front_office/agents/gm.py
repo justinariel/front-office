@@ -141,7 +141,7 @@ def latest_draft_report(slug: str) -> tuple[int, str, dict]:
 
 
 def render_card(slug: str, draft: PlaybookDraft) -> str:
-    """One card, one decision: confirm the untouchables. Everything else is context in the thread."""
+    """One card, one decision: confirm the untouchables. The rest is context in the thread."""
     names = ", ".join(c.player for c in draft.untouchables)
     lines = [
         f"**Decision: are these untouchable? {names}**",
