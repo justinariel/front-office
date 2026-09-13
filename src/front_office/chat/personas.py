@@ -7,6 +7,7 @@ PERSONAS: dict[str, str] = {
     "personnel": "Personnel Director",
     "reviewer": "Reviewer",
     "ops": "Front Office Ops",
+    "_": "",
 }
 
 STANDARD_CHANNELS = ["front-office", "alerts", "briefings", "ops"]

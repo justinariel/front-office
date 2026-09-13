@@ -382,8 +382,8 @@ def discord_invite_url(
 @discord_app.command("setup")
 def discord_setup() -> None:
     """Create channels and webhooks in the configured server and post a hello to #ops."""
+    from front_office.chat.cards import post_ops
     from front_office.chat.discord_bot import one_shot, setup_guild
-    from front_office.chat.surface import post_webhook
 
     settings = get_settings()
     if not settings.discord_bot_token or not settings.discord_guild_id:
@@ -395,13 +395,8 @@ def discord_setup() -> None:
         console.print(f"channels: {ids}")
 
     asyncio.run(one_shot(settings, action))
-    with session_scope() as session:
-        url = get_secret(session, vault, "discord:webhook:ops")
-    try:
-        post_webhook(url, f"Front Office online ({__version__}). Channels ready.")
-        console.print("[green]posted hello to #ops[/green]")
-    except RuntimeError as e:
-        console.print(f"[yellow]channels ready; hello not posted ({e})[/yellow]")
+    post_ops(f"Front Office online ({__version__}). Channels ready.")
+    console.print("[green]posted hello to #ops[/green]")
 
 
 @discord_app.command("rotate-webhook")
@@ -425,35 +420,23 @@ def discord_rotate_webhook(channel: str) -> None:
 
 @discord_app.command("purge")
 def discord_purge(channel: str, limit: int = 50) -> None:
-    """Delete this bot's webhook messages in a channel (recent `limit` messages scanned)."""
-    from front_office.chat.discord_bot import one_shot, webhook_message_ids
-    from front_office.chat.surface import delete_webhook_message, webhook_id
+    """Delete this bot's messages (and old webhook posts) in a channel; scans the last `limit`."""
+    from front_office.chat.cards import channel_id_for
+    from front_office.chat.surface import bot_user_id, delete_message, own_message_ids
 
-    settings = get_settings()
-    with session_scope() as session:
-        url = get_secret(session, _vault(), f"discord:webhook:{channel}")
-        channel_id = get_setting(session, f"discord:channel:{channel}")
-    if not url or not channel_id:
-        raise typer.BadParameter(f"channel {channel!r} not set up")
-    found: list[int] = []
-
-    async def action(bot) -> None:
-        found.extend(await webhook_message_ids(bot, int(channel_id), webhook_id(url), limit))
-
-    asyncio.run(one_shot(settings, action))
-    deleted = sum(1 for mid in found if delete_webhook_message(url, mid))
-    console.print(f"deleted {deleted} of {len(found)} webhook messages in #{channel}")
+    token = get_settings().discord_bot_token
+    cid = channel_id_for(channel)
+    ids = own_message_ids(token, cid, bot_user_id(token), limit)
+    deleted = sum(1 for mid in ids if delete_message(token, cid, mid))
+    console.print(f"deleted {deleted} of {len(ids)} messages in #{channel}")
 
 
 @discord_app.command("hello")
 def discord_hello(message: str = "Front Office says hello.") -> None:
-    from front_office.chat.surface import post_webhook
+    from front_office.chat.cards import post_ops
 
-    with session_scope() as session:
-        url = get_secret(session, _vault(), "discord:webhook:ops")
-    if not url:
-        raise typer.BadParameter("run `fo discord setup` first")
-    post_webhook(url, message)
+    if post_ops(message) is None:
+        raise typer.BadParameter("set FO_DISCORD_BOT_TOKEN first")
     console.print("[green]posted[/green]")
 
 
@@ -498,12 +481,9 @@ def spike(
     color = "green" if report.get("outcome") in ("dry_run", "roundtrip_verified") else "red"
     console.print(f"[{color}]outcome: {report.get('outcome')}[/{color}]  report: {path}")
     if live:
-        from front_office.chat.surface import post_webhook
+        from front_office.chat.cards import post_ops
 
-        with session_scope() as session:
-            url = get_secret(session, _vault(), "discord:webhook:ops")
-        if url:
-            post_webhook(url, f"Gate spike on {team}: {report.get('outcome')} (report {path.name})")
+        post_ops(f"Gate spike on {team}: {report.get('outcome')} (report {path.name})")
     if report.get("outcome") not in ("dry_run", "roundtrip_verified"):
         raise typer.Exit(code=1)
 

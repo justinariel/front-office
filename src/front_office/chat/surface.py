@@ -1,4 +1,8 @@
-"""ChatSurface: the small interface the rest of the system talks to. Discord implements it."""
+"""ChatSurface: post, thread, delete through Discord's bot API. Webhooks are only a fallback.
+
+Discord's edge rate-limits webhook posts from shared cloud IP ranges (Cloudflare 429 HTML pages),
+which we hit from Render on day one. Bot-authenticated routes are not affected.
+"""
 
 from __future__ import annotations
 
@@ -11,53 +15,54 @@ from front_office.chat.personas import PERSONAS
 
 log = logging.getLogger(__name__)
 
+API = "https://discord.com/api/v10"
 
-def post_webhook(
-    url: str,
-    content: str,
-    *,
-    role: str = "ops",
-    embeds: list[dict] | None = None,
-    thread_id: int | None = None,
-) -> int:
-    """Post through a channel webhook and return the message id.
 
-    Works without the gateway, which is why the watchdog uses it too.
-    """
-    body: dict = {"content": content[:1900], "username": PERSONAS.get(role, role)}
-    if embeds:
-        body["embeds"] = embeds
-    params: dict = {"wait": "true"}
-    if thread_id:
-        params["thread_id"] = str(thread_id)
-    for attempt in range(4):
-        r = httpx.post(url, json=body, params=params, timeout=15)
-        if r.status_code == 429 and attempt < 3:
+def _request(token: str, method: str, path: str, **kwargs) -> httpx.Response:
+    headers = {"Authorization": f"Bot {token}", "User-Agent": "FrontOffice (front-office, 0.1)"}
+    for attempt in range(5):
+        r = httpx.request(method, f"{API}{path}", headers=headers, timeout=15, **kwargs)
+        if r.status_code == 429 and attempt < 4:
             try:
-                wait = float(r.json().get("retry_after", 2))
+                wait = float(r.json().get("retry_after", 1.5))
             except ValueError:
                 wait = 2.0 * (attempt + 1)
-            time.sleep(min(wait, 10))
+            time.sleep(min(wait, 15))
             continue
-        break
+        return r
+    return r
+
+
+def _persona(role: str, content: str) -> str:
+    name = PERSONAS.get(role, role)
+    return (f"**{name}**\n{content}" if name else content)[:2000]
+
+
+def post_message(token: str, channel_id: int, content: str, *, role: str = "ops") -> int:
+    r = _request(
+        token, "POST", f"/channels/{channel_id}/messages", json={"content": _persona(role, content)}
+    )
     if r.status_code >= 300:
-        raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:120]}")
+        raise RuntimeError(f"discord post failed: {r.status_code} {r.text[:120]}")
     return int(r.json()["id"])
 
 
-def delete_webhook_message(url: str, message_id: int) -> bool:
-    r = httpx.delete(f"{url}/messages/{message_id}", timeout=15)
-    return r.status_code in (204, 404)
-
-
-def webhook_id(url: str) -> int:
-    return int(url.rstrip("/").split("/webhooks/")[1].split("/")[0])
+def create_thread(token: str, channel_id: int, message_id: int, name: str) -> int:
+    r = _request(
+        token,
+        "POST",
+        f"/channels/{channel_id}/messages/{message_id}/threads",
+        json={"name": name[:100], "auto_archive_duration": 1440},
+    )
+    if r.status_code >= 300:
+        raise RuntimeError(f"discord thread failed: {r.status_code} {r.text[:120]}")
+    return int(r.json()["id"])
 
 
 def post_chunks(
-    url: str, text: str, *, role: str = "ops", limit: int = 1900, thread_id: int | None = None
+    token: str, channel_id: int, text: str, *, role: str = "ops", limit: int = 1900
 ) -> int:
-    """Post long Markdown as several messages, splitting on blank lines."""
+    """Post long Markdown as several messages, splitting on blank lines. Works for threads too."""
     chunks: list[str] = []
     current = ""
     for para in text.split("\n\n"):
@@ -69,6 +74,48 @@ def post_chunks(
             current = candidate
     if current:
         chunks.append(current)
-    for chunk in chunks:
-        post_webhook(url, chunk, role=role, thread_id=thread_id)
+    for i, chunk in enumerate(chunks):
+        post_message(token, channel_id, chunk, role=role) if i == 0 else post_message(
+            token, channel_id, chunk, role="_"
+        )
     return len(chunks)
+
+
+def own_message_ids(token: str, channel_id: int, bot_user_id: int, limit: int = 50) -> list[int]:
+    r = _request(token, "GET", f"/channels/{channel_id}/messages", params={"limit": limit})
+    if r.status_code >= 300:
+        raise RuntimeError(f"discord history failed: {r.status_code}")
+    return [
+        int(m["id"])
+        for m in r.json()
+        if int(m["author"]["id"]) == bot_user_id or m.get("webhook_id")
+    ]
+
+
+def delete_message(token: str, channel_id: int, message_id: int) -> bool:
+    r = _request(token, "DELETE", f"/channels/{channel_id}/messages/{message_id}")
+    return r.status_code in (204, 404)
+
+
+def bot_user_id(token: str) -> int:
+    r = _request(token, "GET", "/users/@me")
+    r.raise_for_status()
+    return int(r.json()["id"])
+
+
+# --- webhook fallback (local only; unreliable from cloud IP ranges) ---------
+
+
+def post_webhook(url: str, content: str, *, role: str = "ops", thread_id: int | None = None) -> int:
+    body = {"content": content[:1900], "username": PERSONAS.get(role, role)}
+    params: dict = {"wait": "true"}
+    if thread_id:
+        params["thread_id"] = str(thread_id)
+    r = httpx.post(url, json=body, params=params, timeout=15)
+    if r.status_code >= 300:
+        raise RuntimeError(f"webhook post failed: {r.status_code} {r.text[:120]}")
+    return int(r.json()["id"])
+
+
+def webhook_id(url: str) -> int:
+    return int(url.rstrip("/").split("/webhooks/")[1].split("/")[0])

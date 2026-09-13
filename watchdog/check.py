@@ -26,6 +26,37 @@ def db_url() -> str:
 
 
 _HOOK: str | None = None
+_BOT: tuple[str, int] | None = None
+
+
+def _vault_value(name: str) -> str | None:
+    key = os.environ.get("FO_SECRET_KEY")
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+
+    with psycopg.connect(db_url(), connect_timeout=10) as conn, conn.cursor() as cur:
+        cur.execute("select value_enc from secrets where name = %s", (name,))
+        row = cur.fetchone()
+    return Fernet(key.encode()).decrypt(row[0].encode()).decode() if row else None
+
+
+def bot_route() -> tuple[str, int] | None:
+    """Bot token (env or vault) and the #ops channel id (settings table)."""
+    global _BOT
+    if _BOT:
+        return _BOT
+    try:
+        token = os.environ.get("FO_DISCORD_BOT_TOKEN") or _vault_value("discord:bot_token")
+        with psycopg.connect(db_url(), connect_timeout=10) as conn, conn.cursor() as cur:
+            cur.execute("select value from settings where key = %s", ("discord:channel:ops",))
+            row = cur.fetchone()
+        cid = int(row[0]["v"]) if row else None
+        if token and cid:
+            _BOT = (token, cid)
+    except Exception as e:  # noqa: BLE001
+        print(f"[bot route unavailable] {type(e).__name__}: {e}")
+    return _BOT
 
 
 def webhook_url() -> str | None:
@@ -52,9 +83,21 @@ def webhook_url() -> str | None:
 
 
 def post(content: str) -> None:
+    route = bot_route()
+    if route:
+        token, cid = route
+        r = httpx.post(
+            f"https://discord.com/api/v10/channels/{cid}/messages",
+            headers={"Authorization": f"Bot {token}"},
+            json={"content": f"**Watchdog**\n{content}"[:2000]},
+            timeout=15,
+        )
+        if r.status_code < 300:
+            return
+        print(f"[bot post failed {r.status_code}] falling back to webhook")
     hook = webhook_url()
     if not hook:
-        print(f"[no webhook] {content}")
+        print(f"[no route] {content}")
         return
     httpx.post(hook, json={"content": content[:1900], "username": "Watchdog"}, timeout=15)
 

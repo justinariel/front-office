@@ -108,10 +108,23 @@ async def run_worker() -> None:
     sched.start()
     enqueue_league_sync_all()
 
+    if settings.discord_bot_token and settings.secret_key:
+        from front_office.secrets_store import Vault, get_secret, put_secret
+
+        with session_scope() as session:
+            vault = Vault(settings.secret_key)
+            if get_secret(session, vault, "discord:bot_token") != settings.discord_bot_token:
+                put_secret(session, vault, "discord:bot_token", settings.discord_bot_token)
+
     if settings.discord_bot_token and settings.discord_guild_id:
+        from front_office.chat.cards import post_ops
         from front_office.chat.discord_bot import run_bot
 
         tasks.append(asyncio.create_task(run_bot(settings)))
+        try:
+            post_ops(f"Worker online: {settings.worker_id} ({__version__}).")
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not announce startup in #ops: %s", e)
     else:
         log.warning("Discord not configured; running without the bot")
 
