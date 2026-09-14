@@ -85,6 +85,11 @@ def load_prompt(role: str) -> tuple[str, str]:
     return text, hashlib.sha256(text.encode()).hexdigest()
 
 
+def load_doctrine() -> str:
+    """The standing rules every role works under, including how a player is evaluated."""
+    return (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
+
+
 def cost_usd(model_name: str, input_tokens: int, output_tokens: int) -> Decimal:
     pin, pout = PRICES.get(model_name, (0.0, 0.0))
     return Decimal(str(round((input_tokens * pin + output_tokens * pout) / 1_000_000, 5)))

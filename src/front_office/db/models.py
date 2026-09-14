@@ -101,6 +101,25 @@ class Player(Base):
     )
 
 
+class SleeperPlayer(Base):
+    """Every active NFL skill player as Sleeper sees him, ESPN id or not. Sleeper's dump maps
+    only a quarter of active players to ESPN ids, so intel matches the rest by name and team."""
+
+    __tablename__ = "sleeper_players"
+    sleeper_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    espn_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    nfl_team: Mapped[str | None] = mapped_column(String(10), index=True)
+    position: Mapped[str | None] = mapped_column(String(10))
+    status: Mapped[str | None] = mapped_column(String(30))
+    depth_chart_position: Mapped[str | None] = mapped_column(String(10))
+    depth_chart_order: Mapped[int | None] = mapped_column(Integer)
+    meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB)  # age, years_exp, injury detail
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class NewsItem(Base):
     __tablename__ = "news_items"
     id: Mapped[int] = mapped_column(primary_key=True)

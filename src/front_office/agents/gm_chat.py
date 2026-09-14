@@ -199,6 +199,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             period = int(snap.payload["scoringPeriodId"])
             season = int(snap.payload["seasonId"])
             league_id = t.league_id
+            from front_office.analysis.intel import Intel
+
+            intel = Intel.load(s, season, period)
         reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
         rows = reads.free_agents(
             league_id, period, [slot] if slot is not None else None, limit=limit
@@ -238,9 +241,108 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
                     "proj_season": round(ssn, 1) if isinstance(ssn, int | float) else None,
                     "pct_owned": own.get("percentOwned"),
                     "outlook": (q.get("seasonOutlook") or "")[:240],
+                    "intel": intel.profile(q),
                 }
             )
         return out
+
+    @agent.tool
+    def scout_player(
+        ctx: RunContext[Deps], name: str, team_slug: str | None = None
+    ) -> dict[str, Any]:
+        """The scouting file on one player, wherever he is: role and usage log, depth chart, age,
+        schedule (bye, next four, playoff weeks), this week's game (spread, total, implied points,
+        weather), research verdict, and recent news. Call this before judging any player."""
+        from front_office.analysis.intel import Intel
+        from front_office.analysis.upgrades import _proj
+        from front_office.espn.snapshot import SLOT_LABELS, team_display_name
+        from front_office.news.verdicts import latest_verdicts
+        from front_office.proposals.roster import find_free_agent
+
+        settings = get_settings()
+        wanted = name.strip().lower()
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            acct = s.get(EspnAccount, t.account_id)
+            cookies = espn_cookies(s, Vault(settings.secret_key), acct.name)
+            snap = _latest_snapshot(s, t)
+            payload = snap.payload
+            season, period = int(payload["seasonId"]), int(payload["scoringPeriodId"])
+            league_id = t.league_id
+            ours = {
+                x.espn_team_id
+                for x in s.execute(select(Team).where(Team.league_id == t.league_id)).scalars()
+            }
+            intel = Intel.load(s, season, period)
+        found: dict[str, Any] | None = None
+        for tm in payload["teams"]:
+            for e in tm["roster"]["entries"]:
+                p = e["playerPoolEntry"]["player"]
+                full = (p.get("fullName") or "").lower()
+                if full == wanted or wanted in full:
+                    found = {
+                        "player": p,
+                        "on_team": team_display_name(tm),
+                        "ours": tm["id"] in ours,
+                        "slot": SLOT_LABELS.get(e["lineupSlotId"], e["lineupSlotId"]),
+                    }
+                    break
+            if found:
+                break
+        if found is None:
+            reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+            fa = find_free_agent(reads, league_id, period, name)
+            if fa is None:
+                return {"error": f"{name} is not on a roster in this league or in the pool"}
+            found = {
+                "player": fa["player"],
+                "on_team": None,
+                "ours": False,
+                "availability": fa.get("status"),
+            }
+        p = found["player"]
+        pid = int(p["id"])
+        with session_scope() as s:
+            research = latest_verdicts(s, [pid]).get(pid)
+            since = datetime.now(UTC) - timedelta(days=7)
+            news = []
+            for r in s.execute(
+                select(NewsItem)
+                .where(NewsItem.fetched_at >= since)
+                .order_by(NewsItem.published_at.desc().nullslast())
+            ).scalars():
+                if pid in [int(x) for x in (r.player_ids or [])]:
+                    v = (r.triage or {}).get("verdict") or {}
+                    news.append(
+                        {
+                            "published": r.published_at.isoformat() if r.published_at else None,
+                            "headline": r.headline,
+                            "summary": v.get("summary"),
+                            "severity": v.get("severity"),
+                        }
+                    )
+                if len(news) >= 5:
+                    break
+        wk, ssn = _proj(p, season, period)
+        own = p.get("ownership") or {}
+        return {
+            "name": p.get("fullName"),
+            "position": POSITION_LABELS.get(p.get("defaultPositionId")),
+            "nfl_team": PRO_TEAMS.get(p.get("proTeamId")),
+            "on_team": found.get("on_team"),
+            "ours": found.get("ours"),
+            "slot": found.get("slot"),
+            "availability": found.get("availability"),
+            "espn_status": p.get("injuryStatus"),
+            "proj_week": round(wk, 1) if wk is not None else None,
+            "proj_season": round(ssn, 1) if ssn is not None else None,
+            "pct_owned": own.get("percentOwned"),
+            "adp": own.get("averageDraftPosition"),
+            "espn_outlook": (p.get("seasonOutlook") or "")[:600],
+            "research": research,
+            "intel": intel.profile(p),
+            "news": news,
+        }
 
     @agent.tool
     def get_playbook(ctx: RunContext[Deps], team_slug: str | None = None) -> str:

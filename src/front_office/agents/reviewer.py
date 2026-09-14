@@ -8,7 +8,14 @@ from typing import Any
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
-from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded, web_search
+from front_office.agents.base import (
+    ROLE_MODELS,
+    build_model,
+    load_doctrine,
+    load_prompt,
+    run_recorded,
+    web_search,
+)
 
 
 class Ranking(BaseModel):
@@ -31,7 +38,7 @@ def _agent(output_type, stage_note: str) -> tuple[Agent, Any, str]:
     agent = Agent(
         model,
         output_type=output_type,
-        instructions=instructions + "\n\n" + stage_note,
+        instructions=instructions + "\n\n" + stage_note + "\n\nDOCTRINE:\n" + load_doctrine(),
         capabilities=[web_search(max_uses=2)],
     )
     return agent, settings, prompt_hash

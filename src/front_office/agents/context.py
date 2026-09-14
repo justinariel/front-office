@@ -64,7 +64,10 @@ def _stat(
 
 
 def roster_context(
-    payload: dict[str, Any], espn_team_id: int, session: Any | None = None
+    payload: dict[str, Any],
+    espn_team_id: int,
+    session: Any | None = None,
+    intel: Any | None = None,
 ) -> dict[str, Any]:
     season = int(payload["seasonId"])
     period = int(payload["scoringPeriodId"])
@@ -112,6 +115,13 @@ def roster_context(
                 row["research"] = v
                 if (v.get("availability") or "").lower() in ("out", "suspended", "exempt"):
                     row["injury_label"] = f"OUT per research: {v.get('reason')}"
+    if intel is None and session is not None:
+        from front_office.analysis.intel import Intel
+
+        intel = Intel.load(session, season, period)
+    if intel is not None:
+        for row, e in zip(players, team["roster"]["entries"], strict=True):
+            row["intel"] = intel.profile(e["playerPoolEntry"]["player"])
     order = {
         "QB": 0,
         "RB": 1,

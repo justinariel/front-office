@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 
 from front_office.agents.base import REPO_ROOT
+from front_office.analysis.intel import Intel
 from front_office.analysis.upgrades import _proj, clears_waivers_likelihood
 from front_office.chat.cards import post_decision_card
 from front_office.db.models import EspnAccount, Proposal, Team
@@ -81,6 +82,7 @@ def propose_add_drop(
         )
         snapshot_id, settings_hash = snap.id, snap.settings_hash
         owner_notes = get_setting(session, f"playbook_notes:{slug}", [])
+        intel = Intel.load(session, season, period)
 
     fa = find_free_agent(reads, league_id, period, add_name)
     if fa is None:
@@ -110,6 +112,7 @@ def propose_add_drop(
 
     drop_owned = None
     drop_ssn = None
+    drop_profile = None
     if drop:
         entry = next(
             e
@@ -120,6 +123,7 @@ def propose_add_drop(
         )
         drop_owned = (entry["playerPoolEntry"]["player"].get("ownership") or {}).get("percentOwned")
         _, drop_ssn = _proj(entry["playerPoolEntry"]["player"], season, period)
+        drop_profile = intel.profile(entry["playerPoolEntry"]["player"])
 
     items = [{"type": "ADD", "player_id": add_id, "name": fa["player"]["fullName"]}]
     if drop:
@@ -158,16 +162,19 @@ def propose_add_drop(
                         "proj_season": add_ssn,
                         "pct_owned": add_owned,
                         "outlook": (fa["player"].get("seasonOutlook") or "")[:400],
+                        "intel": intel.profile(fa["player"]),
                     },
                     "drop": {
                         "name": drop.name,
                         "proj_season": drop_ssn,
                         "pct_owned": drop_owned,
                         "recoverable": clears_waivers_likelihood(drop_owned),
+                        "intel": drop_profile,
                     }
                     if drop
                     else None,
                     "owner_notes": owner_notes,
+                    "staff_lenses": [w for w in why if ":" in w and not w.startswith("[")],
                 },
                 options=[
                     {"label": headline},

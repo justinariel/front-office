@@ -9,10 +9,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from front_office.db.models import Candidate, EspnAccount, LeagueSnapshot, NewsItem, Player, Team
+from front_office.db.models import (
+    Candidate,
+    EspnAccount,
+    LeagueSnapshot,
+    NewsItem,
+    Player,
+    SleeperPlayer,
+    Team,
+)
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import EspnReadClient
 from front_office.espn.snapshot import team_display_name
@@ -110,6 +118,21 @@ def in_scope(item: NewsItem, rostered: dict[int, set[int]], candidates: set[int]
     return {"reason": reason, "team_ids": sorted(teams), "player_ids": sorted(pids)}
 
 
+META_KEYS = (
+    "age",
+    "years_exp",
+    "injury_body_part",
+    "injury_notes",
+    "injury_start_date",
+    "practice_participation",
+    "practice_description",
+    "height",
+    "weight",
+    "college",
+    "number",
+)
+
+
 def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
     """Daily: identity map, depth chart, and injury fields into `players`."""
     last = get_setting(session, "sleeper_dump_at")
@@ -144,12 +167,43 @@ def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
     if n == 0:
         log.warning("sleeper dump returned no usable players; will retry next pass")
         return 0
+    # Every active player with a team, mapped or not, so intel can match by name and team.
+    seen: set[str] = set()
+    for sid, p in data.items():
+        if not p.get("team") or p.get("position") not in POSITIONS:
+            continue
+        seen.add(str(sid))
+        fields = dict(
+            espn_id=int(p["espn_id"]) if p.get("espn_id") else None,
+            name=p.get("full_name")
+            or f"{p.get('first_name', '')} {p.get('last_name', '')}".strip(),
+            nfl_team=p.get("team"),
+            position=p.get("position"),
+            status=p.get("injury_status") or p.get("status"),
+            depth_chart_position=p.get("depth_chart_position"),
+            depth_chart_order=p.get("depth_chart_order"),
+            meta={k: p[k] for k in META_KEYS if p.get(k) is not None},
+        )
+        row = session.get(SleeperPlayer, str(sid))
+        if row:
+            for k, v in fields.items():
+                setattr(row, k, v)
+        else:
+            session.add(SleeperPlayer(sleeper_id=str(sid), **fields))
+    session.flush()
+    if seen:
+        session.execute(
+            update(SleeperPlayer)
+            .where(SleeperPlayer.sleeper_id.not_in(seen), SleeperPlayer.nfl_team.is_not(None))
+            .values(nfl_team=None)
+        )
     set_setting(session, "sleeper_dump_at", datetime.now(UTC).isoformat())
     return n
 
 
 def trending_candidates(session: Session, http: httpx.Client) -> int:
-    """Hourly: top trending adds become candidates for three days."""
+    """Hourly: top trending adds become candidates for three days. Players Sleeper cannot map to
+    an ESPN id are kept by name in the `trending_names` setting for the scan to resolve."""
     rows = sleeper_trending(http)
     sleeper_ids = [str(r["player_id"]) for r in rows]
     players = (
@@ -157,6 +211,22 @@ def trending_candidates(session: Session, http: httpx.Client) -> int:
     )
     n = 0
     now = datetime.now(UTC)
+    mapped = {p.sleeper_id for p in players}
+    names = {
+        k: v
+        for k, v in (get_setting(session, "trending_names", {}) or {}).items()
+        if datetime.fromisoformat(v["at"]) > now - timedelta(days=3)
+    }
+    for sp in session.execute(
+        select(SleeperPlayer).where(
+            SleeperPlayer.sleeper_id.in_([s for s in sleeper_ids if s not in mapped]),
+            SleeperPlayer.nfl_team.is_not(None),
+        )
+    ).scalars():
+        names.setdefault(
+            sp.name, {"team": sp.nfl_team, "position": sp.position, "at": now.isoformat()}
+        )
+    set_setting(session, "trending_names", names)
     for p in players:
         exists = session.execute(
             select(Candidate.id).where(Candidate.player_id == p.espn_id, Candidate.expires_at > now)

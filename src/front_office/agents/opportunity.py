@@ -6,14 +6,15 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from front_office.agents.base import REPO_ROOT
 from front_office.agents.context import roster_context
 from front_office.agents.personnel import decide_roster_move
+from front_office.analysis.intel import Intel
 from front_office.analysis.league import landscape
 from front_office.analysis.upgrades import scan
-from front_office.db.models import EspnAccount, LeagueSnapshot, Team
+from front_office.db.models import EspnAccount, LeagueSnapshot, NewsItem, Player, Team
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import EspnReadClient
 from front_office.secrets_store import Vault, espn_cookies
@@ -22,8 +23,42 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 
+def watchlist(session: Any, days: int = 3, limit: int = 20) -> dict[int | str, str]:
+    """Players worth a look for reasons a projection cannot show: trending adds across the
+    fantasy market, and names the Scout flagged as gaining opportunity in the news. Keys are
+    ESPN ids where known, otherwise names for the scan to resolve against the pool."""
+    from front_office.news.ingest import active_candidate_ids
+
+    why_trend = "trending add across fantasy leagues"
+    out: dict[int | str, str] = {pid: why_trend for pid in active_candidate_ids(session)}
+    for name in get_setting(session, "trending_names", {}) or {}:
+        out.setdefault(name, why_trend)
+    since = datetime.now(UTC) - timedelta(days=days)
+    names: dict[str, str] = {}
+    rows = session.execute(
+        select(NewsItem).where(NewsItem.fetched_at >= since).order_by(NewsItem.fetched_at.desc())
+    ).scalars()
+    for r in rows:
+        v = (r.triage or {}).get("verdict") or {}
+        if v.get("severity") not in ("medium", "high"):
+            continue
+        for name in v.get("opportunity_for") or []:
+            names.setdefault(str(name).strip(), (r.headline or "")[:90])
+        if len(names) >= limit:
+            break
+    for name, why in names.items():
+        p = (
+            session.execute(select(Player).where(func.lower(Player.name) == name.lower()))
+            .scalars()
+            .first()
+        )
+        out.setdefault(int(p.espn_id) if p is not None else name, f"news: {why}")
+    return out
+
+
 def personnel_context(slug: str) -> dict[str, Any]:
-    """Everything the Personnel Director looks at: scan, roster, landscape, playbook, notes."""
+    """Everything the Personnel Director looks at: scan, roster with intel, landscape, playbook,
+    notes. Intel (usage, depth chart, age, schedule, game environment) rides on every player."""
     settings = get_settings()
     with session_scope() as s:
         team = s.execute(select(Team).where(Team.slug == slug)).scalar_one()
@@ -43,13 +78,18 @@ def personnel_context(slug: str) -> dict[str, Any]:
         team_name = team.team_name
         playbook = (REPO_ROOT / "playbook" / f"{slug}.md").read_text()[:5000]
         notes = get_setting(s, f"playbook_notes:{slug}", [])
+        intel = Intel.load(s, int(payload["seasonId"]), int(payload["scoringPeriodId"]))
+        roster = roster_context(payload, espn_team_id, session=s, intel=intel)["roster"]
+        watch = watchlist(s)
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
-    result = scan(reads, payload, league_id, espn_team_id)
+    result = scan(reads, payload, league_id, espn_team_id, intel=intel, extra=watch)
     return {
         "team": team_name,
-        "opportunities": result["opportunities"][:8],
+        "week": result["week"],
+        "opportunities": result["opportunities"][:10],
+        "scan_note": result.get("note"),
         "drop_candidates": result.get("drop_candidates", []),
-        "roster": roster_context(payload, espn_team_id)["roster"],
+        "roster": roster,
         "landscape_summary": [
             {k: t[k] for k in ("name", "ours", "power_rank", "season_top", "espn_playoff_pct")}
             for t in landscape(payload, ours)["teams"]
@@ -91,7 +131,7 @@ def roster_scan(slug: str) -> dict[str, Any]:
         slug,
         decision.add,
         decision.drop,
-        [f"[{decision.horizon}] " + r for r in decision.reasons[:3]],
+        [f"[{decision.horizon}] " + r for r in decision.reasons[:3]] + list(decision.lenses),
         staff_confidence=decision.confidence,
     )
     out.pop("card", None)

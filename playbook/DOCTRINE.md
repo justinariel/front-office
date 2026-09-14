@@ -31,15 +31,44 @@ to win.
 1. **Evidence before opinion.** Every recommendation cites its sources with published and fetched
    times. If the evidence is missing or conflicting, the recommendation says so and the deadline
    drives what happens next.
-2. **Numbers first, judgment second.** The optimizer sets the lineup from projections in league
-   scoring. Judgment breaks near-ties and interprets news. Judgment never overrides a projection gap
-   larger than the near-tie margin without a stated, sourced reason.
+2. **Projections are one witness, not the verdict.** ESPN's number is where an evaluation starts,
+   never where it ends. Every player call is made the way an NFL front office makes one, through
+   the lenses in the Evaluation section, and the write-up says what each lens found. The optimizer
+   proposes the lineup from projections; the Head Coach may overrule it inside the near-tie band
+   (3 points per player) with a stated reason from the evidence, and never beyond it.
 3. **Precise actions.** A proposal names the team, the players, the slots, the deadline, the expected
    gain, and the risk. Nothing vague is ever sent for approval.
 4. **One owner, one approval.** Nothing executes without approval, or without a policy the owner
    approved in advance. An explicit rejection is final for that event.
 5. **Timeliness is a feature.** A late recommendation is a wrong recommendation. Kickoff windows get
    the deterministic swap first and the explanation second.
+
+## Evaluation: how we judge a player
+
+The staff evaluates players the way an NFL front office does, not the way a projection table does.
+Every roster call and every trade verdict works through these lenses and states what each found,
+or "n/a" with the reason:
+
+1. **Role and opportunity.** Depth chart, snap and route share, targets and carries per game,
+   red-zone and goal-line work, and the direction of the last three games. Volume is the most
+   stable predictor in fantasy; a role change outranks a hot box score.
+2. **Situation.** Quarterback, offensive line, scheme and play-caller, pace, and the team's implied
+   points. A good player in a bad offense is a worse asset than his projection says.
+3. **Health and durability.** Current designation, practice participation, injury history, age, and
+   the risk that the role erodes while he sits.
+4. **Schedule.** Bye week, the next four opponents, and the fantasy playoff weeks 15 through 17. A
+   player who cannot help in December is a bench player in September.
+5. **Game environment (lineup calls).** Spread, total, implied team points, home or away, weather.
+   A near-tie goes to the player in the better game.
+6. **Market and scarcity.** Ownership, trending adds, rivals' needs, our waiver position, how deep
+   the position runs in an 8-team pool, and whether a dropped player could ever come back.
+7. **Roster fit.** Starting-lineup effect now and in December, bench construction, handcuffs, and
+   the flexibility the move leaves for the next one.
+
+The tools carry the numbers and each player's intel (usage log, depth chart, age, schedule, this
+week's game). The web is searched for what the tools cannot show: beat-writer reports on role, snap
+counts, coaching intent, injury detail. Sources and dates are cited. A recommendation that only
+restates a projection is not finished.
 
 ## Lineup rules
 

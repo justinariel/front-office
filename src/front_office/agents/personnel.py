@@ -8,7 +8,14 @@ from typing import Any
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
-from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded, web_search
+from front_office.agents.base import (
+    ROLE_MODELS,
+    build_model,
+    load_doctrine,
+    load_prompt,
+    run_recorded,
+    web_search,
+)
 
 
 class RosterDecision(BaseModel):
@@ -20,6 +27,14 @@ class RosterDecision(BaseModel):
         ge=0, le=100, description="that this improves our chance to win the league"
     )
     reasons: list[str] = Field(max_length=3, description="one line each, with numbers")
+    lenses: list[str] = Field(
+        default_factory=list,
+        max_length=7,
+        description=(
+            "one line per evaluation lens for the add and the drop: 'Role: ...', 'Situation: ...', "
+            "'Health: ...', 'Schedule: ...', 'Market: ...', 'Fit: ...'"
+        ),
+    )
     what_would_change_my_mind: str | None = None
 
 
@@ -29,8 +44,8 @@ def decide_roster_move(team_id: int, context: dict[str, Any]) -> tuple[RosterDec
     agent = Agent(
         model,
         output_type=RosterDecision,
-        instructions=instructions,
-        capabilities=[web_search(max_uses=3)],
+        instructions=instructions + "\n\nDOCTRINE:\n" + load_doctrine(),
+        capabilities=[web_search(max_uses=5)],
     )
     return run_recorded(
         "personnel",

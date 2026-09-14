@@ -19,6 +19,7 @@ from front_office.agents.base import (
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
 from front_office.agents.reviewer import review
+from front_office.analysis.intel import Intel
 from front_office.analysis.league import landscape, rival_needs
 from front_office.analysis.upgrades import _proj
 from front_office.db.models import EspnAccount, Team
@@ -29,10 +30,12 @@ from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
 TRADE_INSTRUCTIONS = (
-    "\n\nYou are judging a trade offer. Weigh season value, our starting lineup after the "
-    "trade, roster slots freed or used, the partner's needs (a counter should hit them), and "
-    "the doctrine. Research any player whose role is uncertain. Give accept, decline, or "
-    "counter with the exact ask."
+    "\n\nYou are judging a trade offer the way a personnel executive would. Work through the "
+    "doctrine's evaluation lenses for every player on both sides (role and opportunity, "
+    "situation, health, schedule including playoff weeks, market, roster fit), then weigh our "
+    "starting lineup after the trade, roster slots freed or used, and the partner's needs (a "
+    "counter should hit them). Research any player whose role is uncertain; cite dates. Give "
+    "accept, decline, or counter with the exact ask, and one line per lens under `lenses`."
 )
 
 
@@ -42,10 +45,15 @@ class TradeVerdict(BaseModel):
     reasons: list[str] = Field(max_length=4, description="one line each, with numbers")
     counter: str | None = Field(default=None, description="if counter: the exact ask")
     horizon: str = Field(default="season", description="week | month | season")
+    lenses: list[str] = Field(
+        default_factory=list, max_length=7, description="one line per evaluation lens"
+    )
 
 
-def _find_players(payload: dict[str, Any], names: list[str]) -> list[dict[str, Any]]:
-    """Locate players by name across every roster in the league."""
+def _find_players(
+    payload: dict[str, Any], names: list[str], intel: Intel | None = None
+) -> list[dict[str, Any]]:
+    """Locate players by name across every roster in the league, with intel when given."""
     season, period = int(payload["seasonId"]), int(payload["scoringPeriodId"])
     out = []
     wanted = [n.strip().lower() for n in names]
@@ -67,6 +75,7 @@ def _find_players(payload: dict[str, Any], names: list[str]) -> list[dict[str, A
                         "status": p.get("injuryStatus"),
                         "pct_owned": (p.get("ownership") or {}).get("percentOwned"),
                         "outlook": (p.get("seasonOutlook") or "")[:300],
+                        **({"intel": intel.profile(p)} if intel is not None else {}),
                     }
                 )
     return out
@@ -89,8 +98,10 @@ def evaluate_trade(
         team_id, espn_team_id, league_id = team.id, team.espn_team_id, team.league_id
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     payload = reads.league(league_id)
-    give = _find_players(payload, we_give)
-    get = _find_players(payload, we_get)
+    with session_scope() as s:
+        intel = Intel.load(s, int(payload["seasonId"]), int(payload["scoringPeriodId"]))
+    give = _find_players(payload, we_give, intel)
+    get = _find_players(payload, we_get, intel)
     missing = [
         n
         for n in we_give + we_get
@@ -117,7 +128,7 @@ def evaluate_trade(
             for p in _find_players(payload, [""])
             if p["on_team_id"] in partner_ids
         ][:16],
-        "our_roster": roster_context(payload, espn_team_id)["roster"],
+        "our_roster": roster_context(payload, espn_team_id, intel=intel)["roster"],
         "league": [
             {k: t[k] for k in ("name", "ours", "power_rank", "season_top", "espn_playoff_pct")}
             for t in L["teams"]
@@ -163,6 +174,7 @@ def evaluate_trade(
             proposal={
                 "verdict": verdict.verdict,
                 "reasons": verdict.reasons,
+                "lenses": verdict.lenses,
                 "counter": verdict.counter,
                 "confidence": verdict.confidence,
             },
