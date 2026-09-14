@@ -28,11 +28,11 @@ from front_office.espn.snapshot import POSITION_LABELS, team_display_name
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
-
 TRADE_INSTRUCTIONS = (
-    "\n\nYou are judging a trade offer. Weigh season value, our starting lineup after the trade, "
-    "roster slots freed or used, the partner's needs (a counter should hit them), and the doctrine. "
-    "Research any player whose role is uncertain. Give accept, decline, or counter with the exact ask."
+    "\n\nYou are judging a trade offer. Weigh season value, our starting lineup after the "
+    "trade, roster slots freed or used, the partner's needs (a counter should hit them), and "
+    "the doctrine. Research any player whose role is uncertain. Give accept, decline, or "
+    "counter with the exact ask."
 )
 
 
