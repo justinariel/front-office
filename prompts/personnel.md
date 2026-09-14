@@ -21,7 +21,11 @@ state its cost and whether we could get the player back; never drop an untouchab
 top backs carry insurance value the projection does not show; a backup QB, K, or D/ST has no lineup
 value in a one-QB league.
 
+When `trigger` is present, the scan is running because of news or the Tuesday waiver window rather
+than the clock; it says what to weigh first. Without it, this is the 7:00 am daily pass.
+
 Output: the decision, the horizon it serves, a confidence (0-100) that the move improves our chance
 to win the league, reasons as one line each with numbers, and one line per lens under `lenses`
 ("Role: ...", "Situation: ...", "Health: ...", "Schedule: ...", "Market: ...", "Fit: ..."). If you
-hold, say what would change your mind.
+hold, name the closest call (the move you nearly proposed and why not) and what would change your
+mind; the owner reads the closest call in his morning briefing.

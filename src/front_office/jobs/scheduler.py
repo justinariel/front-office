@@ -70,6 +70,19 @@ def enqueue_roster_scans() -> None:
         _enqueue_occurrence("roster_scan", slug, {"slug": slug}, NORMAL)
 
 
+def enqueue_claim_pass() -> None:
+    """Tuesday afternoon: the richest pool of the week, before the league's waiver run."""
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    for slug in slugs:
+        _enqueue_occurrence(
+            "roster_scan", f"claims:{slug}", {"slug": slug, "trigger": "waiver_window"}, NORMAL
+        )
+
+
 def kickoff_tick() -> None:
     """Every 30 seconds: queue a status check for each team with a starter near kickoff."""
     from front_office.news.kickoff import active_windows
@@ -199,8 +212,15 @@ def build_scheduler() -> AsyncIOScheduler:
     sched.add_job(
         kickoff_tick, IntervalTrigger(seconds=30), id="kickoff_tick", replace_existing=True
     )
+    # The Personnel Director decides at 7:00 so the 7:45 briefing can carry his call in one line.
     sched.add_job(
-        enqueue_briefing, CronTrigger(hour=7, minute=30), id="briefing", replace_existing=True
+        enqueue_briefing, CronTrigger(hour=7, minute=45), id="briefing", replace_existing=True
+    )
+    sched.add_job(
+        enqueue_claim_pass,
+        CronTrigger(day_of_week="tue", hour=16, minute=0),
+        id="claim_pass_tue",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_weekly_review,
@@ -216,7 +236,7 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_roster_scans,
-        CronTrigger(hour=9, minute=0),
+        CronTrigger(hour=7, minute=0),
         id="roster_scan",
         replace_existing=True,
     )

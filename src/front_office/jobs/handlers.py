@@ -192,7 +192,7 @@ def research_flagged_job(payload: dict[str, Any]) -> dict[str, Any]:
 def roster_scan_job(payload: dict[str, Any]) -> dict[str, Any]:
     from front_office.agents.opportunity import roster_scan
 
-    return roster_scan(payload["slug"])
+    return roster_scan(payload["slug"], trigger=payload.get("trigger"))
 
 
 def status_check_job(payload: dict[str, Any]) -> dict[str, Any]:

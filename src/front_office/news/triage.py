@@ -3,20 +3,43 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 
 from front_office.agents.scout import triage
 from front_office.db.models import LeagueSnapshot, NewsItem, Player, Team
-from front_office.db.session import session_scope
+from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.snapshot import SLOT_LABELS
 from front_office.jobs.queue import NORMAL, URGENT, enqueue
 
 log = logging.getLogger(__name__)
 
 BATCH = 12
+EVENT_SCAN_GAP = timedelta(hours=3)  # at most one news-triggered Personnel decision per team
+
+
+def schedule_event_scans(session, news_ids: list[int], now: datetime | None = None) -> list[str]:
+    """High-severity news that opens a role gets a Personnel decision now, not at 7am. Throttled
+    per team so a busy Sunday costs a handful of decisions, not one per headline."""
+    now = now or datetime.now(UTC)
+    queued = []
+    for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+        last = get_setting(session, f"event_scan_at:{team.slug}")
+        if last and datetime.fromisoformat(last) > now - EVENT_SCAN_GAP:
+            continue
+        job = enqueue(
+            session,
+            "roster_scan",
+            {"slug": team.slug, "trigger": "news", "news_ids": news_ids[:10]},
+            idempotency_key=f"roster_scan:news:{team.slug}:{now:%Y%m%d%H}",
+            priority=URGENT,
+        )
+        if job:
+            set_setting(session, f"event_scan_at:{team.slug}", now.isoformat())
+            queued.append(team.slug)
+    return queued
 
 
 def _roster_context(session) -> dict[int, dict[str, Any]]:
@@ -96,6 +119,7 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
         }
 
     notify: dict[int, list[int]] = {}  # team_id -> news ids worth the GM's attention
+    urgent: list[int] = []  # a role opened somewhere: the Personnel Director looks now
     triaged = 0
     for i in range(0, len(payload), BATCH):
         batch = payload[i : i + BATCH]
@@ -115,7 +139,10 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
                 if v.severity in ("medium", "high") or v.action_needed:
                     for tid in team_ids_for.get(v.news_id, set()) or [0]:
                         notify.setdefault(tid, []).append(v.news_id)
+                if v.severity == "high" and (v.action_needed or v.opportunity_for):
+                    urgent.append(v.news_id)
     with session_scope() as session:
+        scans = schedule_event_scans(session, urgent) if urgent else []
         for tid, ids in notify.items():
             key = f"gm_notes:{tid}:{min(ids)}-{max(ids)}"
             enqueue(
@@ -125,4 +152,8 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
                 idempotency_key=key,
                 priority=URGENT if any(by_id[i].source == "espn_player" for i in ids) else NORMAL,
             )
-    return {"triaged": triaged, "notify": {k: len(v) for k, v in notify.items()}}
+    return {
+        "triaged": triaged,
+        "notify": {k: len(v) for k, v in notify.items()},
+        "event_scans": scans,
+    }

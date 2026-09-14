@@ -99,22 +99,55 @@ def personnel_context(slug: str) -> dict[str, Any]:
     }
 
 
-def roster_scan(slug: str) -> dict[str, Any]:
+TRIGGER_NOTES = {
+    "news": (
+        "This scan was triggered by high-severity news in the last hour, not by the clock. Look "
+        "first at the news-flagged candidates: if a role just opened, the rival who moves tonight "
+        "gets him. Hold if the news does not create a real starter for us."
+    ),
+    "waiver_window": (
+        "Tuesday waiver window: claims placed now process at the league's next waiver run and the "
+        "pool holds this week's drops. This is the best claim window of the week; a claim that a "
+        "rival would otherwise win is worth priority. Free-agent adds still execute immediately."
+    ),
+}
+
+
+def record_personnel(slug: str, entry: dict[str, Any]) -> None:
+    """What the Personnel Director decided most recently, for the briefing's one line."""
+    with session_scope() as s:
+        set_setting(s, f"personnel_today:{slug}", {"at": datetime.now(UTC).isoformat(), **entry})
+
+
+def roster_scan(slug: str, trigger: str | None = None) -> dict[str, Any]:
     with session_scope() as s:
         team = s.execute(select(Team).where(Team.slug == slug)).scalar_one()
         team_id = team.id
         recent = get_setting(s, f"opportunity_notes:{slug}", {})
     ctx = personnel_context(slug)
+    if trigger in TRIGGER_NOTES:
+        ctx["trigger"] = TRIGGER_NOTES[trigger]
     fresh_cutoff = (datetime.now(UTC) - timedelta(days=3)).isoformat()
     ctx["opportunities"] = [
         o for o in ctx["opportunities"] if recent.get(o["add"], "") < fresh_cutoff
     ]
     if not ctx["opportunities"]:
+        record_personnel(slug, {"decision": "hold", "trigger": trigger, "closest_call": None})
         return {"opportunities": 0, "posted": False, "reason": "none new"}
     opportunities = ctx["opportunities"]
     decision, report_id = decide_roster_move(team_id, ctx)
     if decision.decision != "propose" or not decision.add:
         log.info("personnel holds for %s: %s", slug, decision.what_would_change_my_mind)
+        record_personnel(
+            slug,
+            {
+                "decision": "hold",
+                "trigger": trigger,
+                "closest_call": decision.closest_call,
+                "what_would_change_my_mind": decision.what_would_change_my_mind,
+                "confidence": decision.confidence,
+            },
+        )
         return {
             "opportunities": len(opportunities),
             "posted": False,
@@ -135,6 +168,18 @@ def roster_scan(slug: str) -> dict[str, Any]:
         staff_confidence=decision.confidence,
     )
     out.pop("card", None)
+    record_personnel(
+        slug,
+        {
+            "decision": "propose" if out.get("ok") else "hold",
+            "trigger": trigger,
+            "add": decision.add,
+            "drop": decision.drop,
+            "confidence": decision.confidence,
+            "reason": decision.reasons[0] if decision.reasons else None,
+            "not_posted": None if out.get("ok") else out.get("reason"),
+        },
+    )
     return {
         "opportunities": len(opportunities),
         "posted": out.get("ok", False),

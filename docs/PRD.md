@@ -42,7 +42,7 @@ One user: Justin, on his phone most of the time. The moments that matter:
 
 | Moment | When (US Pacific) | What he needs |
 | --- | --- | --- |
-| Morning briefing | Daily, 7:30am | Injuries and news touching his rosters and watchlists, opportunities created by injuries elsewhere, pending decisions, deadlines today |
+| Morning briefing | Daily, 7:45am | Injuries and news touching his rosters and watchlists, opportunities created by injuries elsewhere, pending decisions, deadlines today |
 | Lineup lock | Thursday night, Sunday 1pm/4pm/8pm, Monday night | A legal, optimal lineup already proposed; a fast swap when someone is ruled out |
 | Waiver night | Tuesday evening before Wednesday processing | Ranked claims with bids, what to drop, and why |
 | Free-agent window | Any time after waivers clear | Pickups worth making right now |
@@ -67,7 +67,7 @@ Each role has its own written instructions, tool permissions, model, and Discord
 ## 6. Scenarios
 
 ### S1. Morning briefing
-Every day at 7:30am the Scout posts a briefing in `#briefings`, grouped by team: overnight news touching rostered and watchlist players, injury status changes, practice reports, backups whose opportunity changed because of an injury ahead of them, pending proposals awaiting approval, and any deadline in the next 24 hours. A player who matters to two teams is covered once with both teams named. Unchanged items are not repeated.
+Every day at 7:45am, after the Personnel Director's 7:00am scan, the Scout posts a briefing in `#briefings`, grouped by team: overnight news touching rostered and watchlist players, injury status changes, practice reports, backups whose opportunity changed because of an injury ahead of them, pending proposals awaiting approval, and any deadline in the next 24 hours. A player who matters to two teams is covered once with both teams named. Unchanged items are not repeated.
 
 ### S2. Weekly lineup
 Thursday morning the optimizer computes the best legal lineup from current projections. The Head Coach explains it, flags near-ties, and notes any player whose status could change before kickoff. The GM posts a lineup proposal in that team's channel showing the diff from the current lineup with projected gain. Sunday morning the proposal refreshes with Sunday projections and inactives so far. Justin taps Approve; the executor sets the lineup and reads it back.

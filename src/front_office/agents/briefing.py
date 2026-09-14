@@ -32,6 +32,18 @@ class Briefing(BaseModel):
     teams: list[TeamBrief]
 
 
+def personnel_today(session, slug: str, tz: str, now: datetime | None = None) -> dict | None:
+    """The Personnel Director's most recent call, if it was made today (owner's time zone)."""
+    row = get_setting(session, f"personnel_today:{slug}")
+    if not row:
+        return None
+    now = now or datetime.now(UTC)
+    at = datetime.fromisoformat(row["at"])
+    if at.astimezone(ZoneInfo(tz)).date() != now.astimezone(ZoneInfo(tz)).date():
+        return None
+    return {k: v for k, v in row.items() if k != "at" and v is not None}
+
+
 def _team_context(session, team: Team, since: datetime, tz: str) -> dict[str, Any]:
     snap = session.execute(
         select(LeagueSnapshot)
@@ -128,6 +140,7 @@ def _team_context(session, team: Team, since: datetime, tz: str) -> dict[str, An
         "flagged_players": flagged,
         "kickoffs_next_36h": today[:6],
         "news_since_last_briefing": news,
+        "personnel_today": personnel_today(session, team.slug, tz),
     }
 
 

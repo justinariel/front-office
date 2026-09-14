@@ -36,6 +36,10 @@ class RosterDecision(BaseModel):
         ),
     )
     what_would_change_my_mind: str | None = None
+    closest_call: str | None = Field(
+        default=None,
+        description="if hold: the move you came closest to proposing and why not, one line",
+    )
 
 
 def decide_roster_move(team_id: int, context: dict[str, Any]) -> tuple[RosterDecision, int]:
