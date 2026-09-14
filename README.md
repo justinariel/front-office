@@ -25,3 +25,7 @@ uv run fo worker
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run alembic check && uv run pytest
 ```
+
+## System diagram
+
+Open [docs/wiring.html](docs/wiring.html) in a browser: an interactive map of the agents, harness, tools, data sources, Discord surfaces, execution path, and schedule, with a step-through of one news event. Snapshot as of 2026-09-13; DESIGN.md is the source of truth.

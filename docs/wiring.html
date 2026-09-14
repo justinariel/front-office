@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Front Office Wiring</title>
+</head>
+<body>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  :root {
+    --ground: #F2F4F7; --panel: #FFFFFF; --panel-2: #E9EDF3; --ink: #14213D; --ink-2: #4B5563; --line: #C9D1DC; --line-2: #9AA6B8;
+    --agent: #1F7A4D; --agent-bg: #E3F2E9; --code: #3B5B8C; --code-bg: #E4EAF4; --source: #B7791F; --source-bg: #F7EBD3;
+    --surface: #5A4FCF; --surface-bg: #E7E4F8; --infra: #6B7280; --infra-bg: #ECEEF1; --owner: #C2410C; --owner-bg: #FBE4D6;
+    --hi: #14213D; --dim: 0.28; --focus: #F59E0B;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #0F1620; --panel: #17202C; --panel-2: #1F2A38; --ink: #E6EAF0; --ink-2: #A8B3C2; --line: #2E3A4A; --line-2: #55657A;
+      --agent: #5FCB8E; --agent-bg: #163524; --code: #7FA3E0; --code-bg: #1B2A40; --source: #E0B25B; --source-bg: #3A2E14;
+      --surface: #A79BFF; --surface-bg: #272149; --infra: #A2ABB8; --infra-bg: #222B37; --owner: #F59A6A; --owner-bg: #46261A;
+      --hi: #FFFFFF;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground: #0F1620; --panel: #17202C; --panel-2: #1F2A38; --ink: #E6EAF0; --ink-2: #A8B3C2; --line: #2E3A4A; --line-2: #55657A;
+    --agent: #5FCB8E; --agent-bg: #163524; --code: #7FA3E0; --code-bg: #1B2A40; --source: #E0B25B; --source-bg: #3A2E14;
+    --surface: #A79BFF; --surface-bg: #272149; --infra: #A2ABB8; --infra-bg: #222B37; --owner: #F59A6A; --owner-bg: #46261A;
+    --hi: #FFFFFF;
+  }
+  * { box-sizing: border-box; }
+  body { background: var(--ground); color: var(--ink); font-family: "Source Sans 3", "Segoe UI", system-ui, sans-serif; font-size: 16px; line-height: 1.45; margin: 0; }
+  .wrap { max-width: 1480px; margin: 0 auto; padding: 28px 24px 56px; }
+  h1, h2, h3, .display { font-family: "Barlow Condensed", "Arial Narrow", Impact, sans-serif; font-weight: 700; letter-spacing: 0.01em; text-wrap: balance; }
+  h1 { font-size: 44px; line-height: 1; margin: 0 0 6px; text-transform: uppercase; }
+  .lede { max-width: 68ch; color: var(--ink-2); margin: 0 0 18px; font-size: 17px; }
+  .mono { font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .eyebrow { font-family: "Barlow Condensed", sans-serif; font-weight: 600; text-transform: uppercase; letter-spacing: 0.12em; font-size: 12px; color: var(--ink-2); }
+  .top { display: flex; flex-wrap: wrap; gap: 14px 28px; align-items: flex-end; justify-content: space-between; margin-bottom: 14px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; color: var(--ink-2); }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 1.5px solid currentColor; }
+  .legend .agent { color: var(--agent); } .legend .code { color: var(--code); } .legend .source { color: var(--source); }
+  .legend .surface { color: var(--surface); } .legend .infra { color: var(--infra); } .legend .owner { color: var(--owner); }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 14px; }
+  .tab { font-family: "Barlow Condensed", sans-serif; font-weight: 600; font-size: 16px; letter-spacing: 0.04em; text-transform: uppercase; padding: 8px 14px; border: 1.5px solid var(--line-2); background: var(--panel); color: var(--ink); border-radius: 4px; cursor: pointer; }
+  .tab[aria-selected="true"] { background: var(--ink); color: var(--ground); border-color: var(--ink); }
+  .tab:focus-visible, .btn:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .layout { display: grid; grid-template-columns: 1fr; gap: 18px; align-items: start; }
+  @media (min-width: 1760px) { .layout { grid-template-columns: minmax(0, 1fr) 360px; } }
+  .board { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+  .board svg { display: block; min-width: 1180px; width: 100%; height: auto; }
+  .side { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; }
+  @media (min-width: 1760px) { .side { position: sticky; top: 12px; } }
+  .side .cols { display: grid; grid-template-columns: 1fr; gap: 0 28px; }
+  @media (min-width: 900px) and (max-width: 1759px) { .side .cols { grid-template-columns: 1.4fr 1fr; } .story { border-top: none; border-left: 1px solid var(--line); padding: 0 0 0 24px; margin-top: 0; } }
+  .side h2 { font-size: 26px; margin: 0 0 2px; line-height: 1.05; }
+  .side .kind { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 3px; margin-bottom: 10px; }
+  .side dl { display: grid; grid-template-columns: 92px 1fr; gap: 6px 10px; margin: 8px 0 0; font-size: 14.5px; }
+  .side dt { color: var(--ink-2); font-weight: 600; } .side dd { margin: 0; }
+  .side p { margin: 8px 0; font-size: 15px; }
+  .side ul { margin: 4px 0 0; padding-left: 18px; font-size: 14.5px; }
+  .side code { font-family: "IBM Plex Mono", monospace; font-size: 13px; background: var(--panel-2); padding: 1px 5px; border-radius: 3px; }
+  .story { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .story .ctl { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .btn { font-family: "Barlow Condensed", sans-serif; font-weight: 600; font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; padding: 6px 12px; border-radius: 4px; border: 1.5px solid var(--line-2); background: var(--panel); color: var(--ink); cursor: pointer; }
+  .btn.primary { background: var(--agent); border-color: var(--agent); color: #fff; }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .step { font-size: 15px; margin-top: 8px; }
+  .step b { font-family: "Barlow Condensed", sans-serif; font-size: 18px; font-weight: 700; }
+  .stepnum { color: var(--ink-2); font-size: 13px; }
+  /* svg */
+  .zone { fill: var(--panel-2); stroke: none; }
+  .zone-label { font-family: "Barlow Condensed", sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.1em; text-transform: uppercase; fill: var(--ink-2); }
+  .node { cursor: pointer; }
+  .node rect { stroke-width: 1.6; rx: 5; }
+  .node.agent rect { fill: var(--agent-bg); stroke: var(--agent); } .node.code rect { fill: var(--code-bg); stroke: var(--code); }
+  .node.source rect { fill: var(--source-bg); stroke: var(--source); } .node.surface rect { fill: var(--surface-bg); stroke: var(--surface); }
+  .node.infra rect { fill: var(--infra-bg); stroke: var(--infra); } .node.owner rect { fill: var(--owner-bg); stroke: var(--owner); }
+  .node text { fill: var(--ink); font-family: "Source Sans 3", sans-serif; font-size: 13.5px; pointer-events: none; }
+  .node text.t { font-family: "Barlow Condensed", sans-serif; font-weight: 700; font-size: 16px; }
+  .node text.s { fill: var(--ink-2); font-size: 12px; }
+  .node.selected rect { stroke-width: 3; stroke: var(--hi); }
+  .node:focus { outline: none; } .node:focus-visible rect { stroke: var(--focus); stroke-width: 3; }
+  .edge { fill: none; stroke: var(--line-2); stroke-width: 1.6; }
+  .edge.feedback { stroke-dasharray: 5 4; }
+  .edge.on { stroke: var(--hi); stroke-width: 2.6; }
+  .dimmed .node:not(.on):not(.selected) { opacity: var(--dim); } .dimmed .edge:not(.on) { opacity: 0.18; }
+  .node, .edge { transition: opacity 160ms ease; }
+  @media (prefers-reduced-motion: reduce) { .node, .edge { transition: none; } }
+  .arrow { fill: var(--line-2); } .arrow.on { fill: var(--hi); }
+  /* schedule + glossary */
+  .panelview { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px 20px; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-family: "Barlow Condensed", sans-serif; font-size: 14px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-2); }
+  td.mono { white-space: nowrap; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+  .gl h3 { font-size: 22px; margin: 0 0 4px; }
+  .gl p { margin: 0 0 14px; font-size: 15px; max-width: 60ch; }
+  .hint { color: var(--ink-2); font-size: 13.5px; margin: 8px 0 0; }
+  [hidden] { display: none !important; }
+</style>
+
+<div class="wrap">
+  <div class="top">
+    <div>
+      <div class="eyebrow">Foster City Goose League · Good Locker Room Guy · The Mambas</div>
+      <h1>Front Office Wiring</h1>
+      <p class="lede">Six model-backed roles, a stack of deterministic code around them, and one owner who approves every move in Discord. Click any box for what it is, which model runs it, when it runs, and what it reads and writes. Or press <b>Walk a news day</b> to watch one headline travel to an executed roster move.</p>
+    </div>
+    <div class="legend" aria-label="Legend">
+      <span class="agent">Agent (model call)</span><span class="code">Code (deterministic)</span><span class="source">Data source</span><span class="surface">Surface (Discord, ESPN)</span><span class="owner">Owner</span><span class="infra">Harness & infrastructure</span>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" aria-selected="true" data-view="flow">Flow</button>
+    <button class="tab" role="tab" aria-selected="false" data-view="schedule">Schedule (PT)</button>
+    <button class="tab" role="tab" aria-selected="false" data-view="glossary">Your terms, mapped</button>
+  </div>
+
+  <section id="view-flow" class="layout">
+    <div class="board" id="board"></div>
+    <aside class="side" id="side" aria-live="polite"><div class="cols">
+      <div id="detail"></div>
+      <div class="story">
+        <div class="eyebrow">Walk a news day</div>
+        <div class="ctl">
+          <button class="btn primary" id="play">Start</button>
+          <button class="btn" id="prev" disabled>Back</button>
+          <button class="btn" id="next" disabled>Next</button>
+          <button class="btn" id="stop" disabled>Clear</button>
+        </div>
+        <div class="step" id="step"><span class="hint">A Tuesday afternoon ACL tear on a rival's running back, traced from the beat report to the executed add, in nine steps.</span></div>
+      </div>
+    </div></aside>
+  </section>
+
+  <section id="view-schedule" class="panelview" hidden>
+    <h2 class="display" style="font-size:28px;margin:0 0 4px">A weekday, then the week</h2>
+    <p class="hint" style="margin-bottom:12px">All times Pacific. Cards are the only messages that ask for a decision; everything else is information.</p>
+    <table>
+      <thead><tr><th>When</th><th>Job</th><th>Who</th><th>What lands in Discord</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">every 30 s</td><td>Kickoff watch (only inside the 2 h before a starter's kickoff)</td><td>Code, then Head Coach in the thread</td><td>Fast swap card + #alerts when a starter turns OUT or DOUBTFUL</td></tr>
+        <tr><td class="mono">every 10 min</td><td>League sync: settings, rosters, matchups, standings; snapshot stored only on change</td><td>Code</td><td>Lineup card if the optimizer finds a worthwhile change</td></tr>
+        <tr><td class="mono">hourly</td><td>News ingest: ESPN feed, ESPN per-player, FantasyPros, league transactions, Sleeper trending</td><td>Code, then Scout (triage)</td><td>GM note on medium/high items; a Personnel decision within the hour on high items that open a role (3 h throttle per team)</td></tr>
+        <tr><td class="mono">Sun 9:00–20:45, :15/:30/:45</td><td>News ingest at game-day cadence</td><td>Code, Scout</td><td>Same as hourly, faster</td></tr>
+        <tr><td class="mono">3:00</td><td>Prune snapshots</td><td>Code</td><td>nothing</td></tr>
+        <tr><td class="mono">6:00</td><td>Cookie health check on both ESPN accounts</td><td>Code</td><td>#ops only if a cookie is failing</td></tr>
+        <tr><td class="mono">6:05</td><td>Plan game-day updates from today's kickoffs</td><td>Code</td><td>nothing yet</td></tr>
+        <tr><td class="mono">6:30</td><td>Web research on every rostered player carrying a status flag</td><td>Scout (Sonnet 5 + web search)</td><td>Research verdicts feed the roster tools and the optimizer</td></tr>
+        <tr><td class="mono">7:00</td><td>Roster scan: projection upgrades, handcuffs, trending, news-flagged names</td><td>Personnel Director (Fable 5.1), Reviewer (GPT-6 Astra)</td><td>At most one add/drop or claim card per team; a hold is silent here</td></tr>
+        <tr><td class="mono">7:45</td><td>Morning briefing</td><td>Scout (Sonnet 5)</td><td>#briefings: per team, first bullet is the Personnel call, including the closest call on a hold</td></tr>
+        <tr><td class="mono">Thu 9:00 · Sun 8:45</td><td>Lineup pass: optimizer, near-tie judgment, review</td><td>Code, Head Coach (Fable 5.1), Reviewer</td><td>Lineup card, or "No action needed"</td></tr>
+        <tr><td class="mono">Thu / Sun / Mon after games</td><td>Game-day update when our or the opponent's players played</td><td>GM (Opus 5)</td><td>Team channel note: score, who played, what is left</td></tr>
+        <tr><td class="mono">Mon 9:00</td><td>Spend report</td><td>Code</td><td>#ops: model spend by role for the week</td></tr>
+        <tr><td class="mono">Tue 9:00</td><td>Weekly review: decision-time expectation vs realized vs hindsight, per card</td><td>Code + GM</td><td>Team channels: the grade and what the staff learned</td></tr>
+        <tr><td class="mono">Tue 16:00</td><td>Claim pass: the richest pool of the week, before the waiver run</td><td>Personnel Director, Reviewer</td><td>Claim card if one is worth priority</td></tr>
+        <tr><td class="mono">every 2 min</td><td>Watchdog cron: is the worker heartbeating?</td><td>Code (separate Render cron)</td><td>#ops alert if the worker is silent</td></tr>
+        <tr><td class="mono">any time</td><td>You talk to the GM in a team channel or #front-office, or tap Approve / Reject</td><td>GM (Opus 5) with 20 tools</td><td>Answers, cards on request, executions on approval</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="view-glossary" class="panelview" hidden>
+    <h2 class="display" style="font-size:28px;margin:0 0 10px">Your terms, mapped to what actually runs</h2>
+    <div class="grid2">
+      <div class="gl">
+        <h3>Agent</h3>
+        <p>A role with a prompt file, a model, a typed output schema, and tools. There are six: GM, Scout, Personnel Director, Head Coach, Reviewer, and the research/briefing Scout. Each call is one Pydantic AI <code>Agent.run</code> with the role's instructions plus the doctrine.</p>
+        <h3>Harness</h3>
+        <p>Two layers. Pydantic AI turns a prompt, a schema, and a model into a validated object and retries on bad output. Our wrapper around it records every call (report, tokens, cost), runs nested calls in a fresh thread, and lets the worker decide when agents run at all: the job queue with leases, idempotency keys, and priorities.</p>
+        <h3>Skill</h3>
+        <p>In this system the closest thing is a <b>tool</b>: a Python function the GM can call mid-conversation (20 of them: roster, scouting file, free agents, landscape, upgrades, propose a card, ask Personnel, cross-check, evaluate a trade, live score, decide a card, set execution mode, add a note). Plus one native capability: web search, billed per search. There are no Claude Code skills in production; the prompts and the doctrine are plain markdown files in the repo, read on every call.</p>
+      </div>
+      <div class="gl">
+        <h3>MCP</h3>
+        <p>None. Every outside system (ESPN, Discord, Sleeper, FantasyPros) is reached over plain HTTP by our own code. An MCP server would be a way to hand those integrations to any agent runtime; it is not needed while one worker owns all of them.</p>
+        <h3>Model</h3>
+        <p>Personnel Director and Head Coach on Claude Fable 5.1 (judgment, not time-critical). Reviewer on GPT-6 Astra (different family, as strong). GM chat, notes, and game-day updates on Claude Opus 5 (speed). Briefing and web research on Claude Sonnet 5. Triage on GPT-5.6 Luna (cheap, high volume).</p>
+        <h3>Card</h3>
+        <p>A proposal with exactly one yes-or-no, Approve and Reject buttons, and a thread holding the full reasoning. Approval creates an authorization bound to the exact terms; execution is a separate job with its own state machine and readback.</p>
+        <h3>Standing rule</h3>
+        <p>A policy the owner can approve in advance, currently one: swap a confirmed-OUT starter for the best bench replacement. It runs in shadow and is graded against your decisions; it needs three matches and zero mismatches before it can be offered live.</p>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  const NODES = [
+    // World
+    {id:'espn_api', type:'source', zone:'world', x:30, y:70, w:180, h:56, t:'ESPN league API', s:'rosters · pool · transactions',
+      d:{what:'Authenticated reads on the league: settings, teams, rosters, matchups, standings, the free-agent pool with ownership and projections, the transaction log, and live matchup scoring.', cadence:'Every 10 minutes (sync); on demand for tools and cards', auth:'Per-account cookies (espn_s2 + SWID), Fernet-encrypted in Postgres', file:'src/front_office/espn/reads.py'}},
+    {id:'espn_pub', type:'source', zone:'world', x:30, y:140, w:180, h:56, t:'ESPN public', s:'kickoffs · odds · weather · byes',
+      d:{what:'Unauthenticated ESPN endpoints: the weekly scoreboard (kickoff times, spread, total, weather, dome) and every NFL team\'s season schedule with bye weeks.', cadence:'Cached: kickoffs hourly, game environment hourly, schedules daily', file:'src/front_office/analysis/intel.py'}},
+    {id:'news', type:'source', zone:'world', x:30, y:210, w:180, h:56, t:'News feeds', s:'ESPN · FantasyPros · per player',
+      d:{what:'ESPN\'s NFL headline feed, ESPN\'s per-player fantasy blurbs for every rostered player, and FantasyPros player news (beat-writer reports within minutes, with a Fantasy Impact line). Player names in text resolve to ESPN ids when unique.', cadence:'Hourly; every 15 minutes on Sunday afternoons', file:'src/front_office/news/sources.py'}},
+    {id:'sleeper', type:'source', zone:'world', x:30, y:280, w:180, h:56, t:'Sleeper', s:'trending · depth charts · ages',
+      d:{what:'The market signal (what thousands of other leagues are adding, last 24 h) and a daily dump of every active player: depth chart position and order, age, years of experience, injury body part, practice participation.', cadence:'Trending hourly; dump daily', file:'src/front_office/news/ingest.py'}},
+    {id:'web', type:'source', zone:'world', x:30, y:350, w:180, h:56, t:'Web search', s:'native tool, both vendors',
+      d:{what:'Live web search as a native model capability. Used by the daily research pass, the GM in chat, the Personnel Director (up to 5 per decision), and the Reviewer (up to 2). Billed per search.', cadence:'On demand', file:'src/front_office/agents/base.py'}},
+    // Intake
+    {id:'sync', type:'code', zone:'intake', x:270, y:70, w:190, h:56, t:'League sync', s:'snapshot on change only',
+      d:{what:'Pulls the league, hashes the roster, stores a snapshot only when something changed, and runs the optimizer; a worthwhile lineup gain queues a card. Feeds every tool that reads "current state".', cadence:'Every 10 minutes', file:'src/front_office/espn/store.py · jobs/handlers.py'}},
+    {id:'ingest', type:'code', zone:'intake', x:270, y:140, w:190, h:56, t:'News ingest', s:'dedupe · scope · resolve names',
+      d:{what:'Fetches all feeds, dedupes the same story across feeds by headline and day, resolves names to ids, and decides scope: rostered, watchlist candidate, league transaction, or nfl (a player nobody rosters, still worth a look). In-scope items go to the Scout.', cadence:'Hourly; 15 min on Sundays', file:'src/front_office/news/ingest.py'}},
+    {id:'intel', type:'code', zone:'intake', x:270, y:210, w:190, h:56, t:'Intel layer', s:'usage · depth · schedule · game',
+      d:{what:'The evidence beyond a projection, attached to every player the staff sees: usage log and trend from ESPN\'s raw stat lines, depth chart and age from Sleeper, bye and next four opponents and playoff weeks 15–17, and this week\'s spread, total, implied points, and weather.', cadence:'Built per call from cached sources', file:'src/front_office/analysis/intel.py'}},
+    {id:'kick', type:'code', zone:'intake', x:270, y:280, w:190, h:56, t:'Kickoff watch', s:'30 s status checks',
+      d:{what:'Inside the two hours before a starter\'s kickoff, re-reads status every 30 seconds. A starter turning OUT or DOUBTFUL produces a deterministic swap card immediately (no model in the loop), an #alerts post, and a Head Coach explanation in the thread.', cadence:'Every 30 s in kickoff windows', file:'src/front_office/news/kickoff.py'}},
+    {id:'research', type:'agent', zone:'intake', x:270, y:350, w:190, h:56, t:'Research sweep', s:'Sonnet 5 + web · daily 6:30',
+      d:{what:'For every rostered player with a status flag or a zero projection: is he actually available, and why not? Arrests, suspensions, exempt list, holdouts. Verdicts override ESPN\'s status tag in the roster tools and the optimizer.', model:'Claude Sonnet 5 with web search', cadence:'Daily 6:30 am', file:'src/front_office/news/research.py'}},
+    // Staff
+    {id:'scout', type:'agent', zone:'staff', x:520, y:70, w:200, h:60, t:'Scout', s:'triage: GPT-5.6 Luna',
+      d:{what:'Reads every in-scope news item in batches of 12 and rates severity (none/low/medium/high), status change, action needed, and who gains opportunity. High items that open a role trigger a Personnel decision within the hour. Also writes the 7:45 briefing on Sonnet 5.', model:'GPT-5.6 Luna (triage) · Claude Sonnet 5 (briefing)', cadence:'After every ingest; briefing daily 7:45', file:'prompts/scout.md · news/triage.py · agents/briefing.py'}},
+    {id:'personnel', type:'agent', zone:'staff', x:520, y:150, w:200, h:60, t:'Personnel Director', s:'Claude Fable 5.1',
+      d:{what:'Owns roster construction. Takes the scan (projection upgrades, handcuffs, trending, news-flagged), the roster with intel, the landscape, the playbook, and your notes; decides one move or a hold, through seven lenses: role, situation, health, schedule, game environment, market, fit. Also the first opinion on any trade.', model:'Claude Fable 5.1, up to 5 web searches', cadence:'7:00 daily · Tue 16:00 · within the hour on high news · when the GM asks', tools:'Typed output: decision, add, drop, horizon, confidence, reasons, lenses, closest call', file:'prompts/personnel.md · agents/personnel.py · agents/opportunity.py'}},
+    {id:'coach', type:'agent', zone:'staff', x:520, y:230, w:200, h:60, t:'Head Coach', s:'Claude Fable 5.1',
+      d:{what:'Sets the lineup on top of the optimizer. Inside a 3-point near-tie band he may overrule a projection with a stated reason from the intel (implied points, usage trend, weather, practice status); the optimizer re-runs with his adjustment and the record keeps both lineups so Tuesday grades the judgment.', model:'Claude Fable 5.1', cadence:'Thu 9:00 · Sun 8:45 · in the thread after a fast swap card', file:'prompts/head_coach.md · optimizer/judgment.py · proposals/lineup.py'}},
+    {id:'reviewer', type:'agent', zone:'staff', x:520, y:310, w:200, h:60, t:'Reviewer', s:'GPT-6 Astra',
+      d:{what:'The second opinion from another model family. Stage 1 ranks the options from raw evidence before seeing the staff\'s pick; stage 2 critiques the proposal: concur or dissent, concerns, better option, confidence. Also the GM\'s cross-check in chat. Its first job is to name the lens the staff skipped.', model:'GPT-6 Astra, up to 2 web searches', cadence:'On every card and trade verdict', file:'prompts/reviewer.md · agents/reviewer.py'}},
+    {id:'gm', type:'agent', zone:'staff', x:520, y:390, w:200, h:60, t:'General Manager', s:'Claude Opus 5 · 20 tools',
+      d:{what:'Your point of contact. Talks in the team channels and #front-office, reads screenshots, remembers the last 40 turns per channel. Routes roster questions to the Personnel Director, cross-checks consequential answers with the Reviewer, posts cards when you ask, records your standing instructions, and writes the game-day and news notes.', model:'Claude Opus 5 with web search (revisit after two Tuesday reviews)', tools:'get_roster · scout_player · get_free_agents · get_league_landscape · get_upgrade_opportunities · get_recent_news · get_live_score · propose_lineup · propose_add_drop · ask_personnel · cross_check · evaluate_trade · decide_card · set_execution_mode · add_owner_note · get_playbook · list_open_cards · get_status · get_teams · get_league_rules', file:'prompts/gm.md · agents/gm_chat.py'}},
+    {id:'optimizer', type:'code', zone:'staff', x:760, y:70, w:180, h:56, t:'Optimizer', s:'assignment over slots',
+      d:{what:'The highest-projected legal lineup: an assignment problem over every slot with eligibility, locks, IR, and a tie-break that keeps the current starter. Research verdicts mark unavailable players before it runs.', cadence:'Every sync, every lineup pass', file:'src/front_office/optimizer/lineup.py'}},
+    {id:'scan', type:'code', zone:'staff', x:760, y:140, w:180, h:56, t:'Upgrade scan', s:'four directions in',
+      d:{what:'Candidates from four directions: free agents whose projection beats our bench or a starter, handcuffs to our top backs, trending adds, and names the Scout flagged in the news (regardless of projection). Each carries the drop, the drop\'s cost and recoverability, and the intel profile.', cadence:'Every Personnel decision', file:'src/front_office/analysis/upgrades.py'}},
+    {id:'landscape', type:'code', zone:'staff', x:760, y:210, w:180, h:56, t:'League landscape', s:'power ranks · matchups',
+      d:{what:'Every rival\'s strength from its own optimal lineup, this week\'s matchup win probabilities, ESPN\'s playoff odds, waiver order, and where each rival is thin (what they will chase).', file:'src/front_office/analysis/league.py'}},
+    {id:'confidence', type:'code', zone:'staff', x:760, y:280, w:180, h:56, t:'Confidence', s:'three numbers per card',
+      d:{what:'Every card shows the staff\'s calibrated confidence, a projection-based probability that the change beats the status quo this week, and the Reviewer\'s verdict with its own confidence.', file:'src/front_office/analysis/confidence.py'}},
+    {id:'docs', type:'infra', zone:'staff', x:760, y:390, w:180, h:60, t:'Prompts & doctrine', s:'markdown in the repo',
+      d:{what:'Each role\'s instructions (prompts/*.md), the doctrine every role reads on every call (win the league not the week, drops are irreversible, seven evaluation lenses, one card one decision), and the two team playbooks the staff drafted (untouchables, handcuffs, watchlist).', file:'prompts/ · playbook/DOCTRINE.md · playbook/*.md'}},
+    // Owner surface
+    {id:'cards', type:'surface', zone:'owner', x:1000, y:100, w:200, h:60, t:'Decision cards', s:'team channels · one yes/no',
+      d:{what:'A proposal posted with Approve and Reject buttons: the ask in the first line, at most five one-line bullets, the confidence line, and an expiry. The thread holds the lenses, the drop cost, the optimizer\'s own lineup, and the Reviewer\'s concerns.', file:'chat/cards.py · proposals/'}},
+    {id:'chat', type:'surface', zone:'owner', x:1000, y:180, w:200, h:60, t:'Chat with the GM', s:'#team-* · #front-office',
+      d:{what:'Plain conversation. "Scout X for me", "how are we doing", "accept that trade?", "never drop Y", "go live on waivers". Approvals in words count; images are read.', file:'chat/discord_bot.py · chat/engage.py'}},
+    {id:'briefings', type:'surface', zone:'owner', x:1000, y:260, w:200, h:60, t:'#briefings · #alerts · #ops', s:'information, not decisions',
+      d:{what:'#briefings: the 7:45 morning read with the Personnel call first. #alerts: kickoff-window status changes. #ops: worker online, executions, the Monday spend report, watchdog alarms. Owner commands: !status !kill !mode !propose.'}},
+    {id:'owner', type:'owner', zone:'owner', x:1000, y:360, w:200, h:60, t:'Owner', s:'approves everything',
+      d:{what:'Nothing executes without a tap or a word from you, except a standing rule you approved in advance (none live yet). A rejection is final for that event. Trades stay advisory: you send or accept in the ESPN app.'}},
+    // Action
+    {id:'proposal', type:'code', zone:'action', x:1260, y:70, w:180, h:56, t:'Proposal', s:'versioned · terms hash',
+      d:{what:'Items, deadline, reasoning, sources, and confidence, hashed into terms. A changed recommendation supersedes the old card. One authorization per proposal version, bound to the hash, so an approval can never execute different terms.', file:'proposals/service.py · proposals/binding.py'}},
+    {id:'executor', type:'code', zone:'action', x:1260, y:150, w:180, h:64, t:'Executor', s:'lock · recheck · send · verify',
+      d:{what:'A state machine per execution: claim the job, take an advisory lock per ESPN account, re-read the live state, persist intent, send once (compare-and-set on the owner token), read back and verify. Anything ambiguous becomes "uncertain", blocks conflicting moves, and needs a separate retry authorization. Kill switch and daily caps apply.', file:'execution/executor.py · execution/guards.py'}},
+    {id:'espn_w', type:'surface', zone:'action', x:1260, y:240, w:180, h:56, t:'ESPN writes', s:'lineup · add/drop · waiver',
+      d:{what:'The web client\'s own transaction API, captured from real moves: ROSTER for lineups, FREEAGENT for add/drop, WAIVER for claims (pending until the league\'s run; a watcher reports the result). All three categories are live.', file:'espn/writes.py'}},
+    {id:'review', type:'code', zone:'action', x:1260, y:330, w:180, h:56, t:'Tuesday review', s:'expected · realized · hindsight',
+      d:{what:'For every card of the week: what the staff expected at decision time, what actually scored, and what the best possible call was in hindsight, plus projection error and execution reliability. The record keeps the optimizer\'s lineup next to the coach\'s so judgment is graded separately.', cadence:'Tue 9:00; spend report Mon 9:00', file:'reports/review.py · reports/spend.py'}},
+    // Harness band
+    {id:'pai', type:'infra', zone:'harness', x:30, y:560, w:250, h:64, t:'Pydantic AI', s:'typed outputs · instructions · native tools',
+      d:{what:'The agent library. Each role is an Agent(model, output_type=Schema, instructions=prompt+doctrine, capabilities=[web search]). Bad output is retried against the schema; providers are Anthropic and OpenAI behind one interface, so a role can change model in one line.', file:'agents/base.py'}},
+    {id:'rec', type:'infra', zone:'harness', x:310, y:560, w:250, h:64, t:'Run recorder', s:'report · tokens · cost per call',
+      d:{what:'Every model call writes an AgentReport (role, stage, prompt hash, inputs, output) and a ModelCall (tokens, dollars). Nested specialist calls from inside a tool run in a fresh thread. This is where the Monday spend report and the Tuesday grading get their data.', file:'agents/base.py (run_recorded, in_fresh_thread)'}},
+    {id:'queue', type:'infra', zone:'harness', x:590, y:560, w:250, h:64, t:'Job queue + scheduler', s:'leases · idempotency · priority',
+      d:{what:'Every unit of work is a job row: kind, payload, idempotency key, priority, lease. APScheduler fires the cron and interval jobs; the worker loop claims, heartbeats, completes or fails with retries, and reclaims expired leases. Two worker instances during a deploy cannot double-run a job.', file:'jobs/queue.py · jobs/scheduler.py · jobs/worker.py'}},
+    {id:'worker', type:'infra', zone:'harness', x:870, y:560, w:250, h:64, t:'Worker on Render', s:'bot gateway + scheduler + job loop',
+      d:{what:'One Python process: the Discord bot (gateway, buttons, messages), the scheduler, and the job loop. Deploys on every push to main after CI (ruff, migrations check, 105 tests). Announces "Worker online" in #ops.', file:'render.yaml · jobs/worker.py'}},
+    {id:'db', type:'infra', zone:'harness', x:1150, y:560, w:290, h:64, t:'Postgres · vault · watchdog', s:'state · secrets · heartbeat',
+      d:{what:'Render Postgres holds everything: snapshots, news, proposals, approvals, executions, decision records, reports, conversations, settings, and the Fernet-encrypted vault (ESPN cookies, bot token). A separate cron every 2 minutes checks the worker heartbeat and alarms #ops.', file:'db/models.py · secrets_store.py · watchdog/check.py'}},
+  ];
+  const EDGES = [
+    ['espn_api','sync'],['espn_api','scan'],['espn_pub','intel'],['espn_pub','kick'],['news','ingest'],['sleeper','ingest'],['sleeper','intel'],['web','research'],['web','personnel'],['web','gm'],['web','reviewer'],
+    ['sync','optimizer'],['sync','landscape'],['ingest','scout'],['intel','personnel'],['intel','coach'],['intel','gm'],['intel','scan'],['kick','cards'],['research','optimizer'],['research','gm'],
+    ['scout','personnel'],['scout','gm'],['scout','briefings'],['scan','personnel'],['landscape','personnel'],['optimizer','coach'],['coach','reviewer'],['personnel','reviewer'],['reviewer','confidence'],['confidence','cards'],
+    ['personnel','cards'],['coach','cards'],['gm','cards'],['gm','chat'],['gm','personnel'],['gm','reviewer'],['docs','gm'],['docs','personnel'],['docs','coach'],['docs','reviewer'],
+    ['cards','owner'],['chat','owner'],['briefings','owner'],['owner','proposal'],['proposal','executor'],['executor','espn_w'],['espn_w','review'],['review','gm','feedback'],['review','personnel','feedback'],['review','coach','feedback'],
+  ];
+  const ZONES = [
+    {id:'world', x:16, y:30, w:210, h:400, label:'The world'},
+    {id:'intake', x:256, y:30, w:220, h:400, label:'Intake (code)'},
+    {id:'staff', x:506, y:30, w:450, h:440, label:'The staff'},
+    {id:'owner', x:986, y:30, w:230, h:440, label:'You, in Discord'},
+    {id:'action', x:1246, y:30, w:210, h:400, label:'Action & grading'},
+    {id:'harness', x:16, y:520, w:1440, h:120, label:'Harness & infrastructure (underneath everything)'},
+  ];
+  const STEPS = [
+    {n:['news'], e:[], h:'Tue 2:10 pm: the report', t:'A Buccaneers beat writer posts that the starting back tore his ACL. FantasyPros republishes it at 2:14 with a Fantasy Impact line naming the backup.'},
+    {n:['news','ingest'], e:[['news','ingest']], h:'3:00 pm: ingest', t:'The hourly ingest fetches it, dedupes it against the ESPN version of the same story, resolves the backup\'s name to an ESPN id through the pool, and scopes it "nfl": nobody in our league rosters him yet.'},
+    {n:['ingest','scout'], e:[['ingest','scout']], h:'3:01 pm: Scout triage', t:'GPT-5.6 Luna rates it high severity, status change, action needed, opportunity for the backup. High plus a named beneficiary queues an urgent Personnel decision for each of our teams (throttled to one per team per three hours).'},
+    {n:['scout','scan','intel','personnel'], e:[['scout','personnel'],['scan','personnel'],['intel','personnel']], h:'3:02 pm: Personnel Director', t:'Fable 5.1 sees the backup in the scan with the news flag, his intel (depth chart now RB1, 4 carries a game until now, implied 24 points this week, bye in week 9, playoff weeks at home), our roster with the same intel, and the landscape: which rival is thin at RB and holds waiver priority.'},
+    {n:['personnel','web'], e:[['web','personnel']], h:'3:03 pm: the lenses', t:'He searches the web for the coach\'s comments on the backfield split, then writes one line per lens and proposes: add the backup, drop our fifth receiver (78 season points, 12% owned, likely clears waivers). Horizon: season. Confidence 68%.'},
+    {n:['personnel','reviewer','confidence'], e:[['personnel','reviewer'],['reviewer','confidence']], h:'3:04 pm: Reviewer', t:'GPT-6 Astra ranks the options blind first (add, or do nothing), then critiques the proposal: concur at 74%, one concern about a committee with the third back. The card gets three numbers: staff 68%, projection odds, Reviewer concur 74%.'},
+    {n:['confidence','cards','owner'], e:[['confidence','cards'],['personnel','cards'],['cards','owner']], h:'3:05 pm: the card', t:'One card in #team-locker-room-guy: "Decision: Add [backup], drop [receiver] (+41 season)", two reasons, the drop cost, the confidence line, expires in 24 h. The lenses and the Reviewer\'s concern are in the thread. You tap Approve at 3:20.'},
+    {n:['owner','proposal','executor','espn_w'], e:[['owner','proposal'],['proposal','executor'],['executor','espn_w']], h:'3:20 pm: execution', t:'Approval writes an authorization bound to the card\'s terms hash. The executor claims the job, locks the account, re-reads the pool (still a free agent, our roster still full), persists intent, sends one FREEAGENT request, reads the roster back, and marks it verified. The card updates to "Executed".'},
+    {n:['espn_w','review','personnel'], e:[['espn_w','review'],['review','personnel','feedback']], h:'Next Tuesday 9:00 am: the grade', t:'The weekly review compares what the staff expected from the move with what the backup actually scored and with the best call in hindsight, and posts the grade. Two such weeks decide whether the GM stays on Opus and whether X is worth paying for.'},
+  ];
+
+  const byId = Object.fromEntries(NODES.map(n => [n.id, n]));
+  const board = document.getElementById('board');
+  const W = 1472, H = 660;
+
+  function center(n) { return {cx: n.x + n.w / 2, cy: n.y + n.h / 2}; }
+  function edgePath(a, b) {
+    const A = center(a), B = center(b);
+    let x1, y1, x2, y2;
+    if (Math.abs(B.cx - A.cx) > (a.w + b.w) / 2 - 10) {
+      const dir = B.cx > A.cx ? 1 : -1;
+      x1 = a.x + (dir > 0 ? a.w : 0); y1 = A.cy; x2 = b.x + (dir > 0 ? 0 : b.w); y2 = B.cy;
+      const mx = (x1 + x2) / 2;
+      return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+    }
+    const dir = B.cy > A.cy ? 1 : -1;
+    x1 = A.cx; y1 = a.y + (dir > 0 ? a.h : 0); x2 = B.cx; y2 = b.y + (dir > 0 ? 0 : b.h);
+    const my = (y1 + y2) / 2;
+    return `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
+  }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Front office system diagram">`;
+  svg += `<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker></defs>`;
+  for (const z of ZONES) svg += `<rect class="zone" x="${z.x}" y="${z.y}" width="${z.w}" height="${z.h}" rx="8"/><text class="zone-label" x="${z.x + 12}" y="${z.y + 20}">${esc(z.label)}</text>`;
+  for (const [f, t, kind] of EDGES) svg += `<path class="edge ${kind || ''}" data-e="${f}:${t}" d="${edgePath(byId[f], byId[t])}" marker-end="url(#arr)"/>`;
+  for (const n of NODES) {
+    svg += `<g class="node ${n.type}" data-id="${n.id}" tabindex="0" role="button" aria-label="${esc(n.t)}">` +
+      `<rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}"/>` +
+      `<text class="t" x="${n.x + 12}" y="${n.y + 24}">${esc(n.t)}</text>` +
+      `<text class="s" x="${n.x + 12}" y="${n.y + 42}">${esc(n.s)}</text></g>`;
+  }
+  svg += `</svg>`;
+  board.innerHTML = svg;
+
+  const detail = document.getElementById('detail');
+  const KIND = {agent:'Agent (model call)', code:'Code (deterministic)', source:'Data source', surface:'Surface', owner:'Owner', infra:'Harness & infrastructure'};
+  function show(id) {
+    const n = byId[id];
+    document.querySelectorAll('.node').forEach(g => g.classList.toggle('selected', g.dataset.id === id));
+    if (!n) { detail.innerHTML = `<div class="eyebrow">Selected</div><h2>Nothing yet</h2><p>Click a box in the diagram.</p>`; return; }
+    const d = n.d || {};
+    let rows = '';
+    if (d.model) rows += `<dt>Model</dt><dd>${esc(d.model)}</dd>`;
+    if (d.cadence) rows += `<dt>Runs</dt><dd>${esc(d.cadence)}</dd>`;
+    if (d.auth) rows += `<dt>Access</dt><dd>${esc(d.auth)}</dd>`;
+    if (d.tools) rows += `<dt>Tools</dt><dd>${esc(d.tools)}</dd>`;
+    if (d.file) rows += `<dt>Code</dt><dd><code>${esc(d.file)}</code></dd>`;
+    const ins = EDGES.filter(e => e[1] === id).map(e => byId[e[0]].t);
+    const outs = EDGES.filter(e => e[0] === id).map(e => byId[e[1]].t);
+    detail.innerHTML = `<div class="eyebrow">Selected</div><h2>${esc(n.t)}</h2>` +
+      `<span class="kind" style="background:var(--${n.type}-bg);color:var(--${n.type})">${KIND[n.type]}</span>` +
+      `<p>${esc(d.what || '')}</p><dl>${rows}` +
+      (ins.length ? `<dt>Reads from</dt><dd>${esc(ins.join(' · '))}</dd>` : '') +
+      (outs.length ? `<dt>Feeds</dt><dd>${esc(outs.join(' · '))}</dd>` : '') + `</dl>`;
+  }
+  function highlight(nodeIds, edgePairs) {
+    const on = new Set(nodeIds || []);
+    const eon = new Set((edgePairs || []).map(p => p[0] + ':' + p[1]));
+    board.firstElementChild.classList.toggle('dimmed', on.size > 0);
+    document.querySelectorAll('.node').forEach(g => g.classList.toggle('on', on.has(g.dataset.id)));
+    document.querySelectorAll('.edge').forEach(p => p.classList.toggle('on', eon.has(p.dataset.e)));
+  }
+  function hoverEdges(id, state) {
+    if (stepIdx >= 0) return;
+    document.querySelectorAll('.edge').forEach(p => {
+      const [f, t] = p.dataset.e.split(':');
+      p.classList.toggle('on', state && (f === id || t === id));
+    });
+  }
+  board.addEventListener('click', ev => { const g = ev.target.closest('.node'); if (g) { show(g.dataset.id); } });
+  board.addEventListener('keydown', ev => { const g = ev.target.closest('.node'); if (g && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); show(g.dataset.id); } });
+  board.addEventListener('mouseover', ev => { const g = ev.target.closest('.node'); if (g) hoverEdges(g.dataset.id, true); });
+  board.addEventListener('mouseout', ev => { const g = ev.target.closest('.node'); if (g) hoverEdges(g.dataset.id, false); });
+
+  // story
+  let stepIdx = -1;
+  const stepEl = document.getElementById('step');
+  const bPlay = document.getElementById('play'), bPrev = document.getElementById('prev'), bNext = document.getElementById('next'), bStop = document.getElementById('stop');
+  function renderStep() {
+    if (stepIdx < 0) {
+      highlight([], []);
+      stepEl.innerHTML = `<span class="hint">A Tuesday afternoon ACL tear on a rival's running back, traced from the beat report to the executed add, in nine steps.</span>`;
+      bPlay.disabled = false; bPrev.disabled = bNext.disabled = bStop.disabled = true; return;
+    }
+    const s = STEPS[stepIdx];
+    highlight(s.n, s.e);
+    show(s.n[s.n.length - 1]);
+    stepEl.innerHTML = `<div class="stepnum mono">Step ${stepIdx + 1} of ${STEPS.length}</div><b>${esc(s.h)}</b><div>${esc(s.t)}</div>`;
+    bPlay.disabled = true; bPrev.disabled = stepIdx === 0; bNext.disabled = stepIdx === STEPS.length - 1; bStop.disabled = false;
+  }
+  bPlay.addEventListener('click', () => { stepIdx = 0; renderStep(); });
+  bNext.addEventListener('click', () => { if (stepIdx < STEPS.length - 1) { stepIdx++; renderStep(); } });
+  bPrev.addEventListener('click', () => { if (stepIdx > 0) { stepIdx--; renderStep(); } });
+  bStop.addEventListener('click', () => { stepIdx = -1; renderStep(); show(null); });
+
+  // tabs
+  document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', t === tab ? 'true' : 'false'));
+    for (const v of ['flow', 'schedule', 'glossary']) document.getElementById('view-' + v).hidden = v !== tab.dataset.view;
+  }));
+
+  show('gm');
+})();
+</script>
+
+</body>
+</html>
