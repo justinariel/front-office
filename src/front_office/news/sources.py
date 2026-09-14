@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -142,3 +144,84 @@ def league_transactions(
             )
         )
     return out
+
+
+# FantasyPros republishes beat-writer reports within minutes, with a "Fantasy Impact" line.
+FANTASYPROS_NEWS = "https://www.fantasypros.com/nfl/player-news.php"
+_FP_ITEM = re.compile(r'<div class="player-news-item">(.*?)<!-- \.player-news-item -->', re.S)
+_FP_HEAD = re.compile(r'/nfl/news/(\d+)/([^"]*)\.php"[^>]*>(.*?)</a>', re.S)
+_FP_BODY = re.compile(
+    r"player-news-header.*?</div>\s*</div>\s*<p>(.*?)</p>"
+    r"(?:\s*<p><b><em>Fantasy Impact:</em></b>(.*?)</p>)?",
+    re.S,
+)
+_FP_WHEN = re.compile(r"<p>([^<]+?)<br>\s*By <a")
+_FP_STAMP = re.compile(
+    r"\w{3}, (\w{3}) (\d{1,2})(?:st|nd|rd|th) (\d{1,2}):(\d{2})([ap]m) [A-Z]{2,4}"
+)
+
+
+def _clean(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def fantasypros_stamp(text: str, now: datetime | None = None) -> datetime | None:
+    """'Mon, Sep 14th 1:29am EDT' -> UTC. The page omits the year; the stamp is never in the
+    future, so a January read of a December item rolls back a year."""
+    from zoneinfo import ZoneInfo
+
+    m = _FP_STAMP.search(text or "")
+    if not m:
+        return None
+    now = now or datetime.now(UTC)
+    mon, day, hh, mm, ap = m.groups()
+    local = datetime.strptime(f"{now.year} {mon} {day} {hh}:{mm}{ap}", "%Y %b %d %I:%M%p")
+    local = local.replace(tzinfo=ZoneInfo("America/New_York"))
+    if local.astimezone(UTC) > now + timedelta(days=2):
+        local = local.replace(year=now.year - 1)
+    return local.astimezone(UTC)
+
+
+def parse_fantasypros(page: str, now: datetime | None = None) -> list[Item]:
+    out: list[Item] = []
+    for blk in _FP_ITEM.findall(page):
+        head = _FP_HEAD.search(blk)
+        if not head:
+            continue
+        nid, slug, headline = head.group(1), head.group(2), _clean(head.group(3))
+        alt = re.search(r'alt="([^"]+)"', blk)
+        pt = re.search(r">\s*([A-Z/]{1,4})\s*-\s*([A-Z]{2,4})\s*<", blk)
+        position, team = (pt.group(1), pt.group(2)) if pt else (None, None)
+        name = alt.group(1) if alt else (f"{team} D/ST" if position == "DST" and team else None)
+        body = _FP_BODY.search(blk)
+        text = _clean(body.group(1)) if body else ""
+        impact = _clean(body.group(2)) if body and body.group(2) else ""
+        when = _FP_WHEN.search(blk)
+        cat = re.search(r"Category: <a[^>]*>(.*?)</a>", blk)
+        who = f"{name} ({position}, {team}). " if name else ""
+        out.append(
+            Item(
+                source="fantasypros",
+                source_id=nid,
+                published_at=fantasypros_stamp(when.group(1), now) if when else None,
+                headline=headline,
+                body=(who + text + (f" Fantasy impact: {impact}" if impact else "")).strip()
+                or None,
+                player_ids=[],
+                meta={
+                    "player": name,
+                    "position": position,
+                    "team": team,
+                    "category": _clean(cat.group(1)) if cat else None,
+                    "link": f"https://www.fantasypros.com/nfl/news/{nid}/{slug}.php",
+                },
+            )
+        )
+    return out
+
+
+def fantasypros_news(http: httpx.Client) -> list[Item]:
+    r = http.get(FANTASYPROS_NEWS, headers=UA, follow_redirects=True)
+    r.raise_for_status()
+    return parse_fantasypros(r.text)

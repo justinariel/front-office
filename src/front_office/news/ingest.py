@@ -28,6 +28,7 @@ from front_office.news.sources import (
     Item,
     espn_nfl_news,
     espn_player_news,
+    fantasypros_news,
     league_transactions,
     sleeper_players,
     sleeper_trending,
@@ -115,7 +116,7 @@ def in_scope(item: NewsItem, rostered: dict[int, set[int]], candidates: set[int]
         reason = "candidate"
     elif item.source == "league":
         reason = "league"
-    elif item.source == "espn_nfl" and pids:
+    elif (item.source == "espn_nfl" and pids) or item.source == "fantasypros":
         reason = "nfl"  # a player nobody rosters yet; the Scout decides if a role just opened
     return {"reason": reason, "team_ids": sorted(teams), "player_ids": sorted(pids)}
 
@@ -243,6 +244,37 @@ def trending_candidates(session: Session, http: httpx.Client) -> int:
     return n
 
 
+def name_index(session: Session, roster_names: dict[int, str]) -> dict[str, int]:
+    """norm_name -> ESPN id where the name is unique among active players and league rosters."""
+    from front_office.analysis.intel import norm_name
+
+    ids: dict[str, set[int]] = {}
+    for sp in session.execute(
+        select(SleeperPlayer).where(
+            SleeperPlayer.espn_id.is_not(None), SleeperPlayer.nfl_team.is_not(None)
+        )
+    ).scalars():
+        ids.setdefault(norm_name(sp.name), set()).add(int(sp.espn_id))
+    for pid, name in roster_names.items():
+        ids.setdefault(norm_name(name), set()).add(int(pid))
+    return {k: next(iter(v)) for k, v in ids.items() if len(v) == 1}
+
+
+def resolve_player_ids(items: list[Item], index: dict[str, int]) -> int:
+    """Feeds that name players in text rather than ids get an ESPN id when the name is unique."""
+    from front_office.analysis.intel import norm_name
+
+    n = 0
+    for it in items:
+        if it.player_ids or not (it.meta or {}).get("player"):
+            continue
+        pid = index.get(norm_name(it.meta["player"]))
+        if pid:
+            it.player_ids = [pid]
+            n += 1
+    return n
+
+
 def active_candidate_ids(session: Session) -> set[int]:
     now = datetime.now(UTC)
     return {
@@ -282,6 +314,12 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
             items += got
         except Exception as e:  # noqa: BLE001
             log.warning("espn nfl news failed: %r", e)
+        try:
+            got = fantasypros_news(http)
+            counts["fantasypros"] = len(got)
+            items += got
+        except Exception as e:  # noqa: BLE001
+            log.warning("fantasypros news failed: %r", e)
         player_items = 0
         player_fail = 0
         for pid in list(rostered):
@@ -297,6 +335,7 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
         counts["espn_player_failures"] = player_fail
         counts["rostered"] = len(rostered)
         seen_leagues: set[int] = set()
+        roster_names_all: dict[int, str] = {}
         for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
             if team.league_id in seen_leagues:
                 continue
@@ -314,10 +353,20 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
                     for e in t.get("roster", {}).get("entries", []):
                         p = e["playerPoolEntry"]["player"]
                         player_names[int(e["playerId"])] = p.get("fullName", str(e["playerId"]))
+                roster_names_all.update(player_names)
                 items += league_transactions(payload, team_names, player_names)
+                try:  # the top of the pool by ownership: ids for the players a feed might name
+                    for e in reads.free_agents(
+                        team.league_id, int(payload["scoringPeriodId"]), None, limit=300
+                    ):
+                        q = e["player"]
+                        roster_names_all[int(q["id"])] = q.get("fullName", str(q["id"]))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("pool names failed: %s", e)
             except Exception as e:  # noqa: BLE001
                 log.warning("league transactions failed: %s", e)
 
+        counts["names_resolved"] = resolve_player_ids(items, name_index(session, roster_names_all))
         new_rows = store_items(session, items)
         stats["new"] = len(new_rows)
         stats["fetched"] = {**counts, "total": len(items)}
