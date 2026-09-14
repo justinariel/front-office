@@ -12,7 +12,14 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from sqlalchemy import select
 
-from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt, web_search
+from front_office.agents.base import (
+    REPO_ROOT,
+    ROLE_MODELS,
+    build_model,
+    in_fresh_thread,
+    load_prompt,
+    web_search,
+)
 from front_office.agents.context import PRO_TEAMS, roster_context
 from front_office.db.models import (
     Conversation,
@@ -319,7 +326,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug = t.slug
-        out = run(slug, scheduled=False, post=True)
+        out = in_fresh_thread(run, slug, scheduled=False, post=True)
         out.pop("detail", None)
         return out
 
@@ -371,7 +378,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug = t.slug
-        out = run(slug, add_name, drop_name, reasons[:3], staff_confidence=confidence)
+        out = in_fresh_thread(
+            run, slug, add_name, drop_name, reasons[:3], staff_confidence=confidence
+        )
         out.pop("card", None)
         return out
 
@@ -386,9 +395,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug, team_id = t.slug, t.id
-        context = personnel_context(slug)
+        context = in_fresh_thread(personnel_context, slug)
         context["owner_question"] = question
-        decision, report_id = decide_roster_move(team_id, context)
+        decision, report_id = in_fresh_thread(decide_roster_move, team_id, context)
         return {**decision.model_dump(), "report_id": report_id, "model": ROLE_MODELS["personnel"]}
 
     @agent.tool
@@ -396,7 +405,23 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         """Independent second opinion from a different model family on a consequential answer."""
         from front_office.agents.reviewer import cross_check as run
 
-        return run(question, my_answer)
+        return in_fresh_thread(run, question, my_answer)
+
+    @agent.tool
+    def evaluate_trade(
+        ctx: RunContext[Deps],
+        we_give: list[str],
+        we_get: list[str],
+        other_team: str | None = None,
+        team_slug: str | None = None,
+    ) -> dict[str, Any]:
+        """Judge a trade offer: Personnel Director on Fable, then the Reviewer. Names as on ESPN."""
+        from front_office.agents.trade import evaluate_trade as run
+
+        with session_scope() as s:
+            t = _team(s, team_slug or ctx.deps.team_slug)
+            slug = t.slug
+        return in_fresh_thread(run, slug, we_give, we_get, other_team)
 
     @agent.tool
     def get_live_score(ctx: RunContext[Deps], team_slug: str | None = None) -> dict[str, Any]:
@@ -433,7 +458,9 @@ def gm_agent() -> tuple[Agent, Any, str]:
     return _AGENT
 
 
-def chat(key: str, team_slug: str | None, text: str, owner_id: int) -> str:
+def chat(
+    key: str, team_slug: str | None, text: str, owner_id: int, images: list[str] | None = None
+) -> str:
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
         conv = s.get(Conversation, key)
@@ -447,7 +474,12 @@ def chat(key: str, team_slug: str | None, text: str, owner_id: int) -> str:
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
     deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
-    result = agent.run_sync(text, deps=deps, message_history=history, model_settings=settings)
+    prompt: Any = text
+    if images:
+        from pydantic_ai import ImageUrl
+
+        prompt = [text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
+    result = agent.run_sync(prompt, deps=deps, message_history=history, model_settings=settings)
     usage = result.usage() if callable(result.usage) else result.usage
     from front_office.agents.base import cost_usd
     from front_office.db.models import AgentReport, ModelCall

@@ -72,6 +72,14 @@ def web_search(max_uses: int = 4):
     return NativeTool(WebSearchTool(max_uses=max_uses))
 
 
+def in_fresh_thread(fn, *args, **kwargs):
+    """Run a nested agent call outside the current agent run's thread and event loop."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn, *args, **kwargs).result()
+
+
 def load_prompt(role: str) -> tuple[str, str]:
     text = (REPO_ROOT / "prompts" / f"{role}.md").read_text()
     return text, hashlib.sha256(text.encode()).hexdigest()

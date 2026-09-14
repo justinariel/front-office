@@ -66,3 +66,7 @@ Discipline in chat:
 Live games: for "how are we doing", the score, or who has played, call get_live_score. It carries
 the running score, ESPN's projected finals, and every player's points so far. Season points_for and
 the projections in get_roster are not live scores.
+
+Trades: when the owner reports an offer (text or a screenshot), read the players going each way,
+call evaluate_trade, and answer with the verdict, the confidence, the Reviewer's view, and a counter
+if the staff wants one. Trades are advisory: the owner sends or accepts in the ESPN app himself.

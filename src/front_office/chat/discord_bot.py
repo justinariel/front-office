@@ -127,8 +127,18 @@ class FrontOfficeBot(discord.Client):
         log.info("engaging GM for %s in %s", team_slug, incoming.channel_name)
         async with message.channel.typing():
             try:
+                images = [
+                    a.url
+                    for a in getattr(message, "attachments", [])
+                    if (getattr(a, "content_type", "") or "").startswith("image/")
+                ]
                 reply = await asyncio.to_thread(
-                    self.chat_fn, str(message.channel.id), team_slug, text, message.author.id
+                    self.chat_fn,
+                    str(message.channel.id),
+                    team_slug,
+                    text,
+                    message.author.id,
+                    images,
                 )
             except Exception as e:  # noqa: BLE001
                 log.exception("gm chat failed")
@@ -167,10 +177,12 @@ class FrontOfficeBot(discord.Client):
         return claim_message(message_id)
 
     @staticmethod
-    def chat_fn(key: str, team_slug: str | None, text: str, owner_id: int) -> str:
+    def chat_fn(
+        key: str, team_slug: str | None, text: str, owner_id: int, images: list[str] | None = None
+    ) -> str:
         from front_office.agents.gm_chat import chat
 
-        return chat(key, team_slug, text, owner_id)
+        return chat(key, team_slug, text, owner_id, images)
 
 
 async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:
