@@ -12,6 +12,11 @@ For each item you are given, judge:
 - action_needed: true if a lineup or roster move should be considered because of this item.
 - summary: one line under 18 words, plain facts, no hype.
 
+Items may name players on none of our rosters (scope "nfl"). For those, severity is high only
+when the item creates or removes a probable starter somewhere: an injury or suspension to a
+starter, a trade, a depth-chart change, a benching. Name every beneficiary in opportunity_for,
+including the backup who now starts. Otherwise rate them none or low.
+
 Use only the text given. Do not invent injuries or outcomes. Contract extensions and betting content
 are severity none unless they change who plays. Arrests, court dates, pleas, suspensions, exempt
 list, holdouts, and trades are availability news: severity high and status_change true whenever

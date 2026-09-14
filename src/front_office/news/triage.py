@@ -20,6 +20,15 @@ BATCH = 12
 EVENT_SCAN_GAP = timedelta(hours=3)  # at most one news-triggered Personnel decision per team
 
 
+def worth_a_note(verdict: Any, scope_reason: str | None) -> bool:
+    """Rostered and watchlist news: medium or higher, or action needed. News about players on
+    nobody's roster: only high severity that names who benefits, so the channels stay quiet."""
+    severity = getattr(verdict, "severity", None)
+    if scope_reason == "nfl":
+        return severity == "high" and bool(getattr(verdict, "opportunity_for", None))
+    return severity in ("medium", "high") or bool(getattr(verdict, "action_needed", False))
+
+
 def schedule_event_scans(session, news_ids: list[int], now: datetime | None = None) -> list[str]:
     """High-severity news that opens a role gets a Personnel decision now, not at 7am. Throttled
     per team so a busy Sunday costs a handful of decisions, not one per headline."""
@@ -117,6 +126,7 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
         team_ids_for = {
             r.id: set((r.triage or {}).get("scope", {}).get("team_ids", [])) for r in rows
         }
+        reason_for = {r.id: ((r.triage or {}).get("scope") or {}).get("reason") for r in rows}
 
     notify: dict[int, list[int]] = {}  # team_id -> news ids worth the GM's attention
     urgent: list[int] = []  # a role opened somewhere: the Personnel Director looks now
@@ -136,7 +146,7 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
                     "triaged_at": datetime.now(UTC).isoformat(),
                 }
                 triaged += 1
-                if v.severity in ("medium", "high") or v.action_needed:
+                if worth_a_note(v, reason_for.get(v.news_id)):
                     for tid in team_ids_for.get(v.news_id, set()) or [0]:
                         notify.setdefault(tid, []).append(v.news_id)
                 if v.severity == "high" and (v.action_needed or v.opportunity_for):

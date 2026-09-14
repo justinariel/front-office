@@ -115,6 +115,8 @@ def in_scope(item: NewsItem, rostered: dict[int, set[int]], candidates: set[int]
         reason = "candidate"
     elif item.source == "league":
         reason = "league"
+    elif item.source == "espn_nfl" and pids:
+        reason = "nfl"  # a player nobody rosters yet; the Scout decides if a role just opened
     return {"reason": reason, "team_ids": sorted(teams), "player_ids": sorted(pids)}
 
 
