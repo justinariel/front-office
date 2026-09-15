@@ -6,19 +6,29 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
-from front_office.db.models import Execution, Heartbeat, Proposal, Team
+from front_office.db.models import Conversation, Execution, Heartbeat, Proposal, Team
 from front_office.db.session import all_settings, session_scope, set_setting
 from front_office.jobs.queue import NORMAL, enqueue
 
 CATEGORIES = ("lineup", "add_drop", "waiver")
 
+HELP = "Commands: !status, !kill on|off, !mode <category> <shadow|live>, !propose, !reset"
 
-def owner_command(text: str) -> str:
+
+def owner_command(text: str, channel_id: int | None = None) -> str:
     parts = text.strip().lstrip("!").split()
     if not parts:
-        return "Commands: !status, !kill on|off, !mode <category> <shadow|live>, !propose"
+        return HELP
     cmd, args = parts[0].lower(), parts[1:]
     with session_scope() as session:
+        if cmd == "reset":
+            if channel_id is None:
+                return "reset works only from a Discord channel"
+            conv = session.get(Conversation, str(channel_id))
+            if conv is None:
+                return "no chat memory stored for this channel"
+            session.delete(conv)
+            return "chat memory for this channel cleared; the GM starts fresh"
         if cmd == "status":
             s = all_settings(session)
             hb = (
@@ -72,4 +82,4 @@ def owner_command(text: str) -> str:
                     priority=NORMAL,
                 )
             return f"lineup check queued for {', '.join(slugs)}"
-    return "Commands: !status, !kill on|off, !mode <category> <shadow|live>, !propose"
+    return HELP

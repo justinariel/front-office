@@ -113,7 +113,7 @@ class FrontOfficeBot(discord.Client):
         if message.content.startswith("!"):
             from front_office.execution.commands import owner_command
 
-            reply = await asyncio.to_thread(owner_command, message.content)
+            reply = await asyncio.to_thread(owner_command, message.content, message.channel.id)
             await message.reply(reply[:1900], mention_author=False)
             return
         incoming = self._incoming(message)
@@ -143,7 +143,9 @@ class FrontOfficeBot(discord.Client):
             except Exception as e:  # noqa: BLE001
                 log.exception("gm chat failed")
                 reply = (
-                    f"I hit an error answering that ({type(e).__name__}). Try again in a moment."
+                    f"I couldn't answer that ({type(e).__name__}), even after retrying. "
+                    "Ask again in a minute; if it keeps happening, `!reset` clears this "
+                    "channel's chat memory."
                 )
         for chunk in _chunks(reply):
             await message.channel.send(chunk)

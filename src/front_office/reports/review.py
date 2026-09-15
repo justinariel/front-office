@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import (
     DecisionRecord,
@@ -200,6 +201,7 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
     text = "\n".join(lines)
     if channel_id and settings.discord_bot_token:
         post_message(settings.discord_bot_token, channel_id, text, role="gm")
+        log_channel_post(channel_id, text)
     return {
         "week": week,
         "started": started,

@@ -14,6 +14,7 @@ from sqlalchemy import select
 from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded
 from front_office.analysis.gameday import GAME_LENGTH
 from front_office.analysis.live import LIVE_VIEWS, live_matchup
+from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import EspnAccount, LeagueSnapshot, Proposal, Team
 from front_office.db.session import session_scope
@@ -115,6 +116,7 @@ def game_day_update(slug: str, label: str) -> dict[str, Any]:
         text += f"\nDecision pending: {open_cards[0]}"
     if channel_id and settings.discord_bot_token:
         post_message(settings.discord_bot_token, channel_id, text, role="gm")
+        log_channel_post(channel_id, text)
     return {
         "posted": bool(channel_id),
         "report_id": report_id,
