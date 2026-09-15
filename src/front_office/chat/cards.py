@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import UTC, datetime
+
 from front_office.chat.surface import (
     create_thread,
     decision_buttons,
@@ -9,8 +12,36 @@ from front_office.chat.surface import (
     post_chunks,
     post_message,
 )
-from front_office.db.session import get_setting, session_scope
+from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.settings import get_settings
+
+log = logging.getLogger(__name__)
+
+CHANNEL_LOG_KEEP = 8
+
+
+def log_channel_post(channel_id: int | None, text: str, *, role: str = "gm") -> None:
+    """Record an owner-facing post so GM chat can see what the owner is replying to.
+
+    Cards and reports are posted outside the chat conversation; without this record the GM
+    cannot resolve "that card" or "instead" in the owner's replies.
+    """
+    if not channel_id:
+        return
+    try:
+        with session_scope() as session:
+            key = f"channel_log:{channel_id}"
+            entries = list(get_setting(session, key, []))
+            entries.append(
+                {
+                    "at": datetime.now(UTC).astimezone().strftime("%a %b %d %I:%M %p"),
+                    "role": role,
+                    "text": text[:600],
+                }
+            )
+            set_setting(session, key, entries[-CHANNEL_LOG_KEEP:])
+    except Exception:  # noqa: BLE001 - context logging must never break a post
+        log.warning("channel log failed for %s", channel_id, exc_info=True)
 
 
 def channel_id_for(name: str) -> int:
@@ -62,6 +93,7 @@ def post_decision_card(
     message_id = post_message(
         token, channel_id, card, role=role, components=decision_buttons(proposal_id, version)
     )
+    log_channel_post(channel_id, f"[card #{proposal_id}] {card}", role=role)
     thread_id = None
     try:
         thread_id = create_thread(token, channel_id, message_id, thread_name)

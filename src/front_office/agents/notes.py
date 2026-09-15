@@ -19,6 +19,7 @@ from front_office.agents.base import (
     web_search,
 )
 from front_office.agents.context import roster_context
+from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
@@ -125,5 +126,6 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
                 "\nRoster moves go through the Personnel Director; a card follows if it's worth it."
             )
         post_message(settings.discord_bot_token, channel_id, text, role="gm")
+        log_channel_post(channel_id, text)
         return {"posted": True, "intent": note.intent, "report_id": report_id}
     return {"posted": False, "intent": note.intent, "worth_telling": note.worth_telling}

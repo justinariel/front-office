@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from sqlalchemy import select
 
 from front_office.agents.base import (
@@ -48,6 +50,67 @@ class Deps:
     conversation_key: str
 
 
+def _trim_history(messages: list, limit: int = MAX_HISTORY) -> list:
+    """Cut history only at a turn boundary: the request carrying the owner's words.
+
+    An arbitrary slice can orphan a tool return from its tool call (or leave an assistant
+    message first), which the model API rejects on every later turn — the conversation is
+    then stuck until the stored history changes. Applied on load as well as on save, so a
+    row poisoned before this rule heals itself.
+    """
+    starts = [
+        i
+        for i, msg in enumerate(messages)
+        if isinstance(msg, ModelRequest) and any(isinstance(p, UserPromptPart) for p in msg.parts)
+    ]
+    if not starts:
+        return []
+    floor = max(len(messages) - limit, starts[0])
+    idx = next((i for i in starts if i >= floor), starts[-1])
+    return messages[idx:]
+
+
+def _strip_media(messages: list) -> list:
+    """Replace attachment URLs with a note before persisting history.
+
+    Discord CDN links are signed and expire within a day; a dead one replayed in history
+    fails the whole request from then on. The current turn still sees the image — only the
+    stored copy loses it.
+    """
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                gone = "(attachment from this message is no longer available)"
+                part.content = [c if isinstance(c, str) else gone for c in part.content]
+    return messages
+
+
+def _run_with_recovery(run_once, history: list):
+    """Run the agent; recover from the two failure modes that otherwise strand a channel.
+
+    A 400/413 means the model rejected the request itself — with stored history in play the
+    history is the prime suspect, so answer fresh instead of failing every turn until someone
+    clears the row. The SDK already retries 429/5xx with backoff; one slower outer retry
+    covers bursts that outlast it.
+    """
+    try:
+        return run_once(history)
+    except ModelHTTPError as e:
+        if e.status_code in (400, 413) and history:
+            log.warning(
+                "gm chat: model rejected the request (%s); retrying without history",
+                e.status_code,
+            )
+            return run_once([])
+        if e.status_code == 429 or e.status_code >= 500:
+            log.warning("gm chat: model call failed (%s); retrying once", e.status_code)
+            time.sleep(2)
+            return run_once(history)
+        raise
+
+
 def _latest_snapshot(session, team: Team) -> LeagueSnapshot:
     return session.execute(
         select(LeagueSnapshot)
@@ -55,6 +118,47 @@ def _latest_snapshot(session, team: Team) -> LeagueSnapshot:
         .order_by(LeagueSnapshot.taken_at.desc())
         .limit(1)
     ).scalar_one()
+
+
+def _channel_context(deps: Deps) -> str:
+    """Recent front-office posts and cards, so the owner's replies to them resolve.
+
+    Cards, reviews, and staff notes are posted outside this chat and never enter the
+    conversation history; without this the GM cannot tell what "instead" or "that card"
+    refers to and answers against stale chat context.
+    """
+    lines: list[str] = []
+    try:
+        with session_scope() as s:
+            team = None
+            if deps.team_slug:
+                team = s.execute(
+                    select(Team).where(Team.slug == deps.team_slug)
+                ).scalar_one_or_none()
+            channel_id = team.discord_channel_id if team else None
+            if channel_id is None and deps.conversation_key.isdigit():
+                channel_id = int(deps.conversation_key)
+            posts = get_setting(s, f"channel_log:{channel_id}", []) if channel_id else []
+            q = select(Proposal)
+            if team:
+                q = q.where(Proposal.team_id == team.id)
+            cards = list(s.execute(q.order_by(Proposal.id.desc()).limit(6)).scalars())
+        if posts:
+            lines.append("Recent front-office posts in this channel (oldest first):")
+            lines += [f"- [{p['at']}] {p['role']}: {p['text']}" for p in posts]
+        if cards:
+            lines.append("Recent cards (newest first):")
+            for c in cards:
+                head = (c.reasoning or "").splitlines()[0] if c.reasoning else c.kind
+                lines.append(f"- #{c.id} [{c.status}] {head}")
+        if lines:
+            lines.append(
+                'When the owner says "instead", "that card", or replies to a post, resolve it '
+                "against these before answering; if it is still ambiguous, say which one you mean."
+            )
+    except Exception:  # noqa: BLE001 - context is best-effort; never block the chat
+        log.warning("channel context unavailable", exc_info=True)
+    return "\n".join(lines)
 
 
 def _team(session, slug: str | None) -> Team:
@@ -82,11 +186,13 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         instructions=instructions
         + "\n\nYou are in a live chat with the owner. Use tools for facts; never guess a roster, a "
         "projection, or a status. Keep replies short: lead with the answer, then at most five "
-        "short lines. If the owner asks for a move, either create a card (propose_lineup) or, for "
-        "roster adds and drops, explain that those cards arrive with the Personnel Director and "
-        "note his wish in the playbook. If the owner approves or rejects a card in words, use "
-        "decide_card. If the owner steers ('never drop X', 'go live'), apply it with the tool and "
-        "confirm in one line.\n\nDOCTRINE:\n" + doctrine,
+        "short lines. If the owner names a move, post the card in this same turn: propose_lineup "
+        "for lineup changes, propose_add_drop for adds, drops, and claims. If the staff or the "
+        "Reviewer prefers a different move, post the owner's card anyway with the dissent and its "
+        "cost on it — one tap decides it; never make the owner restate a move he already named. "
+        "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
+        "('never drop X', 'go live'), apply it with the tool and confirm in one line."
+        "\n\nDOCTRINE:\n" + doctrine,
         capabilities=[web_search(max_uses=5)],
     )
 
@@ -94,7 +200,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
     def situational(ctx: RunContext[Deps]) -> str:
         now = datetime.now(UTC).astimezone()
         team = ctx.deps.team_slug or "unspecified (ask, or use get_teams)"
-        return f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+        head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+        context = _channel_context(ctx.deps)
+        return f"{head}\n\n{context}" if context else head
 
     @agent.tool
     def get_teams(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
@@ -567,7 +675,7 @@ def chat(
     with session_scope() as s:
         conv = s.get(Conversation, key)
         history = (
-            ModelMessagesTypeAdapter.validate_python(conv.messages)
+            _trim_history(ModelMessagesTypeAdapter.validate_python(conv.messages))
             if conv and conv.messages
             else []
         )
@@ -581,7 +689,11 @@ def chat(
         from pydantic_ai import ImageUrl
 
         prompt = [text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
-    result = agent.run_sync(prompt, deps=deps, message_history=history, model_settings=settings)
+
+    def run_once(h: list):
+        return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
+
+    result = _run_with_recovery(run_once, history)
     usage = result.usage() if callable(result.usage) else result.usage
     from front_office.agents.base import cost_usd
     from front_office.db.models import AgentReport, ModelCall
@@ -592,9 +704,7 @@ def chat(
         int(getattr(usage, "output_tokens", 0) or 0),
     )
     cost = cost_usd(model_name, itok, otok)
-    messages = result.all_messages()
-    if len(messages) > MAX_HISTORY:
-        messages = messages[-MAX_HISTORY:]
+    messages = _strip_media(_trim_history(result.all_messages()))
     with session_scope() as s:
         conv = s.get(Conversation, key) or Conversation(key=key, team_slug=team_slug, messages=[])
         conv.messages = json.loads(ModelMessagesTypeAdapter.dump_json(messages))

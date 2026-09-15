@@ -13,7 +13,7 @@ from front_office.agents.head_coach import explain
 from front_office.agents.reviewer import review
 from front_office.analysis.confidence import confidence_line, lineup_odds
 from front_office.analysis.intel import Intel
-from front_office.chat.cards import post_decision_card
+from front_office.chat.cards import log_channel_post, post_decision_card
 from front_office.chat.surface import post_message
 from front_office.db.models import DecisionRecord, EspnAccount, Proposal, Team
 from front_office.db.session import session_scope
@@ -89,14 +89,13 @@ def propose_lineup(
 
     def no_action(note: str = "") -> dict[str, Any]:
         if post and scheduled and channel_id and settings.discord_bot_token:
-            post_message(
-                settings.discord_bot_token,
-                channel_id,
+            text = (
                 f"**No action needed.** Lineup already optimal: {pure.total_projected} projected."
                 + (f" {note}" if note else "")
-                + (" Flags: " + "; ".join(pure.flags) if pure.flags else ""),
-                role="head_coach",
+                + (" Flags: " + "; ".join(pure.flags) if pure.flags else "")
             )
+            post_message(settings.discord_bot_token, channel_id, text, role="head_coach")
+            log_channel_post(channel_id, text, role="head_coach")
         return {"moves": 0, "projected": pure.total_projected, "flags": pure.flags}
 
     if not result.moves and not near:
