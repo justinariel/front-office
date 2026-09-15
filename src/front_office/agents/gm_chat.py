@@ -477,7 +477,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
 
     @agent.tool
     def list_open_cards(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
-        """Open proposals awaiting the owner's decision."""
+        """Open proposals awaiting the owner's decision, with the team each belongs to."""
         with session_scope() as s:
             rows = (
                 s.execute(
@@ -486,11 +486,12 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
                 .scalars()
                 .all()
             )
+            slugs = {t.id: t.slug for t in s.execute(select(Team)).scalars()}
             return [
                 {
                     "proposal_id": p.id,
                     "version": p.version,
-                    "team_id": p.team_id,
+                    "team": slugs.get(p.team_id),
                     "kind": p.kind,
                     "summary": (p.reasoning or "").split("\n")[0],
                     "expires_at": p.expires_at.isoformat(),
@@ -498,6 +499,25 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
                 }
                 for p in rows
             ]
+
+    @agent.tool
+    def get_card(ctx: RunContext[Deps], proposal_id: int) -> dict[str, Any]:
+        """One card's full state: status, version, team, the owner's decision with its time, and
+        the execution record. The authoritative answer to "did it go through?" — never infer
+        execution from the roster; an approved waiver claim changes the roster only at the
+        league's waiver run."""
+        from front_office.proposals.service import card_state
+
+        with session_scope() as s:
+            out = card_state(s, proposal_id)
+        if out is None:
+            return {"error": f"no card #{proposal_id}"}
+        if out["kind"] == "waiver" and out["status"] == "approved":
+            out["note"] = (
+                "claim submitted; the roster changes only when the league's waiver run "
+                "processes it — pending is not failed"
+            )
+        return out
 
     @agent.tool
     def decide_card(ctx: RunContext[Deps], proposal_id: int, decision: str) -> str:

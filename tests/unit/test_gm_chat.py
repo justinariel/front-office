@@ -165,14 +165,44 @@ def test_recovery_propagates_other_errors():
         _run_with_recovery(run_once, _history())
 
 
-def test_channel_log_feeds_channel_context(engine):
-    from front_office.chat.cards import log_channel_post
-    from front_office.db.models import Conversation, Proposal, Setting
+@pytest.fixture
+def clean_db(engine):
+    """Wipe before and after: these tests commit through session_scope, so anything they
+    leave behind leaks into later test modules that assume the shared database's state."""
+    from front_office.db.models import (
+        Approval,
+        Conversation,
+        EspnAccount,
+        Execution,
+        Job,
+        Proposal,
+        Setting,
+        Team,
+    )
     from front_office.db.session import session_scope
 
-    with session_scope() as s:
-        for model in (Conversation, Proposal, Setting):
-            s.execute(delete(model))
+    def wipe():
+        with session_scope() as s:
+            for model in (
+                Job,
+                Execution,
+                Approval,
+                Proposal,
+                Team,
+                EspnAccount,
+                Setting,
+                Conversation,
+            ):
+                s.execute(delete(model))
+
+    wipe()
+    yield
+    wipe()
+
+
+def test_channel_log_feeds_channel_context(clean_db):
+    from front_office.chat.cards import log_channel_post
+
     log_channel_post(123, "[card #7] **Decision: Claim Jalen Coker, drop Makai Lemon**")
     log_channel_post(123, "Week 1 review: W 147.06-136.2")
     context = _channel_context(Deps(owner_id=1, team_slug=None, conversation_key="123"))
@@ -183,13 +213,12 @@ def test_channel_log_feeds_channel_context(engine):
     assert _channel_context(Deps(owner_id=1, team_slug=None, conversation_key="999")) == ""
 
 
-def test_reset_clears_only_this_channels_conversation(engine):
+def test_reset_clears_only_this_channels_conversation(clean_db):
     from front_office.db.models import Conversation
     from front_office.db.session import session_scope
     from front_office.execution.commands import owner_command
 
     with session_scope() as s:
-        s.execute(delete(Conversation))
         s.add(Conversation(key="555", team_slug="tt", messages=[{"x": 1}]))
         s.add(Conversation(key="556", team_slug="tt", messages=[{"x": 2}]))
     assert "cleared" in owner_command("!reset", channel_id=555)
@@ -198,3 +227,94 @@ def test_reset_clears_only_this_channels_conversation(engine):
         assert s.get(Conversation, "556") is not None
     assert "no chat memory" in owner_command("!reset", channel_id=555)
     assert "only from a Discord channel" in owner_command("!reset")
+
+
+def test_card_state_answers_did_it_go_through(clean_db):
+    from datetime import UTC, datetime, timedelta
+
+    from front_office.db.models import EspnAccount, Team
+    from front_office.db.session import session_scope
+    from front_office.proposals.service import card_state, create_or_supersede, decide
+
+    owner = 801687583599230996
+    with session_scope() as s:
+        acct = EspnAccount(name="acct", secret_ref="espn:acct")
+        s.add(acct)
+        s.flush()
+        team = Team(
+            slug="tt",
+            league_id=1,
+            espn_team_id=1,
+            team_name="T",
+            account_id=acct.id,
+            validated_at=datetime.now(UTC),
+        )
+        s.add(team)
+        s.flush()
+        proposal, outcome = create_or_supersede(
+            s,
+            team_id=team.id,
+            kind="waiver",
+            scoring_period=2,
+            items=[
+                {"type": "ADD", "player_id": 1, "name": "A"},
+                {"type": "DROP", "player_id": 2, "name": "B"},
+            ],
+            reasoning="**Decision: Claim A, drop B**\ndetail",
+            expected_gain=1.0,
+            sources=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=24),
+            report_id=None,
+        )
+        pid = proposal.id
+
+    with session_scope() as s:
+        before = card_state(s, pid)
+    assert before["status"] == "open" and before["team"] == "tt"
+    assert before["approval"] is None and before["executions"] == []
+    assert "Claim A" in before["headline"]
+
+    with session_scope() as s:
+        out = decide(
+            s,
+            proposal_id=pid,
+            version=1,
+            decision="approve",
+            user_id=owner,
+            owner_id=owner,
+            message_id=None,
+        )
+        assert out.status == "approved"
+
+    with session_scope() as s:
+        after = card_state(s, pid)
+    assert after["status"] == "approved"
+    assert after["approval"]["decision"] == "approve"
+    assert after["approval"]["approver_discord_id"] == owner
+    assert after["approval"]["at"] is not None
+    assert after["executions"] and after["executions"][0]["state"] == "queued"
+
+    with session_scope() as s:
+        assert card_state(s, 999999) is None
+
+
+def test_update_card_logs_the_edit_for_gm_context(clean_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from front_office.chat import cards
+    from front_office.db.session import get_setting, session_scope
+
+    monkeypatch.setattr(cards, "get_settings", lambda: SimpleNamespace(discord_bot_token="x"))
+    monkeypatch.setattr(cards, "edit_message", lambda *a, **k: True)
+    assert cards.update_card(777, 1, "**Decision: Claim A, drop B**\nApproved. Executing now.")
+    with session_scope() as s:
+        entries = get_setting(s, "channel_log:777", [])
+    assert len(entries) == 1
+    assert "[card update]" in entries[0]["text"]
+    assert "Approved. Executing now." in entries[0]["text"]
+
+    # A failed edit records nothing.
+    monkeypatch.setattr(cards, "edit_message", lambda *a, **k: False)
+    cards.update_card(777, 1, "gone")
+    with session_scope() as s:
+        assert len(get_setting(s, "channel_log:777", [])) == 1

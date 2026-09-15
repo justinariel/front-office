@@ -108,4 +108,9 @@ def update_card(channel_id: int, message_id: int, content: str, *, role: str = "
     token = get_settings().discord_bot_token
     if not token:
         return False
-    return edit_message(token, channel_id, message_id, content, role=role)
+    ok = edit_message(token, channel_id, message_id, content, role=role)
+    if ok:
+        # Decision and execution outcomes arrive as in-place card edits; log them so GM
+        # chat stops telling the owner to tap a card he has already decided.
+        log_channel_post(channel_id, f"[card update] {content}", role=role)
+    return ok

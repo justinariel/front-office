@@ -177,3 +177,64 @@ def decide(
     return DecisionOutcome(
         "approved", proposal.id, execution.id, message=f"Approved. Executing ({mode})."
     )
+
+
+def card_state(session: Session, proposal_id: int) -> dict[str, Any] | None:
+    """Everything known about one card: status, the owner's decision, and execution state.
+
+    This is the authoritative answer to "did it go through?". The roster is not: an
+    approved waiver claim changes the roster only at the league's waiver run.
+    """
+    proposal = session.get(Proposal, proposal_id)
+    if proposal is None:
+        return None
+    team = session.get(Team, proposal.team_id)
+    approval = session.execute(
+        select(Approval)
+        .where(Approval.proposal_id == proposal.id)
+        .order_by(Approval.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    executions = []
+    if approval:
+        for ex in session.execute(
+            select(Execution).where(
+                Execution.authorization_kind == "exact_move",
+                Execution.authorization_ref == approval.id,
+            )
+        ).scalars():
+            executions.append(
+                {
+                    "state": ex.state,
+                    "mode": ex.mode,
+                    "sent_at": ex.sent_at.isoformat() if ex.sent_at else None,
+                    "finished_at": ex.finished_at.isoformat() if ex.finished_at else None,
+                }
+            )
+    superseded_by = None
+    if proposal.status == "superseded":
+        newer = session.execute(
+            select(Proposal)
+            .where(Proposal.supersedes_id == proposal.id)
+            .order_by(Proposal.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        superseded_by = newer.id if newer else None
+    return {
+        "proposal_id": proposal.id,
+        "version": proposal.version,
+        "team": team.slug if team else None,
+        "kind": proposal.kind,
+        "status": proposal.status,
+        "headline": (proposal.reasoning or "").split("\n")[0],
+        "expires_at": proposal.expires_at.isoformat(),
+        "superseded_by": superseded_by,
+        "approval": {
+            "decision": approval.decision,
+            "at": approval.created_at.isoformat() if approval.created_at else None,
+            "approver_discord_id": approval.approver_discord_id,
+        }
+        if approval
+        else None,
+        "executions": executions,
+    }
