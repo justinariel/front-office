@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import select
 
-from front_office.agents.base import REPO_ROOT, ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.base import (
+    REPO_ROOT,
+    ROLE_MODELS,
+    build_model,
+    ctx_json,
+    load_prompt,
+    run_recorded,
+)
 from front_office.agents.context import roster_context
 from front_office.db.models import LeagueSnapshot, Team
 from front_office.db.session import session_scope
@@ -76,7 +82,7 @@ def draft_playbook(slug: str) -> tuple[PlaybookDraft, int, dict]:
     agent, settings, prompt_hash = _agent()
     prompt = (
         "Draft the owner-specific playbook sections for this team. Use only the data below.\n\n"
-        f"DATA (from ESPN snapshot taken {taken}):\n{json.dumps(ctx, indent=1)}"
+        f"DATA (from ESPN snapshot taken {taken}):\n{ctx_json(ctx)}"
     )
     draft, report_id = run_recorded(
         "gm",

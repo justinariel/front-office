@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -11,6 +10,7 @@ from pydantic_ai import Agent
 from front_office.agents.base import (
     ROLE_MODELS,
     build_model,
+    ctx_json,
     load_doctrine,
     load_prompt,
     run_recorded,
@@ -50,9 +50,7 @@ def explain(
         output_type=LineupExplanation,
         instructions=instructions + "\n\nDOCTRINE:\n" + load_doctrine(),
     )
-    prompt = "Explain this lineup change to the owner.\n\nDATA:\n" + json.dumps(
-        context, indent=1, default=str
-    )
+    prompt = "Explain this lineup change to the owner.\n\nDATA:\n" + ctx_json(context)
     return run_recorded(
         "head_coach",
         agent,

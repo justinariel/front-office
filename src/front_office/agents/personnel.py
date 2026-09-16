@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -11,6 +10,7 @@ from pydantic_ai import Agent
 from front_office.agents.base import (
     ROLE_MODELS,
     build_model,
+    ctx_json,
     load_doctrine,
     load_prompt,
     run_recorded,
@@ -54,7 +54,7 @@ def decide_roster_move(team_id: int, context: dict[str, Any]) -> tuple[RosterDec
     return run_recorded(
         "personnel",
         agent,
-        "TODAY:\n" + json.dumps(context, indent=1, default=str),
+        "TODAY:\n" + ctx_json(context),
         team_id=team_id,
         stage="roster_decision",
         prompt_hash=prompt_hash,

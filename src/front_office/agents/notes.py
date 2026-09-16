@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,6 +13,7 @@ from front_office.agents.base import (
     REPO_ROOT,
     ROLE_MODELS,
     build_model,
+    ctx_json,
     load_prompt,
     run_recorded,
     web_search,
@@ -86,7 +86,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         instructions=instructions + NOTE_INSTRUCTIONS,
         capabilities=[web_search(max_uses=3)],
     )
-    prompt = "NEWS AND CONTEXT:\n" + json.dumps(ctx, indent=1, default=str)
+    prompt = "NEWS AND CONTEXT:\n" + ctx_json(ctx)
     note, report_id = run_recorded(
         "gm",
         agent,

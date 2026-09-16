@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -11,7 +10,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import select
 
-from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.base import ROLE_MODELS, build_model, ctx_json, load_prompt, run_recorded
 from front_office.analysis.gameday import GAME_LENGTH
 from front_office.analysis.live import LIVE_VIEWS, live_matchup
 from front_office.chat.cards import log_channel_post
@@ -102,7 +101,7 @@ def game_day_update(slug: str, label: str) -> dict[str, Any]:
     upd, report_id = run_recorded(
         "gm",
         agent,
-        "UPDATE CONTEXT:\n" + json.dumps(ctx, indent=1, default=str),
+        "UPDATE CONTEXT:\n" + ctx_json(ctx),
         team_id=team_id,
         stage="game_update",
         prompt_hash=prompt_hash,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -78,6 +79,11 @@ def in_fresh_thread(fn, *args, **kwargs):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(fn, *args, **kwargs).result()
+
+
+def ctx_json(obj: Any) -> str:
+    """Serialize prompt context compactly; whitespace is billed like any other token."""
+    return json.dumps(obj, separators=(",", ":"), default=str)
 
 
 def load_prompt(role: str) -> tuple[str, str]:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -11,6 +10,7 @@ from pydantic_ai import Agent
 from front_office.agents.base import (
     ROLE_MODELS,
     build_model,
+    ctx_json,
     load_doctrine,
     load_prompt,
     run_recorded,
@@ -57,8 +57,7 @@ def review(
     ranking, rank_id = run_recorded(
         "reviewer",
         rank_agent,
-        f"KIND: {kind}\n\nEVIDENCE:\n{json.dumps(evidence, indent=1, default=str)}\n\n"
-        f"OPTIONS:\n{json.dumps(options, indent=1, default=str)}",
+        f"KIND: {kind}\n\nEVIDENCE:\n{ctx_json(evidence)}\n\nOPTIONS:\n{ctx_json(options)}",
         team_id=team_id,
         stage="review_rank",
         prompt_hash=prompt_hash,
@@ -72,8 +71,8 @@ def review(
         "reviewer",
         crit_agent,
         f"KIND: {kind}\n\nYOUR OWN RANKING (stage 1): {ranking.model_dump()}\n\n"
-        f"STAFF PROPOSAL:\n{json.dumps(proposal, indent=1, default=str)}\n\n"
-        f"EVIDENCE:\n{json.dumps(evidence, indent=1, default=str)}",
+        f"STAFF PROPOSAL:\n{ctx_json(proposal)}\n\n"
+        f"EVIDENCE:\n{ctx_json(evidence)}",
         team_id=team_id,
         stage="review_critique",
         prompt_hash=prompt_hash,
@@ -105,7 +104,7 @@ def cross_check(
         "reviewer",
         agent,
         f"QUESTION:\n{question}\n\nSTAFF ANSWER:\n{answer}\n\n"
-        f"CONTEXT:\n{json.dumps(context or {}, default=str)[:6000]}",
+        f"CONTEXT:\n{ctx_json(context or {})[:6000]}",
         team_id=None,
         stage="cross_check",
         prompt_hash=prompt_hash,
