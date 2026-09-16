@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import func, select
 
-from front_office.agents.base import ROLE_MODELS, build_model, ctx_json, load_prompt, run_recorded
+from front_office.agents.base import build_role_model, ctx_json, load_prompt, run_recorded
 from front_office.analysis.league import landscape
 from front_office.chat.cards import channel_id_for
 from front_office.chat.surface import post_message
@@ -164,7 +164,7 @@ def morning_briefing() -> dict[str, Any]:
             ).scalar_one()
         )
     instructions, prompt_hash = load_prompt("briefing")
-    model, ms = build_model(ROLE_MODELS["scout_briefing"])
+    model, ms = build_role_model("scout_briefing")
     agent = Agent(model, output_type=Briefing, instructions=instructions)
     brief, report_id = run_recorded(
         "scout_briefing",

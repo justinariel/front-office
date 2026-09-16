@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     discord_webhook_ops: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
+    # Per-role model overrides, e.g. FO_ROLE_MODELS='{"head_coach":"anthropic:claude-fable-5-1"}'
+    role_models: dict[str, str] = {}
     timezone: str = "America/Los_Angeles"
     season: int = 2026
     espn_reads_base: str = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl"

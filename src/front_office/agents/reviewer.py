@@ -9,12 +9,12 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from front_office.agents.base import (
-    ROLE_MODELS,
-    build_model,
+    build_role_model,
     ctx_json,
     load_doctrine,
     load_prompt,
     record_run,
+    role_model,
     run_recorded,
     web_search,
 )
@@ -36,7 +36,7 @@ class Critique(BaseModel):
 
 def _agent(output_type, stage_note: str) -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("reviewer")
-    model, settings = build_model(ROLE_MODELS["reviewer"])
+    model, settings = build_role_model("reviewer")
     agent = Agent(
         model,
         output_type=output_type,
@@ -50,7 +50,7 @@ def _review_agent() -> tuple[Agent, Any, str]:
     """One agent for both stages: the union output type keeps the tool set byte-identical
     across the two requests, so the provider's prefix cache covers stage 1 in stage 2."""
     instructions, prompt_hash = load_prompt("reviewer")
-    model, settings = build_model(ROLE_MODELS["reviewer"])
+    model, settings = build_role_model("reviewer")
     agent = Agent(
         model,
         output_type=[Ranking, Critique],
@@ -112,7 +112,7 @@ def review(
         input_ref={"kind": kind, "rank_report": rank_id},
         latency_ms=int((time.monotonic() - t0) * 1000),
     )
-    model_name = ROLE_MODELS["reviewer"].split(":", 1)[1]
+    model_name = role_model("reviewer").split(":", 1)[1]
     return {
         "model": model_name,
         "verdict": critique.verdict,
@@ -145,7 +145,7 @@ def cross_check(
         model_settings=settings,
     )
     return {
-        "model": ROLE_MODELS["reviewer"].split(":", 1)[1],
+        "model": role_model("reviewer").split(":", 1)[1],
         **critique.model_dump(),
         "report_id": rid,
     }

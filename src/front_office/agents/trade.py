@@ -10,10 +10,10 @@ from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
-    ROLE_MODELS,
-    build_model,
+    build_role_model,
     ctx_json,
     load_prompt,
+    role_model,
     run_recorded,
     web_search,
 )
@@ -137,7 +137,7 @@ def evaluate_trade(
         "owner_notes": notes,
     }
     instructions, prompt_hash = load_prompt("personnel")
-    model, ms = build_model(ROLE_MODELS["personnel"], cache_messages="5m")
+    model, ms = build_role_model("personnel", cache_messages="5m")
     agent = Agent(
         model,
         output_type=TradeVerdict,
@@ -184,7 +184,7 @@ def evaluate_trade(
     return {
         **verdict.model_dump(),
         "report_id": report_id,
-        "model": ROLE_MODELS["personnel"],
+        "model": role_model("personnel"),
         "second_opinion": second,
         "unresolved_names": missing,
     }

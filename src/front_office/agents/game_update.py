@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import select
 
-from front_office.agents.base import ROLE_MODELS, build_model, ctx_json, load_prompt, run_recorded
+from front_office.agents.base import build_role_model, ctx_json, load_prompt, run_recorded
 from front_office.analysis.gameday import GAME_LENGTH
 from front_office.analysis.live import LIVE_VIEWS, live_matchup
 from front_office.chat.cards import log_channel_post
@@ -93,14 +93,14 @@ def game_day_update(slug: str, label: str) -> dict[str, Any]:
         "open_cards": open_cards,
     }
     instructions, prompt_hash = load_prompt("gm")
-    model, ms = build_model(ROLE_MODELS["gm"])
+    model, ms = build_role_model("game_update")
     agent = Agent(
         model,
         output_type=Update,
         instructions=instructions + UPDATE_INSTRUCTIONS,
     )
     upd, report_id = run_recorded(
-        "gm",
+        "game_update",
         agent,
         "UPDATE CONTEXT:\n" + ctx_json(ctx),
         team_id=team_id,

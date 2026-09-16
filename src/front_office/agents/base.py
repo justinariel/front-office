@@ -36,12 +36,27 @@ PRICES: dict[str, tuple[float, float]] = {
 
 ROLE_MODELS: dict[str, str] = {
     "gm": "anthropic:claude-opus-5",  # chat stays fast
+    "gm_notes": "anthropic:claude-sonnet-5",  # news commentary; no decision rides on it
+    "game_update": "anthropic:claude-sonnet-5",  # score recaps; no decision rides on it
     "personnel": "anthropic:claude-fable-5-1",  # highest-judgment, not time-critical
-    "head_coach": "anthropic:claude-fable-5-1",  # lineup cards; the fast card itself is code
+    "head_coach": "anthropic:claude-sonnet-5",  # explains the optimizer's deterministic result
     "scout_briefing": "anthropic:claude-sonnet-5",
     "scout_triage": "openai:gpt-5.6-luna",
     "reviewer": "openai:gpt-6-astra",  # second opinion as strong as the first, other family
 }
+
+# output_config.effort for Anthropic roles; unset means the model's default. Explanation
+# and recap roles do their work at low/medium; judgment roles keep the default depth.
+ROLE_EFFORT: dict[str, str] = {
+    "head_coach": "medium",
+    "scout_briefing": "low",
+    "game_update": "low",
+}
+
+
+def role_model(role: str) -> str:
+    """The model for a role: FO_ROLE_MODELS env overrides win over the defaults above."""
+    return get_settings().role_models.get(role, ROLE_MODELS[role])
 
 
 def build_model(spec: str, effort: str | None = None, cache_messages: str | None = None):
@@ -67,6 +82,8 @@ def build_model(spec: str, effort: str | None = None, cache_messages: str | None
         )
         if cache_messages:
             ms["anthropic_cache"] = cache_messages
+        if effort:
+            ms["anthropic_effort"] = effort
         return AnthropicModel(
             model_name, provider=AnthropicProvider(api_key=settings.anthropic_api_key)
         ), ms
@@ -81,6 +98,13 @@ def build_model(spec: str, effort: str | None = None, cache_messages: str | None
             model_name, provider=OpenAIProvider(api_key=settings.openai_api_key)
         ), ms
     raise ValueError(f"unknown provider in {spec!r}")
+
+
+def build_role_model(role: str, cache_messages: str | None = None):
+    """build_model resolved through the role table, with the role's effort default."""
+    return build_model(
+        role_model(role), effort=ROLE_EFFORT.get(role), cache_messages=cache_messages
+    )
 
 
 def web_search(max_uses: int = 4):
@@ -190,8 +214,9 @@ def record_run(
     output_json: dict[str, Any] | None = None,
 ) -> int:
     """Persist the report and the model call, with cost, for a completed run."""
-    provider_name = ROLE_MODELS[role].split(":", 1)[0]
-    model_name = actual_model(result, ROLE_MODELS[role].split(":", 1)[1])
+    spec = role_model(role)
+    provider_name = spec.split(":", 1)[0]
+    model_name = actual_model(result, spec.split(":", 1)[1])
     usage = result.usage() if callable(result.usage) else result.usage
     itok = int(getattr(usage, "input_tokens", 0) or 0)
     otok = int(getattr(usage, "output_tokens", 0) or 0)

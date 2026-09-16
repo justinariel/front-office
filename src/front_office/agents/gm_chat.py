@@ -16,11 +16,11 @@ from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
-    ROLE_MODELS,
-    build_model,
+    build_role_model,
     in_fresh_thread,
     load_prompt,
     record_run,
+    role_model,
     web_search,
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
@@ -194,7 +194,7 @@ def _team(session, slug: str | None) -> Team:
 def build_gm_agent() -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("gm")
     doctrine = (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
-    model, settings = build_model(ROLE_MODELS["gm"], cache_messages="1h")
+    model, settings = build_role_model("gm", cache_messages="1h")
     agent: Agent[Deps, str] = Agent(
         model,
         deps_type=Deps,
@@ -635,7 +635,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         context = in_fresh_thread(personnel_context, slug)
         context["owner_question"] = question
         decision, report_id = in_fresh_thread(decide_roster_move, team_id, context)
-        return {**decision.model_dump(), "report_id": report_id, "model": ROLE_MODELS["personnel"]}
+        return {**decision.model_dump(), "report_id": report_id, "model": role_model("personnel")}
 
     @agent.tool
     def cross_check(ctx: RunContext[Deps], question: str, my_answer: str) -> dict[str, Any]:

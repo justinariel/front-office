@@ -8,8 +8,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from front_office.agents.base import (
-    ROLE_MODELS,
-    build_model,
+    build_role_model,
     ctx_json,
     load_doctrine,
     load_prompt,
@@ -44,7 +43,7 @@ class RosterDecision(BaseModel):
 
 def decide_roster_move(team_id: int, context: dict[str, Any]) -> tuple[RosterDecision, int]:
     instructions, prompt_hash = load_prompt("personnel")
-    model, settings = build_model(ROLE_MODELS["personnel"], cache_messages="5m")
+    model, settings = build_role_model("personnel", cache_messages="5m")
     agent = Agent(
         model,
         output_type=RosterDecision,

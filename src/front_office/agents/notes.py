@@ -12,8 +12,7 @@ from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
-    ROLE_MODELS,
-    build_model,
+    build_role_model,
     ctx_json,
     load_prompt,
     run_recorded,
@@ -82,7 +81,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         row_ids = [r.id for r in rows]
 
     instructions, prompt_hash = load_prompt("gm")
-    model, ms = build_model(ROLE_MODELS["gm"], cache_messages="5m")
+    model, ms = build_role_model("gm_notes", cache_messages="5m")
     agent = Agent(
         model,
         output_type=Note,
@@ -91,7 +90,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
     )
     prompt = "NEWS AND CONTEXT:\n" + ctx_json(ctx)
     note, report_id = run_recorded(
-        "gm",
+        "gm_notes",
         agent,
         prompt,
         team_id=team_id or None,
