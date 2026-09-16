@@ -204,18 +204,26 @@ Prices are per million tokens, input and output, as published on 2026-09-12. Jus
 | Role | Default model | Settings | Why this one | A/B alternative |
 | --- | --- | --- | --- | --- |
 | Scout triage | `openai:gpt-5.6-luna` ($0.20 / $1.20) | short output, strict schema | Highest-volume call in the system. A classification task with a fixed schema. Luna is one fifth the price of the cheapest Anthropic model and adequate for it | `anthropic:claude-haiku-4-5` ($1 / $5) |
-| Scout briefing | `anthropic:claude-sonnet-5` ($2 / $10) | adaptive thinking, effort medium | Daily prose over structured input | `openai:gpt-5.6-terra` ($2 / $12) |
-| Head Coach | `anthropic:claude-sonnet-5` | adaptive thinking, effort medium; effort low after a fast alert | Reasoning over an optimizer result with a small news overlay | `openai:gpt-5.6-terra` |
-| Personnel Director | `anthropic:claude-opus-5` ($5 / $25) | adaptive thinking, effort xhigh on waiver night, high otherwise | The highest-judgment task: bids, drops, and roster construction under uncertainty. Not time-critical on Tuesday night | `openai:gpt-5.6-sol` ($4 / $20 through Nov 21, 2026) |
-| GM proposal and conversation | `anthropic:claude-opus-5` | adaptive thinking, effort high; cache on role instructions and tool definitions | Consolidation, prose, and multi-turn tool use in threads | `openai:gpt-5.6-sol` |
-| Reviewer, both stages | `openai:gpt-5.6-sol` | reasoning on, strict schema | A different model family from GM and Personnel. This is diversity, not a guarantee; whether it catches errors is measured in section 10 | `anthropic:claude-opus-5` if GM ever moves to Sol |
-| Not used | `claude-fable-5-1`, `gpt-6-astra` ($10 / $50) | | Top-tier reasoning with long turn times. Promote Personnel to one of them if the eval shows a lift on waiver decisions | |
+| Scout briefing | `anthropic:claude-sonnet-5` ($2 / $10) | adaptive thinking, effort low | Daily prose over structured input | `openai:gpt-5.6-terra` ($2 / $12) |
+| Head Coach | `anthropic:claude-sonnet-5` | adaptive thinking, effort medium | Explains the optimizer's deterministic result; no roster judgment rides on it | `anthropic:claude-fable-5-1` via `FO_ROLE_MODELS` |
+| Personnel Director | `anthropic:claude-fable-5-1` ($10 / $50) | adaptive thinking, message caching through the tool loop | The highest-judgment task: bids, drops, and roster construction under uncertainty. The one role deliberately kept top-tier | `anthropic:claude-opus-5` ($5 / $25) |
+| GM proposal and conversation | `anthropic:claude-opus-5` | adaptive thinking; instructions, tools, and message history cached (1h TTL in chat) | Consolidation, prose, and multi-turn tool use in threads | `openai:gpt-5.6-sol` |
+| GM notes and game updates | `anthropic:claude-sonnet-5` | adaptive thinking; effort low for updates | Commentary to the owner; no decision rides on it | `anthropic:claude-opus-5` via `FO_ROLE_MODELS` |
+| Reviewer, both stages | `openai:gpt-6-astra` ($10 / $50) | 8k output cap, low verbosity; stage 2 continues stage 1's conversation | A different model family from GM and Personnel. This is diversity, not a guarantee; whether it catches errors is measured in section 10 | `openai:gpt-5.6-sol` ($4 / $20 through Nov 21, 2026) |
 
-Two rules apply to every call: a per-run output token cap, and every call logged to `model_calls` with cost. No model ever sees a cookie, a token, or a secret.
+Defaults live in `ROLE_MODELS` in `agents/base.py`; `FO_ROLE_MODELS` (JSON) overrides any role
+per environment, so a re-tier or a revert is an env change, not a deploy.
+
+Two rules apply to every call: a per-run output token cap (16k Anthropic, 8k OpenAI), and every
+call logged to `model_calls` with cost priced from the model that actually served the run,
+including cache reads/writes at their own rates and a per-run web-search count. No model ever
+sees a cookie, a token, or a secret.
 
 ### 5.5 Prompts, playbooks, and caching
 
 Each prompt is rendered in a fixed order: role instructions and tool definitions (shared by every team); then the team block, which is league rules rendered from the snapshot plus the team playbook; then the volatile input. Only the first segment is shared across teams, so cross-team cache reuse covers the role prefix and nothing else. The daily briefing runs once a day and gets no cache benefit across days. Where caching does pay: multi-turn GM threads, the Personnel Director's tool loop on waiver night, and bursts where several teams run the same role within a few minutes. Cache writes cost more than uncached input on the first call, so a segment is only marked cacheable when a second call within the window is expected. Cache reads and writes are both logged so the assumption is checked, not believed.
+
+Implemented (2026-09-16) in `build_model`: instructions and tool definitions carry 5-minute cache markers on every Anthropic call, and agents that iterate (GM chat, Personnel, trade, notes, research) also cache the growing message prefix — GM chat at a 1-hour TTL so Discord reply gaps stay warm. GM chat's per-turn timestamp/channel-context block rides in the user prompt, not in instructions, precisely so it cannot invalidate the cached history. The weekly spend report prints the realized cache hit rate; `model_calls.cache_read_tokens` staying at zero after a deploy means a prompt-assembly change broke the prefix and is the first thing to check.
 
 Playbooks have two layers. `playbook/DOCTRINE.md` is the standing charter every role operates under: win first, evidence before opinion, precise actions, one owner. Each team file adds owner-specific sections (untouchables, handcuffs, watchlist, risk posture) that the GM drafts from evidence and the owner approves through a playbook proposal card, so the owner is never asked to write doctrine. The Personnel Director and GM read both on every run (D40).
 
