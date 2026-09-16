@@ -163,10 +163,15 @@ def actual_model(result: Any, fallback: str) -> str:
 
 
 def web_search_count(result: Any) -> int:
-    """Provider-billed searches this run made; they never appear in token usage."""
+    """Provider-billed searches this run made; they never appear in token usage.
+
+    new_messages() scopes the count to this run — a run continuing an earlier
+    conversation must not re-count the history's searches.
+    """
+    messages = result.new_messages() if hasattr(result, "new_messages") else result.all_messages()
     return sum(
         1
-        for message in result.all_messages()
+        for message in messages
         for part in getattr(message, "parts", ())
         if getattr(part, "part_kind", "") == "builtin-tool-call"
         and getattr(part, "tool_kind", "") == "web_search"

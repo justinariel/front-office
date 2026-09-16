@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -13,6 +14,7 @@ from front_office.agents.base import (
     ctx_json,
     load_doctrine,
     load_prompt,
+    record_run,
     run_recorded,
     web_search,
 )
@@ -44,6 +46,20 @@ def _agent(output_type, stage_note: str) -> tuple[Agent, Any, str]:
     return agent, settings, prompt_hash
 
 
+def _review_agent() -> tuple[Agent, Any, str]:
+    """One agent for both stages: the union output type keeps the tool set byte-identical
+    across the two requests, so the provider's prefix cache covers stage 1 in stage 2."""
+    instructions, prompt_hash = load_prompt("reviewer")
+    model, settings = build_model(ROLE_MODELS["reviewer"])
+    agent = Agent(
+        model,
+        output_type=[Ranking, Critique],
+        instructions=instructions + "\n\nDOCTRINE:\n" + load_doctrine(),
+        capabilities=[web_search(max_uses=2)],
+    )
+    return agent, settings, prompt_hash
+
+
 def review(
     *,
     team_id: int | None,
@@ -52,32 +68,49 @@ def review(
     options: list[dict[str, Any]],
     proposal: dict[str, Any],
 ) -> dict[str, Any]:
-    """Two stages, two records. Returns a compact verdict for the card plus report ids."""
-    rank_agent, settings, prompt_hash = _agent(Ranking, "This is stage 1: rank the options.")
-    ranking, rank_id = run_recorded(
+    """Two stages, two records, one conversation. Stage 2 continues stage 1's message
+    history, so the evidence is sent (and billed fresh) once; the ranking the critique
+    reacts to is the model's own prior turn rather than a re-pasted copy."""
+    agent, settings, prompt_hash = _review_agent()
+    if settings is not None:
+        settings = {**settings, "openai_prompt_cache_key": f"review:{kind}:{team_id}"}
+    t0 = time.monotonic()
+    first = agent.run_sync(
+        f"Stage 1 — rank the options; return a Ranking.\n\nKIND: {kind}\n\n"
+        f"EVIDENCE:\n{ctx_json(evidence)}\n\nOPTIONS:\n{ctx_json(options)}",
+        model_settings=settings,
+    )
+    ranking = first.output
+    if not isinstance(ranking, Ranking):
+        raise TypeError(f"reviewer stage 1 returned {type(ranking).__name__}, expected Ranking")
+    rank_id = record_run(
         "reviewer",
-        rank_agent,
-        f"KIND: {kind}\n\nEVIDENCE:\n{ctx_json(evidence)}\n\nOPTIONS:\n{ctx_json(options)}",
+        first,
         team_id=team_id,
         stage="review_rank",
         prompt_hash=prompt_hash,
         input_ref={"kind": kind, "options": [o.get("label") for o in options]},
+        latency_ms=int((time.monotonic() - t0) * 1000),
+    )
+    t0 = time.monotonic()
+    second = agent.run_sync(
+        "Stage 2 — you now see the staff's proposal; critique it and return a Critique. "
+        "The evidence and your own stage-1 ranking are above; do not restate them.\n\n"
+        f"STAFF PROPOSAL:\n{ctx_json(proposal)}",
+        message_history=first.all_messages(),
         model_settings=settings,
     )
-    crit_agent, settings, prompt_hash = _agent(
-        Critique, "This is stage 2: critique the staff's proposal."
-    )
-    critique, crit_id = run_recorded(
+    critique = second.output
+    if not isinstance(critique, Critique):
+        raise TypeError(f"reviewer stage 2 returned {type(critique).__name__}, expected Critique")
+    crit_id = record_run(
         "reviewer",
-        crit_agent,
-        f"KIND: {kind}\n\nYOUR OWN RANKING (stage 1): {ranking.model_dump()}\n\n"
-        f"STAFF PROPOSAL:\n{ctx_json(proposal)}\n\n"
-        f"EVIDENCE:\n{ctx_json(evidence)}",
+        second,
         team_id=team_id,
         stage="review_critique",
         prompt_hash=prompt_hash,
         input_ref={"kind": kind, "rank_report": rank_id},
-        model_settings=settings,
+        latency_ms=int((time.monotonic() - t0) * 1000),
     )
     model_name = ROLE_MODELS["reviewer"].split(":", 1)[1]
     return {
