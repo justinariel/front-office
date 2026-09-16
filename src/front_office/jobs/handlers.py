@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 
 from front_office.db.models import EspnAccount, Team
-from front_office.db.session import session_scope
+from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import CookieError, EspnReadClient
 from front_office.espn.snapshot import summarize
 from front_office.espn.store import mark_account, store_snapshot
@@ -52,13 +53,21 @@ def league_sync(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 MIN_GAIN = 1.0
+URGENT_GAIN = 5.0
+PROPOSE_GAP = timedelta(hours=3)
+URGENT_STATUSES = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
 
 
 def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
-    """Event-driven cards: when a fresh snapshot shows a worthwhile move, queue a proposal."""
+    """Event-driven cards: when a fresh snapshot shows a worthwhile move, queue a proposal.
+
+    Throttled per team: projection jitter re-crosses MIN_GAIN with a new move-set digest
+    on ordinary 10-minute syncs, and every proposal costs a head-coach + two reviewer
+    runs. A sidelined starter or a large gain bypasses the gap.
+    """
     from front_office.jobs.queue import NORMAL, enqueue
     from front_office.optimizer.lineup import optimize
-    from front_office.projections.ingest import roster_players
+    from front_office.projections.ingest import BENCH, IR, roster_players
     from front_office.proposals.binding import canonical_items
     from front_office.proposals.service import open_proposal
 
@@ -75,17 +84,29 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
     current = open_proposal(session, team.id, "lineup")
     if current and canonical_items(current.items) == canonical_items(items):
         return
+    urgent = result.gain >= URGENT_GAIN or any(
+        p.slot not in (BENCH, IR) and (p.injury_status or "").upper() in URGENT_STATUSES
+        for p in players
+    )
+    now = datetime.now(UTC)
+    if not urgent:
+        last = get_setting(session, f"lineup_propose_at:{team.slug}")
+        if last and datetime.fromisoformat(last) > now - PROPOSE_GAP:
+            log.info("lineup gain %.1f for %s inside propose gap; holding", result.gain, team.slug)
+            return
     import hashlib
 
     digest = hashlib.sha256(str(canonical_items(items)).encode()).hexdigest()[:12]
     key = f"lineup_proposal:{team.slug}:sync-{payload.get('scoringPeriodId')}-{digest}"
-    enqueue(
+    job = enqueue(
         session,
         "lineup_proposal",
         {"slug": team.slug, "scheduled": False},
         idempotency_key=key,
         priority=NORMAL,
     )
+    if job:
+        set_setting(session, f"lineup_propose_at:{team.slug}", now.isoformat())
     log.info("lineup change worth %.1f for %s; proposal queued", result.gain, team.slug)
 
 
