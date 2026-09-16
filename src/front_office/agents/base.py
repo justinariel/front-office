@@ -56,12 +56,15 @@ def build_model(spec: str, effort: str | None = None):
             model_name, provider=AnthropicProvider(api_key=settings.anthropic_api_key)
         ), ms
     if provider_name == "openai":
-        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
         from pydantic_ai.providers.openai import OpenAIProvider
 
+        # max_tokens maps to max_output_tokens and includes reasoning tokens on
+        # reasoning models -- keep headroom or structured output can truncate.
+        ms = OpenAIResponsesModelSettings(max_tokens=8000, openai_text_verbosity="low")
         return OpenAIResponsesModel(
             model_name, provider=OpenAIProvider(api_key=settings.openai_api_key)
-        ), None
+        ), ms
     raise ValueError(f"unknown provider in {spec!r}")
 
 

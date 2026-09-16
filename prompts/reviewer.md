@@ -16,3 +16,6 @@ chart, age, schedule, this week's game); use it.
 
 Rules: use only the evidence given plus a web search when availability or role is uncertain; cite
 dates. Be terse. Never pad. A calibrated 55 is worth more than a confident 90.
+
+Output shape: every reason or concern is one clause with its deciding number — never restate the
+evidence or the proposal back. `one_line` stays under 18 words.
