@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,6 +25,8 @@ from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
 from front_office.settings import get_settings
+
+log = logging.getLogger(__name__)
 
 NOTE_INSTRUCTIONS = (
     "\n\nYou are writing a short note to the owner about news the Scout flagged. Say what it "
@@ -125,7 +128,22 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             text += (
                 "\nRoster moves go through the Personnel Director; a card follows if it's worth it."
             )
-        post_message(settings.discord_bot_token, channel_id, text, role="gm")
-        log_channel_post(channel_id, text)
+        try:
+            post_message(settings.discord_bot_token, channel_id, text, role="gm")
+            log_channel_post(channel_id, text)
+        except Exception:  # noqa: BLE001 - the note is paid for; retry only the post
+            log.warning("note post failed; queuing retry")
+            from front_office.jobs.queue import URGENT, enqueue
+
+            with session_scope() as session:
+                enqueue(
+                    session,
+                    "post_text",
+                    {"channel_id": channel_id, "text": text, "role": "gm"},
+                    idempotency_key=f"post_text:note:{report_id}",
+                    priority=URGENT,
+                    max_attempts=5,
+                )
+            return {"posted": False, "queued_post": True, "report_id": report_id}
         return {"posted": True, "intent": note.intent, "report_id": report_id}
     return {"posted": False, "intent": note.intent, "worth_telling": note.worth_telling}

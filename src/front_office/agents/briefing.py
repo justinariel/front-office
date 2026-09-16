@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -180,12 +181,30 @@ def morning_briefing() -> dict[str, Any]:
         lines.append(f"\n**{tb.team}: {tb.headline}**")
         lines += [f"• {b}" for b in tb.bullets[:4]]
     text = "\n".join(lines)
+    posted = False
     if settings.discord_bot_token:
-        post_message(settings.discord_bot_token, channel_id_for("briefings"), text, role="scout")
+        try:
+            post_message(
+                settings.discord_bot_token, channel_id_for("briefings"), text, role="scout"
+            )
+            posted = True
+        except Exception:  # noqa: BLE001 - the briefing is paid for; retry only the post
+            logging.getLogger(__name__).warning("briefing post failed; queuing retry")
+            from front_office.jobs.queue import URGENT, enqueue
+
+            with session_scope() as session:
+                enqueue(
+                    session,
+                    "post_text",
+                    {"channel_name": "briefings", "text": text, "role": "scout", "log": False},
+                    idempotency_key=f"post_text:briefing:{report_id}",
+                    priority=URGENT,
+                    max_attempts=5,
+                )
     with session_scope() as session:
         set_setting(session, "briefing_at", datetime.now(UTC).isoformat())
     return {
-        "posted": bool(settings.discord_bot_token),
+        "posted": posted,
         "report_id": report_id,
         "teams": len(brief.teams),
     }

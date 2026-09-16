@@ -370,25 +370,50 @@ def propose_lineup(
             old_msg = old.discord_message_id if old else None
 
     if post and channel_id and settings.discord_bot_token:
-        from front_office.chat.cards import update_card
+        from front_office.chat.cards import LAST_THREAD, update_card
 
-        if old_msg:
-            update_card(channel_id, old_msg, "Superseded by a newer card below.")
-        message_id = post_decision_card(
-            channel_id,
-            card,
-            detail,
-            proposal_id=proposal_id,
-            version=version,
-            role="head_coach",
-            thread_name=f"Lineup week {period}: {team_name}",
-        )
-        from front_office.chat.cards import LAST_THREAD
-
+        card_payload = {
+            "channel_id": channel_id,
+            "card": card,
+            "detail": detail,
+            "proposal_id": proposal_id,
+            "version": version,
+            "role": "head_coach",
+            "thread_name": f"Lineup week {period}: {team_name}",
+            "old_msg": old_msg,
+            "set_thread": True,
+        }
+        message_id = None
+        try:
+            if old_msg:
+                update_card(channel_id, old_msg, "Superseded by a newer card below.")
+            message_id = post_decision_card(
+                channel_id,
+                card,
+                detail,
+                proposal_id=proposal_id,
+                version=version,
+                role="head_coach",
+                thread_name=f"Lineup week {period}: {team_name}",
+            )
+        except Exception:  # noqa: BLE001 - the agents already ran; retry only the post
+            log.warning("card post failed for proposal %s; queuing retry", proposal_id)
         with session_scope() as session:
             prop = session.get(Proposal, proposal_id)
-            prop.discord_message_id = message_id
-            prop.discord_thread_id = LAST_THREAD.get("id")
+            if message_id:
+                prop.discord_message_id = message_id
+                prop.discord_thread_id = LAST_THREAD.get("id")
+            else:
+                from front_office.jobs.queue import URGENT, enqueue
+
+                enqueue(
+                    session,
+                    "post_card",
+                    card_payload,
+                    idempotency_key=f"post_card:{proposal_id}:{version}",
+                    priority=URGENT,
+                    max_attempts=5,
+                )
             if fast:
                 from front_office.execution.policy import schedule_policy_check
                 from front_office.jobs.queue import NORMAL, enqueue
@@ -430,11 +455,27 @@ def explain_in_thread(proposal_id: int, context: dict[str, Any]) -> dict[str, An
         + [f"• {b}" for b in explanation.bullets[:4]]
         + [f"Coach confidence: {explanation.confidence}%"]
     )
+    posted = True
     if settings.discord_bot_token:
-        post_chunks(settings.discord_bot_token, thread_id, text, role="head_coach")
+        try:
+            post_chunks(settings.discord_bot_token, thread_id, text, role="head_coach")
+        except Exception:  # noqa: BLE001 - the explanation is paid for; retry only the post
+            posted = False
+            log.warning("explanation post failed for proposal %s; queuing retry", proposal_id)
     with session_scope() as session:
         prop = session.get(Proposal, proposal_id)
         conf = dict(prop.confidence or {})
         conf["staff"] = explanation.confidence
         prop.confidence = conf
+        if not posted:
+            from front_office.jobs.queue import URGENT, enqueue
+
+            enqueue(
+                session,
+                "post_text",
+                {"channel_id": thread_id, "text": text, "role": "head_coach", "log": False},
+                idempotency_key=f"post_text:explain:{proposal_id}",
+                priority=URGENT,
+                max_attempts=5,
+            )
     return {"report_id": report_id}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -187,8 +188,6 @@ def propose_add_drop(
                 for k in ("model", "verdict", "confidence", "one_line", "concerns", "better_option")
             }
         except Exception as e:  # noqa: BLE001
-            import logging
-
             logging.getLogger(__name__).warning("reviewer unavailable for roster card: %r", e)
     lines = [f"**Decision: {headline}**"]
     for w in why[:2]:
@@ -253,19 +252,47 @@ def propose_add_drop(
     if channel_id and settings.discord_bot_token:
         from front_office.chat.cards import update_card
 
-        if old_msg:
-            update_card(channel_id, old_msg, "Superseded by a newer card below.")
-        message_id = post_decision_card(
-            channel_id,
-            card,
-            detail,
-            proposal_id=proposal_id,
-            version=version,
-            role="gm",
-            thread_name=f"Roster move: {headline[:60]}",
-        )
+        card_payload = {
+            "channel_id": channel_id,
+            "card": card,
+            "detail": detail,
+            "proposal_id": proposal_id,
+            "version": version,
+            "role": "gm",
+            "thread_name": f"Roster move: {headline[:60]}",
+            "old_msg": old_msg,
+        }
+        message_id = None
+        try:
+            if old_msg:
+                update_card(channel_id, old_msg, "Superseded by a newer card below.")
+            message_id = post_decision_card(
+                channel_id,
+                card,
+                detail,
+                proposal_id=proposal_id,
+                version=version,
+                role="gm",
+                thread_name=f"Roster move: {headline[:60]}",
+            )
+        except Exception:  # noqa: BLE001 - the agents already ran; retry only the post
+            logging.getLogger(__name__).warning(
+                "card post failed for proposal %s; queuing retry", proposal_id
+            )
         with session_scope() as session:
-            session.get(Proposal, proposal_id).discord_message_id = message_id
+            if message_id:
+                session.get(Proposal, proposal_id).discord_message_id = message_id
+            else:
+                from front_office.jobs.queue import URGENT, enqueue
+
+                enqueue(
+                    session,
+                    "post_card",
+                    card_payload,
+                    idempotency_key=f"post_card:{proposal_id}:{version}",
+                    priority=URGENT,
+                    max_attempts=5,
+                )
     return {
         "ok": True,
         "kind": kind,

@@ -71,6 +71,7 @@ def flagged_players(session) -> list[tuple[int, str, str, str, int]]:
 
 
 def research_flagged(max_players: int = 8, min_age_hours: int = 20) -> dict[str, Any]:
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
     with session_scope() as session:
         targets = flagged_players(session)
         since = datetime.now(UTC) - timedelta(hours=min_age_hours)
@@ -83,11 +84,23 @@ def research_flagged(max_players: int = 8, min_age_hours: int = 20) -> dict[str,
             ).scalars()
             for pid in (r.player_ids or [])
         }
-        targets = [t for t in targets if t[0] not in fresh][:max_players]
+        # A retry after a mid-loop failure must not re-bill players already researched
+        # today, so the dedupe runs before any model call, not after.
+        done_today = {
+            sid
+            for (sid,) in session.execute(
+                select(NewsItem.source_id).where(
+                    NewsItem.source == "web_research",
+                    NewsItem.source_id.in_([f"{t[0]}:{today}" for t in targets]),
+                )
+            )
+        }
+        targets = [t for t in targets if t[0] not in fresh and f"{t[0]}:{today}" not in done_today][
+            :max_players
+        ]
     if not targets:
         return {"researched": 0}
     agent, settings, prompt_hash = _agent()
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
     stored = []
     for pid, name, nfl_team, status, team_id in targets:
         prompt = (

@@ -258,7 +258,49 @@ def game_day_update_job(payload: dict[str, Any]) -> dict[str, Any]:
     return game_day_update(payload["slug"], payload.get("label", "final"))
 
 
+def post_card_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """Retry a failed decision-card post. The model work is already paid for and stored;
+    only the Discord side is redone here, so a flaky post never re-runs agents."""
+    from front_office.chat.cards import LAST_THREAD, post_decision_card, update_card
+    from front_office.db.models import Proposal
+
+    if payload.get("old_msg"):
+        update_card(payload["channel_id"], payload["old_msg"], "Superseded by a newer card below.")
+    message_id = post_decision_card(
+        payload["channel_id"],
+        payload["card"],
+        payload["detail"],
+        proposal_id=payload["proposal_id"],
+        version=payload["version"],
+        role=payload.get("role", "gm"),
+        thread_name=payload.get("thread_name") or "Decision",
+    )
+    with session_scope() as session:
+        prop = session.get(Proposal, payload["proposal_id"])
+        if prop:
+            prop.discord_message_id = message_id
+            if payload.get("set_thread"):
+                prop.discord_thread_id = LAST_THREAD.get("id")
+    return {"posted": True, "message_id": message_id}
+
+
+def post_text_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """Retry a failed plain post (note, game update, briefing) without re-running agents."""
+    from front_office.chat.cards import channel_id_for, log_channel_post
+    from front_office.chat.surface import post_message
+
+    settings = get_settings()
+    role = payload.get("role", "gm")
+    channel_id = payload.get("channel_id") or channel_id_for(payload["channel_name"])
+    post_message(settings.discord_bot_token, channel_id, payload["text"], role=role)
+    if payload.get("log", True):
+        log_channel_post(channel_id, payload["text"], role=role)
+    return {"posted": True}
+
+
 HANDLERS = {
+    "post_card": post_card_job,
+    "post_text": post_text_job,
     "game_day_update": game_day_update_job,
     "briefing": briefing_job,
     "weekly_review": weekly_review_job,

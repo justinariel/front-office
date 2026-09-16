@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -113,11 +114,27 @@ def game_day_update(slug: str, label: str) -> dict[str, Any]:
         text += f"\n• Watch: {upd.concern}"
     if open_cards:
         text += f"\nDecision pending: {open_cards[0]}"
+    posted = False
     if channel_id and settings.discord_bot_token:
-        post_message(settings.discord_bot_token, channel_id, text, role="gm")
-        log_channel_post(channel_id, text)
+        try:
+            post_message(settings.discord_bot_token, channel_id, text, role="gm")
+            log_channel_post(channel_id, text)
+            posted = True
+        except Exception:  # noqa: BLE001 - the update is paid for; retry only the post
+            logging.getLogger(__name__).warning("game update post failed; queuing retry")
+            from front_office.jobs.queue import URGENT, enqueue
+
+            with session_scope() as s:
+                enqueue(
+                    s,
+                    "post_text",
+                    {"channel_id": channel_id, "text": text, "role": "gm"},
+                    idempotency_key=f"post_text:update:{report_id}",
+                    priority=URGENT,
+                    max_attempts=5,
+                )
     return {
-        "posted": bool(channel_id),
+        "posted": posted,
         "report_id": report_id,
         "label": label,
         "score": (live["us"]["points"], live["them"]["points"]),
