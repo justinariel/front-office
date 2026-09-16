@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from front_office.db.models import Approval, Execution, Proposal, Team
+from front_office.db.models import Approval, Execution, PolicyFiring, Proposal, Team
 from front_office.db.session import get_setting
 from front_office.jobs.queue import URGENT, enqueue
 from front_office.proposals.binding import canonical_items, terms_hash
@@ -195,6 +195,16 @@ def card_state(session: Session, proposal_id: int) -> dict[str, Any] | None:
         .order_by(Approval.id.desc())
         .limit(1)
     ).scalar_one_or_none()
+
+    def _ex_dict(ex: Execution, authorized: str) -> dict[str, Any]:
+        return {
+            "state": ex.state,
+            "mode": ex.mode,
+            "authorized": authorized,
+            "sent_at": ex.sent_at.isoformat() if ex.sent_at else None,
+            "finished_at": ex.finished_at.isoformat() if ex.finished_at else None,
+        }
+
     executions = []
     if approval:
         for ex in session.execute(
@@ -203,14 +213,18 @@ def card_state(session: Session, proposal_id: int) -> dict[str, Any] | None:
                 Execution.authorization_ref == approval.id,
             )
         ).scalars():
-            executions.append(
-                {
-                    "state": ex.state,
-                    "mode": ex.mode,
-                    "sent_at": ex.sent_at.isoformat() if ex.sent_at else None,
-                    "finished_at": ex.finished_at.isoformat() if ex.finished_at else None,
-                }
-            )
+            executions.append(_ex_dict(ex, "owner tap"))
+    # Fast cards can execute via a standing rule with no Approval row; without this the
+    # GM tells the owner an already-executed card never went through.
+    for firing in session.execute(
+        select(PolicyFiring).where(
+            PolicyFiring.event_ref == f"proposal:{proposal.id}",
+            PolicyFiring.execution_id.is_not(None),
+        )
+    ).scalars():
+        ex = session.get(Execution, firing.execution_id)
+        if ex:
+            executions.append(_ex_dict(ex, "standing rule"))
     superseded_by = None
     if proposal.status == "superseded":
         newer = session.execute(

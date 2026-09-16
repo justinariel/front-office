@@ -76,6 +76,88 @@ def test_post_card_job_reposts_and_stores_message_id(db, monkeypatch):
     assert got.discord_thread_id == 777
 
 
+def _team_and_prop(db, status="open", message_id=None):
+    from front_office.db.models import EspnAccount, Proposal, Team
+
+    acct = EspnAccount(name="b", secret_ref="espn:b")
+    db.add(acct)
+    db.flush()
+    team = Team(
+        slug="two",
+        league_id=1,
+        espn_team_id=1,
+        team_name="two",
+        account_id=acct.id,
+        validated_at=datetime.now(UTC),
+    )
+    db.add(team)
+    db.flush()
+    prop = Proposal(
+        proposal_key="k2",
+        team_id=team.id,
+        kind="lineup",
+        status=status,
+        version=1,
+        items=[],
+        terms_hash="t2",
+        expires_at=datetime.now(UTC),
+        discord_message_id=message_id,
+    )
+    db.add(prop)
+    db.flush()
+    return prop
+
+
+def test_post_card_job_skips_a_superseded_card(db, monkeypatch):
+    import front_office.chat.cards as cards
+    import front_office.jobs.handlers as handlers
+
+    @contextmanager
+    def fixture_scope():
+        yield db
+
+    monkeypatch.setattr(handlers, "session_scope", fixture_scope)
+    prop = _team_and_prop(db, status="superseded")
+
+    def boom(*a, **k):
+        raise AssertionError("must not post a stale card")
+
+    monkeypatch.setattr(cards, "post_decision_card", boom)
+    out = post_card_job(
+        {"channel_id": 42, "card": "c", "detail": "d", "proposal_id": prop.id, "version": 1}
+    )
+    assert "skipped" in out
+
+
+def test_post_card_job_enqueues_deferred_explanation(db, monkeypatch):
+    import front_office.chat.cards as cards
+    import front_office.jobs.handlers as handlers
+    from front_office.db.models import Job
+
+    @contextmanager
+    def fixture_scope():
+        yield db
+
+    monkeypatch.setattr(handlers, "session_scope", fixture_scope)
+    prop = _team_and_prop(db)
+    monkeypatch.setattr(cards, "post_decision_card", lambda *a, **k: 555)
+    out = post_card_job(
+        {
+            "channel_id": 42,
+            "card": "c",
+            "detail": "d",
+            "proposal_id": prop.id,
+            "version": 1,
+            "then_explain": {"proposal_id": prop.id, "context": {"x": 1}},
+        }
+    )
+    assert out == {"posted": True, "message_id": 555}
+    from sqlalchemy import select
+
+    jobs = db.execute(select(Job).where(Job.kind == "lineup_explain")).scalars().all()
+    assert len(jobs) == 1 and jobs[0].payload["proposal_id"] == prop.id
+
+
 def test_post_text_job_posts_to_channel(monkeypatch):
     import front_office.chat.cards as cards
     import front_office.chat.surface as surface

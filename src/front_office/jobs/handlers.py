@@ -63,7 +63,9 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
 
     Throttled per team: projection jitter re-crosses MIN_GAIN with a new move-set digest
     on ordinary 10-minute syncs, and every proposal costs a head-coach + two reviewer
-    runs. A sidelined starter or a large gain bypasses the gap.
+    runs. A sidelined starter or a large gain bypasses the gap — but only when no lineup
+    card is already open: while the owner has a card in hand, superseding it every sync
+    over jitter is exactly the churn the gap exists to stop.
     """
     from front_office.jobs.queue import NORMAL, enqueue
     from front_office.optimizer.lineup import optimize
@@ -84,9 +86,12 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
     current = open_proposal(session, team.id, "lineup")
     if current and canonical_items(current.items) == canonical_items(items):
         return
-    urgent = result.gain >= URGENT_GAIN or any(
-        p.slot not in (BENCH, IR) and (p.injury_status or "").upper() in URGENT_STATUSES
-        for p in players
+    urgent = current is None and (
+        result.gain >= URGENT_GAIN
+        or any(
+            p.slot not in (BENCH, IR) and (p.injury_status or "").upper() in URGENT_STATUSES
+            for p in players
+        )
     )
     now = datetime.now(UTC)
     if not urgent:
@@ -260,10 +265,25 @@ def game_day_update_job(payload: dict[str, Any]) -> dict[str, Any]:
 
 def post_card_job(payload: dict[str, Any]) -> dict[str, Any]:
     """Retry a failed decision-card post. The model work is already paid for and stored;
-    only the Discord side is redone here, so a flaky post never re-runs agents."""
+    only the Discord side is redone here, so a flaky post never re-runs agents.
+
+    Posts only if the card is still the live one: during an outage a newer version may
+    supersede it (or a standing rule may decide it), and a stale card with live buttons
+    must not land below the current card.
+    """
     from front_office.chat.cards import LAST_THREAD, post_decision_card, update_card
     from front_office.db.models import Proposal
 
+    with session_scope() as session:
+        prop = session.get(Proposal, payload["proposal_id"])
+        stale = (
+            prop is None
+            or prop.status != "open"
+            or prop.version != payload["version"]
+            or prop.discord_message_id is not None
+        )
+    if stale:
+        return {"skipped": "card is no longer the live open version"}
     if payload.get("old_msg"):
         update_card(payload["channel_id"], payload["old_msg"], "Superseded by a newer card below.")
     message_id = post_decision_card(
@@ -281,6 +301,17 @@ def post_card_job(payload: dict[str, Any]) -> dict[str, Any]:
             prop.discord_message_id = message_id
             if payload.get("set_thread"):
                 prop.discord_thread_id = LAST_THREAD.get("id")
+        then = payload.get("then_explain")
+        if then:
+            from front_office.jobs.queue import NORMAL, enqueue
+
+            enqueue(
+                session,
+                "lineup_explain",
+                {"proposal_id": then["proposal_id"], "context": then["context"]},
+                idempotency_key=f"lineup_explain:{then['proposal_id']}",
+                priority=NORMAL,
+            )
     return {"posted": True, "message_id": message_id}
 
 

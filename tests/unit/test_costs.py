@@ -44,3 +44,35 @@ def test_date_suffixed_model_ids_still_price():
 
 def test_unknown_model_is_zero_not_crash():
     assert cost_usd("mystery-model", 1_000_000, 1_000_000) == Decimal("0")
+
+
+def _result(messages, details):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        new_messages=lambda: messages,
+        all_messages=lambda: messages,
+        usage=lambda: SimpleNamespace(details=details),
+    )
+
+
+def test_web_search_count_matches_the_sdk_part_shape():
+    # pydantic-ai builds web-search parts with tool_name set and tool_kind left None.
+    from pydantic_ai.messages import ModelResponse, NativeToolCallPart, TextPart
+
+    from front_office.agents.base import web_search_count
+
+    msg = ModelResponse(
+        parts=[
+            NativeToolCallPart(tool_name="web_search"),
+            TextPart("thinking about it"),
+            NativeToolCallPart(tool_name="web_search"),
+        ]
+    )
+    assert web_search_count(_result([msg], {})) == 2
+
+
+def test_web_search_count_trusts_usage_details_when_higher():
+    from front_office.agents.base import web_search_count
+
+    assert web_search_count(_result([], {"web_search_requests": 3})) == 3

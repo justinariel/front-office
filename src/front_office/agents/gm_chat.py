@@ -95,6 +95,11 @@ def _run_with_recovery(run_once, history: list):
     history is the prime suspect, so answer fresh instead of failing every turn until someone
     clears the row. The SDK already retries 429/5xx with backoff; one slower outer retry
     covers bursts that outlast it.
+
+    Known limitation: a retry replays the whole turn, so tools that already fired in the
+    failed attempt run again. The blast radius is bounded — create_or_supersede returns
+    "unchanged" for an identical card and decide() rejects a re-decide — but a duplicate
+    owner note or a superseded-seconds-old card is possible on a mid-turn 5xx.
     """
     try:
         return run_once(history)
@@ -145,8 +150,10 @@ def _channel_context(deps: Deps) -> str:
                 q = q.where(Proposal.team_id == team.id)
             cards = list(s.execute(q.order_by(Proposal.id.desc()).limit(6)).scalars())
         if posts:
+            # Each turn's snapshot persists into chat history, so it is paid for on every
+            # later turn (at cache rates) — keep entries short; the card tools have the rest.
             lines.append("Recent front-office posts in this channel (oldest first):")
-            lines += [f"- [{p['at']}] {p['role']}: {p['text']}" for p in posts]
+            lines += [f"- [{p['at']}] {p['role']}: {p['text'][:200]}" for p in posts]
         if cards:
             lines.append("Recent cards (newest first):")
             for c in cards:
@@ -206,7 +213,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         "Reviewer prefers a different move, post the owner's card anyway with the dissent and its "
         "cost on it — one tap decides it; never make the owner restate a move he already named. "
         "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
-        "('never drop X', 'go live'), apply it with the tool and confirm in one line."
+        "('never drop X', 'go live'), apply it with the tool and confirm in one line. "
+        "Bracketed channel-context snapshots in messages were true at their timestamps; when "
+        "they disagree, the newest snapshot wins, and get_card wins over any snapshot."
         "\n\nDOCTRINE:\n" + doctrine,
         capabilities=[web_search(max_uses=5)],
     )

@@ -403,7 +403,30 @@ def propose_lineup(
             if message_id:
                 prop.discord_message_id = message_id
                 prop.discord_thread_id = LAST_THREAD.get("id")
-            else:
+            if fast:
+                from front_office.execution.policy import schedule_policy_check
+                from front_office.jobs.queue import NORMAL, enqueue
+
+                bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+                kicks = [p.kickoff for p in moved if p.kickoff]
+                if any(c.get("to") in bad for c in (trigger or [])) and kicks:
+                    schedule_policy_check(session, prop, min(kicks))
+                if message_id:
+                    enqueue(
+                        session,
+                        "lineup_explain",
+                        {"proposal_id": proposal_id, "context": context},
+                        idempotency_key=f"lineup_explain:{proposal_id}",
+                        priority=NORMAL,
+                    )
+                else:
+                    # No thread exists yet, so explain_in_thread would skip for good;
+                    # post_card_job enqueues the explanation once the card lands.
+                    card_payload["then_explain"] = {
+                        "proposal_id": proposal_id,
+                        "context": context,
+                    }
+            if not message_id:
                 from front_office.jobs.queue import URGENT, enqueue
 
                 enqueue(
@@ -413,21 +436,6 @@ def propose_lineup(
                     idempotency_key=f"post_card:{proposal_id}:{version}",
                     priority=URGENT,
                     max_attempts=5,
-                )
-            if fast:
-                from front_office.execution.policy import schedule_policy_check
-                from front_office.jobs.queue import NORMAL, enqueue
-
-                bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
-                kicks = [p.kickoff for p in moved if p.kickoff]
-                if any(c.get("to") in bad for c in (trigger or [])) and kicks:
-                    schedule_policy_check(session, prop, min(kicks))
-                enqueue(
-                    session,
-                    "lineup_explain",
-                    {"proposal_id": proposal_id, "context": context},
-                    idempotency_key=f"lineup_explain:{proposal_id}",
-                    priority=NORMAL,
                 )
     return {
         "moves": len(final.moves),

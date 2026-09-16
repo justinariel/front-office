@@ -85,3 +85,30 @@ def test_sidelined_starter_bypasses_the_gap(db, monkeypatch):
     _stub(monkeypatch, gain=1.5, move_id=2, players=[_player(slot=0, status="OUT")])
     _maybe_propose(db, team, PAYLOAD)
     assert _jobs(db) == 2
+
+
+def test_open_card_blocks_the_urgent_bypass(db, monkeypatch):
+    """While a lineup card is open, urgency never bypasses the gap — otherwise an OUT
+    starter plus projection jitter supersedes the card every sync, all day."""
+    from front_office.db.models import Proposal
+
+    team = _team(db)
+    db.add(
+        Proposal(
+            proposal_key="k-open",
+            team_id=team.id,
+            kind="lineup",
+            status="open",
+            version=1,
+            items=[{"player_id": 99, "from_slot": 20, "to_slot": 0}],
+            terms_hash="t",
+            expires_at=datetime.now(UTC) + timedelta(hours=6),
+        )
+    )
+    db.flush()
+    _stub(monkeypatch, gain=1.5, move_id=1)
+    _maybe_propose(db, team, PAYLOAD)  # differing items: queues and arms the gap
+    assert _jobs(db) == 1
+    _stub(monkeypatch, gain=6.0, move_id=2, players=[_player(slot=0, status="OUT")])
+    _maybe_propose(db, team, PAYLOAD)  # both urgent conditions true, but a card is open
+    assert _jobs(db) == 1

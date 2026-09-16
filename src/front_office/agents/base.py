@@ -192,16 +192,21 @@ def web_search_count(result: Any) -> int:
     """Provider-billed searches this run made; they never appear in token usage.
 
     new_messages() scopes the count to this run — a run continuing an earlier
-    conversation must not re-count the history's searches.
+    conversation must not re-count the history's searches. The part carries the tool
+    identity in tool_name (tool_kind stays None for web search in pydantic-ai 2.43);
+    Anthropic runs also report the billed count in usage details — trust the larger.
     """
     messages = result.new_messages() if hasattr(result, "new_messages") else result.all_messages()
-    return sum(
+    scanned = sum(
         1
         for message in messages
         for part in getattr(message, "parts", ())
         if getattr(part, "part_kind", "") == "builtin-tool-call"
-        and getattr(part, "tool_kind", "") == "web_search"
+        and "web_search" in (getattr(part, "tool_name", "") or "")
     )
+    usage = result.usage() if callable(result.usage) else result.usage
+    details = getattr(usage, "details", None) or {}
+    return max(scanned, int(details.get("web_search_requests", 0) or 0))
 
 
 def record_run(
