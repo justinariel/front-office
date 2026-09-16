@@ -99,35 +99,93 @@ def load_doctrine() -> str:
     return (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
 
 
-def cost_usd(model_name: str, input_tokens: int, output_tokens: int) -> Decimal:
-    pin, pout = PRICES.get(model_name, (0.0, 0.0))
-    return Decimal(str(round((input_tokens * pin + output_tokens * pout) / 1_000_000, 5)))
+# Cache token pricing, as multiples of the base input rate.
+CACHE_READ_MULT: dict[str, float] = {"claude-fable-5-1": 0.025}  # every other model: 0.10
+CACHE_READ_DEFAULT = 0.10
+CACHE_WRITE_MULT = 1.25  # 5-minute-TTL writes; 1-hour writes bill 2.0x
 
 
-def run_recorded(
+def _price_for(model_name: str) -> tuple[float, float] | None:
+    """Exact match first, then prefix match so date-suffixed API model ids still price."""
+    if model_name in PRICES:
+        return PRICES[model_name]
+    return next((v for k, v in PRICES.items() if model_name.startswith(k)), None)
+
+
+def cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read: int = 0,
+    cache_write: int = 0,
+) -> Decimal:
+    """Bill from usage counts. pydantic-ai's input_tokens INCLUDES cache read/write tokens."""
+    prices = _price_for(model_name)
+    if prices is None:
+        log.warning("no price for model %r; recording $0", model_name)
+        return Decimal("0")
+    pin, pout = prices
+    read_mult = next(
+        (v for k, v in CACHE_READ_MULT.items() if model_name.startswith(k)), CACHE_READ_DEFAULT
+    )
+    fresh = max(input_tokens - cache_read - cache_write, 0)
+    usd = (
+        fresh * pin
+        + cache_read * pin * read_mult
+        + cache_write * pin * CACHE_WRITE_MULT
+        + output_tokens * pout
+    ) / 1_000_000
+    return Decimal(str(round(usd, 5)))
+
+
+def actual_model(result: Any, fallback: str) -> str:
+    """The model that served the run, from the response itself — not the role's config."""
+    for message in reversed(result.all_messages()):
+        name = getattr(message, "model_name", None)
+        if name:
+            return str(name)
+    return fallback
+
+
+def web_search_count(result: Any) -> int:
+    """Provider-billed searches this run made; they never appear in token usage."""
+    return sum(
+        1
+        for message in result.all_messages()
+        for part in getattr(message, "parts", ())
+        if getattr(part, "part_kind", "") == "builtin-tool-call"
+        and getattr(part, "tool_kind", "") == "web_search"
+    )
+
+
+def record_run(
     role: str,
-    agent: Agent,
-    prompt: str,
+    result: Any,
     *,
     team_id: int | None,
     stage: str | None,
     prompt_hash: str,
     input_ref: dict[str, Any] | None,
-    model_settings=None,
-) -> tuple[Any, int]:
-    """Run an agent once and persist the report and the model call with cost."""
-    spec = ROLE_MODELS[role]
-    provider_name, model_name = spec.split(":", 1)
-    t0 = time.monotonic()
-    result = agent.run_sync(prompt, model_settings=model_settings)
-    latency_ms = int((time.monotonic() - t0) * 1000)
+    latency_ms: int,
+    output_json: dict[str, Any] | None = None,
+) -> int:
+    """Persist the report and the model call, with cost, for a completed run."""
+    provider_name = ROLE_MODELS[role].split(":", 1)[0]
+    model_name = actual_model(result, ROLE_MODELS[role].split(":", 1)[1])
     usage = result.usage() if callable(result.usage) else result.usage
     itok = int(getattr(usage, "input_tokens", 0) or 0)
     otok = int(getattr(usage, "output_tokens", 0) or 0)
     cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
     cwrite = int(getattr(usage, "cache_write_tokens", 0) or 0)
-    cost = cost_usd(model_name, itok, otok)
+    searches = web_search_count(result)
+    cost = cost_usd(model_name, itok, otok, cache_read=cread, cache_write=cwrite)
     output = result.output
+    if output_json is None:
+        output_json = (
+            output.model_dump(mode="json")
+            if hasattr(output, "model_dump")
+            else {"text": str(output)}
+        )
     with session_scope() as session:
         report = AgentReport(
             team_id=team_id,
@@ -137,15 +195,14 @@ def run_recorded(
             model=model_name,
             prompt_hash=prompt_hash,
             input_ref=input_ref,
-            output=output.model_dump(mode="json")
-            if hasattr(output, "model_dump")
-            else {"text": str(output)},
+            output=output_json,
             sources=(input_ref or {}).get("sources", []),
             usage={
                 "input_tokens": itok,
                 "output_tokens": otok,
                 "cache_read": cread,
                 "cache_write": cwrite,
+                "web_searches": searches,
             },
             cost_usd=cost,
             latency_ms=latency_ms,
@@ -166,5 +223,41 @@ def run_recorded(
             )
         )
         report_id = report.id
-    log.info("%s run: %s in / %s out, $%s, %sms", role, itok, otok, cost, latency_ms)
-    return output, report_id
+    log.info(
+        "%s run: %s in (%s cached) / %s out, %s searches, $%s, %sms",
+        role,
+        itok,
+        cread,
+        otok,
+        searches,
+        cost,
+        latency_ms,
+    )
+    return report_id
+
+
+def run_recorded(
+    role: str,
+    agent: Agent,
+    prompt: str,
+    *,
+    team_id: int | None,
+    stage: str | None,
+    prompt_hash: str,
+    input_ref: dict[str, Any] | None,
+    model_settings=None,
+) -> tuple[Any, int]:
+    """Run an agent once and persist the report and the model call with cost."""
+    t0 = time.monotonic()
+    result = agent.run_sync(prompt, model_settings=model_settings)
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    report_id = record_run(
+        role,
+        result,
+        team_id=team_id,
+        stage=stage,
+        prompt_hash=prompt_hash,
+        input_ref=input_ref,
+        latency_ms=latency_ms,
+    )
+    return result.output, report_id

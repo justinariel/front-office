@@ -20,6 +20,7 @@ from front_office.agents.base import (
     build_model,
     in_fresh_thread,
     load_prompt,
+    record_run,
     web_search,
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
@@ -713,45 +714,23 @@ def chat(
     def run_once(h: list):
         return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
 
+    t0 = time.monotonic()
     result = _run_with_recovery(run_once, history)
-    usage = result.usage() if callable(result.usage) else result.usage
-    from front_office.agents.base import cost_usd
-    from front_office.db.models import AgentReport, ModelCall
-
-    model_name = ROLE_MODELS["gm"].split(":", 1)[1]
-    itok, otok = (
-        int(getattr(usage, "input_tokens", 0) or 0),
-        int(getattr(usage, "output_tokens", 0) or 0),
-    )
-    cost = cost_usd(model_name, itok, otok)
+    latency_ms = int((time.monotonic() - t0) * 1000)
     messages = _strip_media(_trim_history(result.all_messages()))
     with session_scope() as s:
         conv = s.get(Conversation, key) or Conversation(key=key, team_slug=team_slug, messages=[])
         conv.messages = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
         conv.team_slug = team_slug
         s.add(conv)
-        report = AgentReport(
-            team_id=team_id,
-            role="gm",
-            stage="chat",
-            provider="anthropic",
-            model=model_name,
-            prompt_hash=prompt_hash,
-            input_ref={"conversation": key},
-            output={"reply": result.output[:4000]},
-            usage={"input_tokens": itok, "output_tokens": otok},
-            cost_usd=cost,
-        )
-        s.add(report)
-        s.flush()
-        s.add(
-            ModelCall(
-                report_id=report.id,
-                provider="anthropic",
-                model=model_name,
-                input_tokens=itok,
-                output_tokens=otok,
-                cost_usd=cost,
-            )
-        )
+    record_run(
+        "gm",
+        result,
+        team_id=team_id,
+        stage="chat",
+        prompt_hash=prompt_hash,
+        input_ref={"conversation": key},
+        latency_ms=latency_ms,
+        output_json={"reply": result.output[:4000]},
+    )
     return result.output
