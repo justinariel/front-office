@@ -141,7 +141,9 @@ def load_doctrine() -> str:
 # Cache token pricing, as multiples of the base input rate.
 CACHE_READ_MULT: dict[str, float] = {"claude-fable-5-1": 0.025}  # every other model: 0.10
 CACHE_READ_DEFAULT = 0.10
-CACHE_WRITE_MULT = 1.25  # 5-minute-TTL writes; 1-hour writes bill 2.0x
+# 5-minute-TTL writes. 1-hour writes (GM chat) bill 2.0x, but the usage object carries no
+# per-TTL split, so those small per-turn deltas are under-priced here by 0.75x-of-input.
+CACHE_WRITE_MULT = 1.25
 
 
 def _price_for(model_name: str) -> tuple[float, float] | None:

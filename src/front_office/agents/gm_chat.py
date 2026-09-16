@@ -711,12 +711,13 @@ def chat(
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
     deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
-    turn_text = f"[{_situational(deps)}]\n\n{text}"
+    body = text or ("(image attached)" if images else "")
+    turn_text = f"[{_situational(deps)}]\n\n{body}"
     prompt: Any = turn_text
     if images:
         from pydantic_ai import ImageUrl
 
-        prompt = [turn_text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
+        prompt = [turn_text] + [ImageUrl(url=u) for u in images[:4]]
 
     def run_once(h: list):
         return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
