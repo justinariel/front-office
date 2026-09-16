@@ -79,7 +79,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         row_ids = [r.id for r in rows]
 
     instructions, prompt_hash = load_prompt("gm")
-    model, ms = build_model(ROLE_MODELS["gm"])
+    model, ms = build_model(ROLE_MODELS["gm"], cache_messages="5m")
     agent = Agent(
         model,
         output_type=Note,

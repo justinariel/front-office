@@ -162,6 +162,20 @@ def _channel_context(deps: Deps) -> str:
     return "\n".join(lines)
 
 
+def _situational(deps: Deps) -> str:
+    """Timestamp, channel team, and channel context for one turn.
+
+    Rides in the user prompt, not in instructions: a per-turn instruction rewrites the
+    system prompt every request, which invalidates the cached message history. As prompt
+    text it is written once into history and old copies stay inert (and cached).
+    """
+    now = datetime.now(UTC).astimezone()
+    team = deps.team_slug or "unspecified (ask, or use get_teams)"
+    head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+    context = _channel_context(deps)
+    return f"{head}\n\n{context}" if context else head
+
+
 def _team(session, slug: str | None) -> Team:
     if slug:
         t = session.execute(select(Team).where(Team.slug == slug)).scalar_one_or_none()
@@ -180,7 +194,7 @@ def _team(session, slug: str | None) -> Team:
 def build_gm_agent() -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("gm")
     doctrine = (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
-    model, settings = build_model(ROLE_MODELS["gm"])
+    model, settings = build_model(ROLE_MODELS["gm"], cache_messages="1h")
     agent: Agent[Deps, str] = Agent(
         model,
         deps_type=Deps,
@@ -196,14 +210,6 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         "\n\nDOCTRINE:\n" + doctrine,
         capabilities=[web_search(max_uses=5)],
     )
-
-    @agent.instructions
-    def situational(ctx: RunContext[Deps]) -> str:
-        now = datetime.now(UTC).astimezone()
-        team = ctx.deps.team_slug or "unspecified (ask, or use get_teams)"
-        head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
-        context = _channel_context(ctx.deps)
-        return f"{head}\n\n{context}" if context else head
 
     @agent.tool
     def get_teams(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
@@ -705,11 +711,12 @@ def chat(
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
     deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
-    prompt: Any = text
+    turn_text = f"[{_situational(deps)}]\n\n{text}"
+    prompt: Any = turn_text
     if images:
         from pydantic_ai import ImageUrl
 
-        prompt = [text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
+        prompt = [turn_text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
 
     def run_once(h: list):
         return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)

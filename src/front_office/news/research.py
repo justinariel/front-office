@@ -34,7 +34,7 @@ class Availability(BaseModel):
 
 def _agent() -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("scout")
-    model, settings = build_model(RESEARCH_MODEL)
+    model, settings = build_model(RESEARCH_MODEL, cache_messages="5m")
     agent = Agent(
         model,
         output_type=Availability,

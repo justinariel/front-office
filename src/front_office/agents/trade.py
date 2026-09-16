@@ -137,7 +137,7 @@ def evaluate_trade(
         "owner_notes": notes,
     }
     instructions, prompt_hash = load_prompt("personnel")
-    model, ms = build_model(ROLE_MODELS["personnel"])
+    model, ms = build_model(ROLE_MODELS["personnel"], cache_messages="5m")
     agent = Agent(
         model,
         output_type=TradeVerdict,

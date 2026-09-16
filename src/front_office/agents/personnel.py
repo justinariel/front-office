@@ -44,7 +44,7 @@ class RosterDecision(BaseModel):
 
 def decide_roster_move(team_id: int, context: dict[str, Any]) -> tuple[RosterDecision, int]:
     instructions, prompt_hash = load_prompt("personnel")
-    model, settings = build_model(ROLE_MODELS["personnel"])
+    model, settings = build_model(ROLE_MODELS["personnel"], cache_messages="5m")
     agent = Agent(
         model,
         output_type=RosterDecision,

@@ -44,14 +44,29 @@ ROLE_MODELS: dict[str, str] = {
 }
 
 
-def build_model(spec: str, effort: str | None = None):
+def build_model(spec: str, effort: str | None = None, cache_messages: str | None = None):
+    """Model + settings for a role.
+
+    cache_messages ("5m" | "1h") additionally caches the growing message prefix — set it
+    only for agents that iterate (tool loops, multi-turn chat); on a single-shot agent it
+    is a pure write surcharge with no later read.
+    """
     provider_name, model_name = spec.split(":", 1)
     settings = get_settings()
     if provider_name == "anthropic":
         from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        ms = AnthropicModelSettings(anthropic_thinking={"type": "adaptive"}, max_tokens=16000)
+        ms = AnthropicModelSettings(
+            anthropic_thinking={"type": "adaptive"},
+            max_tokens=16000,
+            # The static prefix (instructions + doctrine + tool schemas) re-bills on every
+            # request without these; a cache read costs a tenth (a fortieth on fable-5-1).
+            anthropic_cache_instructions="5m",
+            anthropic_cache_tool_definitions="5m",
+        )
+        if cache_messages:
+            ms["anthropic_cache"] = cache_messages
         return AnthropicModel(
             model_name, provider=AnthropicProvider(api_key=settings.anthropic_api_key)
         ), ms
