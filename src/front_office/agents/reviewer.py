@@ -11,6 +11,7 @@ from pydantic_ai import Agent
 from front_office.agents.base import (
     ROLE_MODELS,
     build_model,
+    compact_json,
     load_doctrine,
     load_prompt,
     run_recorded,
@@ -32,13 +33,15 @@ class Critique(BaseModel):
     better_option: str | None = None
 
 
-def _agent(output_type, stage_note: str) -> tuple[Agent, Any, str]:
+def _agent(output_type) -> tuple[Agent, Any, str]:
+    # The stage note rides on the prompt, not in the instructions, so both stages share one
+    # byte-stable prefix that the provider's prompt cache can reuse.
     instructions, prompt_hash = load_prompt("reviewer")
     model, settings = build_model(ROLE_MODELS["reviewer"])
     agent = Agent(
         model,
         output_type=output_type,
-        instructions=instructions + "\n\n" + stage_note + "\n\nDOCTRINE:\n" + load_doctrine(),
+        instructions=instructions + "\n\nDOCTRINE:\n" + load_doctrine(),
         capabilities=[web_search(max_uses=2)],
     )
     return agent, settings, prompt_hash
@@ -53,27 +56,25 @@ def review(
     proposal: dict[str, Any],
 ) -> dict[str, Any]:
     """Two stages, two records. Returns a compact verdict for the card plus report ids."""
-    rank_agent, settings, prompt_hash = _agent(Ranking, "This is stage 1: rank the options.")
+    rank_agent, settings, prompt_hash = _agent(Ranking)
     ranking, rank_id = run_recorded(
         "reviewer",
         rank_agent,
-        f"KIND: {kind}\n\nEVIDENCE:\n{json.dumps(evidence, indent=1, default=str)}\n\n"
-        f"OPTIONS:\n{json.dumps(options, indent=1, default=str)}",
+        "STAGE 1: rank the options.\n\n"
+        f"KIND: {kind}\n\nEVIDENCE:\n{compact_json(evidence)}\n\nOPTIONS:\n{compact_json(options)}",
         team_id=team_id,
         stage="review_rank",
         prompt_hash=prompt_hash,
         input_ref={"kind": kind, "options": [o.get("label") for o in options]},
         model_settings=settings,
     )
-    crit_agent, settings, prompt_hash = _agent(
-        Critique, "This is stage 2: critique the staff's proposal."
-    )
+    crit_agent, settings, prompt_hash = _agent(Critique)
     critique, crit_id = run_recorded(
         "reviewer",
         crit_agent,
+        "STAGE 2: critique the staff's proposal.\n\n"
         f"KIND: {kind}\n\nYOUR OWN RANKING (stage 1): {ranking.model_dump()}\n\n"
-        f"STAFF PROPOSAL:\n{json.dumps(proposal, indent=1, default=str)}\n\n"
-        f"EVIDENCE:\n{json.dumps(evidence, indent=1, default=str)}",
+        f"STAFF PROPOSAL:\n{compact_json(proposal)}\n\nEVIDENCE:\n{compact_json(evidence)}",
         team_id=team_id,
         stage="review_critique",
         prompt_hash=prompt_hash,
@@ -98,12 +99,11 @@ def cross_check(
     question: str, answer: str, context: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Free-form second opinion for the GM in chat: is this answer right?"""
-    agent, settings, prompt_hash = _agent(
-        Critique, "This is a chat cross-check: the staff answered the owner; is the answer right?"
-    )
+    agent, settings, prompt_hash = _agent(Critique)
     critique, rid = run_recorded(
         "reviewer",
         agent,
+        "STAGE: chat cross-check - the staff answered the owner; is the answer right?\n\n"
         f"QUESTION:\n{question}\n\nSTAFF ANSWER:\n{answer}\n\n"
         f"CONTEXT:\n{json.dumps(context or {}, default=str)[:6000]}",
         team_id=None,

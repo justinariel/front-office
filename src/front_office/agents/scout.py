@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
-from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.base import (
+    ROLE_MODELS,
+    build_model,
+    compact_json,
+    load_prompt,
+    run_recorded,
+)
 
 
 class Triage(BaseModel):
@@ -28,9 +33,7 @@ def triage(items: list[dict[str, Any]]) -> tuple[TriageBatch, int]:
     instructions, prompt_hash = load_prompt("scout")
     model, settings = build_model(ROLE_MODELS["scout_triage"])
     agent = Agent(model, output_type=TriageBatch, instructions=instructions)
-    prompt = "Triage every item. Return one entry per news_id.\n\nITEMS:\n" + json.dumps(
-        items, indent=1, default=str
-    )
+    prompt = "Triage every item. Return one entry per news_id.\n\nITEMS:\n" + compact_json(items)
     return run_recorded(
         "scout_triage",
         agent,

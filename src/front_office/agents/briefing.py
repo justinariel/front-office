@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -11,7 +10,13 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import func, select
 
-from front_office.agents.base import ROLE_MODELS, build_model, load_prompt, run_recorded
+from front_office.agents.base import (
+    ROLE_MODELS,
+    build_model,
+    compact_json,
+    load_prompt,
+    run_recorded,
+)
 from front_office.analysis.league import landscape
 from front_office.chat.cards import channel_id_for
 from front_office.chat.surface import post_message
@@ -169,7 +174,7 @@ def morning_briefing() -> dict[str, Any]:
     brief, report_id = run_recorded(
         "scout_briefing",
         agent,
-        "TODAY:\n" + json.dumps(ctx, indent=1, default=str),
+        "TODAY:\n" + compact_json(ctx),
         team_id=None,
         stage="briefing",
         prompt_hash=prompt_hash,

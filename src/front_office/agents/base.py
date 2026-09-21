@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -35,11 +36,13 @@ PRICES: dict[str, tuple[float, float]] = {
 
 ROLE_MODELS: dict[str, str] = {
     "gm": "anthropic:claude-opus-5",  # chat stays fast
-    "personnel": "anthropic:claude-fable-5-1",  # highest-judgment, not time-critical
-    "head_coach": "anthropic:claude-fable-5-1",  # lineup cards; the fast card itself is code
+    "personnel": "anthropic:claude-sonnet-5",  # D49: cost over "smartest possible"
+    "head_coach": "anthropic:claude-sonnet-5",  # explains a lineup the optimizer computed
+    "gm_notes": "anthropic:claude-sonnet-5",  # short news notes in the GM's voice
+    "game_update": "anthropic:claude-sonnet-5",  # game-day score blurbs
     "scout_briefing": "anthropic:claude-sonnet-5",
     "scout_triage": "openai:gpt-5.6-luna",
-    "reviewer": "openai:gpt-6-astra",  # second opinion as strong as the first, other family
+    "reviewer": "openai:gpt-5.6-sol",  # second opinion stays another family (D49)
 }
 
 
@@ -50,7 +53,14 @@ def build_model(spec: str, effort: str | None = None):
         from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        ms = AnthropicModelSettings(anthropic_thinking={"type": "adaptive"}, max_tokens=16000)
+        # Cache the static prefix (role prompt + doctrine, tool schemas) for an hour: every
+        # role reuses it across calls, and a chat turn reuses it across tool rounds.
+        ms = AnthropicModelSettings(
+            anthropic_thinking={"type": "adaptive"},
+            max_tokens=16000,
+            anthropic_cache_instructions="1h",
+            anthropic_cache_tool_definitions="1h",
+        )
         return AnthropicModel(
             model_name, provider=AnthropicProvider(api_key=settings.anthropic_api_key)
         ), ms
@@ -80,6 +90,11 @@ def in_fresh_thread(fn, *args, **kwargs):
         return pool.submit(fn, *args, **kwargs).result()
 
 
+def compact_json(value: Any) -> str:
+    """Model-facing JSON: compact separators cut the payload roughly a quarter versus indented."""
+    return json.dumps(value, separators=(",", ":"), default=str)
+
+
 def load_prompt(role: str) -> tuple[str, str]:
     text = (REPO_ROOT / "prompts" / f"{role}.md").read_text()
     return text, hashlib.sha256(text.encode()).hexdigest()
@@ -90,9 +105,24 @@ def load_doctrine() -> str:
     return (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
 
 
-def cost_usd(model_name: str, input_tokens: int, output_tokens: int) -> Decimal:
+def cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> Decimal:
+    """Cache reads bill at 0.1x the input rate and writes at 1.25x (5m) or 2x (1h); usage does
+    not split writes by TTL, so writes are priced at 1.25x — the 1h instruction prefix writes
+    are small next to message-cache writes."""
     pin, pout = PRICES.get(model_name, (0.0, 0.0))
-    return Decimal(str(round((input_tokens * pin + output_tokens * pout) / 1_000_000, 5)))
+    usd = (
+        input_tokens * pin
+        + output_tokens * pout
+        + cache_read_tokens * pin * 0.1
+        + cache_write_tokens * pin * 1.25
+    ) / 1_000_000
+    return Decimal(str(round(usd, 5)))
 
 
 def run_recorded(
@@ -117,7 +147,7 @@ def run_recorded(
     otok = int(getattr(usage, "output_tokens", 0) or 0)
     cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
     cwrite = int(getattr(usage, "cache_write_tokens", 0) or 0)
-    cost = cost_usd(model_name, itok, otok)
+    cost = cost_usd(model_name, itok, otok, cread, cwrite)
     output = result.output
     with session_scope() as session:
         report = AgentReport(

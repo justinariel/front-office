@@ -318,3 +318,30 @@ def test_update_card_logs_the_edit_for_gm_context(clean_db, monkeypatch):
     cards.update_card(777, 1, "gone")
     with session_scope() as s:
         assert len(get_setting(s, "channel_log:777", [])) == 1
+
+
+def test_situation_header_is_stripped_before_history_is_stored():
+    from front_office.agents.gm_chat import _strip_situation
+
+    lead = "<situation>\nNow: Sun Sep 21.\n\nRecent posts here.\n</situation>\n\nAdd Coker"
+    messages = [
+        ModelRequest(parts=[UserPromptPart(lead)]),
+        ModelResponse(parts=[TextPart("done")]),
+        ModelRequest(parts=[UserPromptPart([lead, ImageUrl(url="https://cdn.discordapp.com/x")])]),
+    ]
+    out = _strip_situation(messages)
+    assert out[0].parts[0].content == "Add Coker"
+    assert out[2].parts[0].content[0] == "Add Coker"
+    assert not isinstance(out[2].parts[0].content[1], str)
+
+
+def test_situation_carries_channel_context_and_round_trips(clean_db):
+    from front_office.agents.gm_chat import _situation, _strip_situation
+    from front_office.chat.cards import log_channel_post
+
+    log_channel_post(123, "[card #9] **Decision: Claim X, drop Y**")
+    s = _situation(Deps(owner_id=1, team_slug=None, conversation_key="123"))
+    assert s.startswith("<situation>\n") and s.endswith("\n</situation>")
+    assert "Now:" in s and "Claim X" in s
+    stored = _strip_situation([ModelRequest(parts=[UserPromptPart(s + "\n\nyo")])])
+    assert stored[0].parts[0].content == "yo"
