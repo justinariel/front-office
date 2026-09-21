@@ -199,15 +199,16 @@ The three `ask_*` tools run the specialist agents in-process with their own mode
 
 ### 5.4 Models per role
 
-Prices are per million tokens, input and output, as published on 2026-09-12. Justin's direction is quality first, with spend reported weekly.
+Prices are per million tokens, input and output, as published on 2026-09-12. Direction revised 2026-09-21 (D49): the owner chose cost over ceiling after the first weekly bills; spend stays reported weekly.
 
 | Role | Default model | Settings | Why this one | A/B alternative |
 | --- | --- | --- | --- | --- |
 | Scout triage | `openai:gpt-5.6-luna` ($0.20 / $1.20) | short output, strict schema | Highest-volume call in the system. A classification task with a fixed schema. Luna is one fifth the price of the cheapest Anthropic model and adequate for it | `anthropic:claude-haiku-4-5` ($1 / $5) |
 | Scout briefing | `anthropic:claude-sonnet-5` ($2 / $10) | adaptive thinking, effort medium | Daily prose over structured input | `openai:gpt-5.6-terra` ($2 / $12) |
 | Head Coach | `anthropic:claude-sonnet-5` | adaptive thinking, effort medium; effort low after a fast alert | Reasoning over an optimizer result with a small news overlay | `openai:gpt-5.6-terra` |
-| Personnel Director | `anthropic:claude-opus-5` ($5 / $25) | adaptive thinking, effort xhigh on waiver night, high otherwise | The highest-judgment task: bids, drops, and roster construction under uncertainty. Not time-critical on Tuesday night | `openai:gpt-5.6-sol` ($4 / $20 through Nov 21, 2026) |
-| GM proposal and conversation | `anthropic:claude-opus-5` | adaptive thinking, effort high; cache on role instructions and tool definitions | Consolidation, prose, and multi-turn tool use in threads | `openai:gpt-5.6-sol` |
+| Personnel Director | `anthropic:claude-sonnet-5` | adaptive thinking | The highest-judgment task, priced by the owner's D49 call: cost over ceiling. Promote back to Opus 5 if Tuesday reviews show waiver decisions getting worse | `anthropic:claude-opus-5` ($5 / $25) |
+| GM proposal and conversation | `anthropic:claude-opus-5` ($5 / $25) | adaptive thinking, effort high; cache on role instructions and tool definitions | Consolidation, prose, and multi-turn tool use in threads | `openai:gpt-5.6-sol` ($4 / $20 through Nov 21, 2026) |
+| GM notes and game-day updates | `anthropic:claude-sonnet-5` | adaptive thinking | Short informational blurbs over data the code already computed (roles `gm_notes`, `game_update`) | `openai:gpt-5.6-terra` |
 | Reviewer, both stages | `openai:gpt-5.6-sol` | reasoning on, strict schema | A different model family from GM and Personnel. This is diversity, not a guarantee; whether it catches errors is measured in section 10 | `anthropic:claude-opus-5` if GM ever moves to Sol |
 | Not used | `claude-fable-5-1`, `gpt-6-astra` ($10 / $50) | | Top-tier reasoning with long turn times. Promote Personnel to one of them if the eval shows a lift on waiver decisions | |
 
@@ -473,6 +474,8 @@ Each entry: what we decided, what else we considered, why, and when to revisit. 
 **D42. Playbooks are decided by the staff, not approved by the owner.** On 2026-09-12 the owner answered the first playbook card with "If you think so, do the assessment and answer." Playbook sections are the GM's call, revised with evidence; the owner's decisions are moves only. Cards exist for moves. Supersedes the approval step in D40.
 
 **D43. One card, one decision; all Discord posting through the bot API.** The owner's first two corrections: cards were too long, then bundled several decisions. Every card asks one yes-or-no. Webhook posts from Render hit Discord's edge rate limit (Cloudflare 429), so every post, thread, and delete goes through the bot's authenticated API; webhooks remain only as a local fallback.
+
+**D49. Cost pass (2026-09-21).** The owner reversed D23's "smartest possible" after the first weekly bills. Tradeoffs, chosen by the owner: Personnel Director and Head Coach move from Fable 5.1 to Sonnet 5, GM news notes and game-day updates (new roles `gm_notes`, `game_update`) from Opus 5 to Sonnet 5, and the Reviewer from GPT-6 Astra back to GPT-5.6 Sol, still a second family, both stages kept. GM chat stays on Opus 5. Free wins shipped with it: prompt caching on every Anthropic call (role instructions and tool definitions at a 1-hour TTL, chat message history at 5 minutes), the chat's per-turn situation header moved from the instructions into the owner's message and stripped before history is stored so the cached prefix stays byte-stable, compact JSON in every model-facing payload, and the Reviewer's stage note moved into the prompt so both stages share one cacheable prefix. Cost accounting now prices cache reads (0.1x input rate) and writes (1.25x). Revisit upward if two Tuesday reviews show the waiver calls got worse.
 
 **D48. FantasyPros player news joins the ingest; X deferred (2026-09-13).** FantasyPros republishes beat-writer reports within minutes with a "Fantasy Impact" line, free and parseable, so it is polled with the ESPN feeds (hourly, every 15 minutes on Sunday afternoons). Items name players in text, not ids; names resolve to ESPN ids when unique across active Sleeper players, league rosters, and the top 300 of the pool, and unresolved items still reach the Scout under scope `nfl` with the player named in the body. X's API (about $200 a month for read access with a tight cap) is deferred until two Tuesday reviews show news we saw late; NBC's page loads by script and Reddit blocks unauthenticated reads, so neither was used.
 

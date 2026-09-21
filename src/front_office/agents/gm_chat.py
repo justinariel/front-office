@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -120,6 +121,41 @@ def _latest_snapshot(session, team: Team) -> LeagueSnapshot:
     ).scalar_one()
 
 
+_SITUATION_RE = re.compile(r"^<situation>\n.*?\n</situation>\n\n", re.S)
+
+
+def _situation(deps: Deps) -> str:
+    """The per-turn header: time, team, recent posts and cards.
+
+    This rides on the owner's message rather than in the instructions so the instructions
+    stay byte-stable and cacheable; it is stripped again before history is persisted.
+    """
+    now = datetime.now(UTC).astimezone()
+    team = deps.team_slug or "unspecified (ask, or use get_teams)"
+    head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+    context = _channel_context(deps)
+    body = f"{head}\n\n{context}" if context else head
+    return f"<situation>\n{body}\n</situation>"
+
+
+def _strip_situation(messages: list) -> list:
+    """Drop the situation headers before persisting history: each turn gets a fresh one, and
+    stale copies would bloat every later request with outdated context."""
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if not isinstance(part, UserPromptPart):
+                continue
+            if isinstance(part.content, str):
+                part.content = _SITUATION_RE.sub("", part.content)
+            else:
+                part.content = [
+                    _SITUATION_RE.sub("", c) if isinstance(c, str) else c for c in part.content
+                ]
+    return messages
+
+
 def _channel_context(deps: Deps) -> str:
     """Recent front-office posts and cards, so the owner's replies to them resolve.
 
@@ -191,18 +227,13 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         "Reviewer prefers a different move, post the owner's card anyway with the dissent and its "
         "cost on it — one tap decides it; never make the owner restate a move he already named. "
         "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
-        "('never drop X', 'go live'), apply it with the tool and confirm in one line."
+        "('never drop X', 'go live'), apply it with the tool and confirm in one line. "
+        "Each owner message opens with a <situation> header from the harness: the current time, "
+        "this channel's team, recent front-office posts, and recent cards. It is context, not "
+        "the owner's words."
         "\n\nDOCTRINE:\n" + doctrine,
         capabilities=[web_search(max_uses=5)],
     )
-
-    @agent.instructions
-    def situational(ctx: RunContext[Deps]) -> str:
-        now = datetime.now(UTC).astimezone()
-        team = ctx.deps.team_slug or "unspecified (ask, or use get_teams)"
-        head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
-        context = _channel_context(ctx.deps)
-        return f"{head}\n\n{context}" if context else head
 
     @agent.tool
     def get_teams(ctx: RunContext[Deps]) -> list[dict[str, Any]]:
@@ -675,6 +706,9 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
 
         return {"status": owner_command("!status")}
 
+    # Chat resends its whole history on every turn and on every tool round within a turn;
+    # a breakpoint on the last message reprices all of it to 0.1x on the next request.
+    settings = {**settings, "anthropic_cache_messages": True}
     return agent, settings, prompt_hash
 
 
@@ -704,11 +738,12 @@ def chat(
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
     deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
-    prompt: Any = text
+    lead = _situation(deps) + "\n\n" + (text or "(image attached)")
+    prompt: Any = lead
     if images:
         from pydantic_ai import ImageUrl
 
-        prompt = [text or "(image attached)"] + [ImageUrl(url=u) for u in images[:4]]
+        prompt = [lead] + [ImageUrl(url=u) for u in images[:4]]
 
     def run_once(h: list):
         return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
@@ -723,8 +758,10 @@ def chat(
         int(getattr(usage, "input_tokens", 0) or 0),
         int(getattr(usage, "output_tokens", 0) or 0),
     )
-    cost = cost_usd(model_name, itok, otok)
-    messages = _strip_media(_trim_history(result.all_messages()))
+    cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
+    cwrite = int(getattr(usage, "cache_write_tokens", 0) or 0)
+    cost = cost_usd(model_name, itok, otok, cread, cwrite)
+    messages = _strip_situation(_strip_media(_trim_history(result.all_messages())))
     with session_scope() as s:
         conv = s.get(Conversation, key) or Conversation(key=key, team_slug=team_slug, messages=[])
         conv.messages = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
@@ -739,7 +776,12 @@ def chat(
             prompt_hash=prompt_hash,
             input_ref={"conversation": key},
             output={"reply": result.output[:4000]},
-            usage={"input_tokens": itok, "output_tokens": otok},
+            usage={
+                "input_tokens": itok,
+                "output_tokens": otok,
+                "cache_read": cread,
+                "cache_write": cwrite,
+            },
             cost_usd=cost,
         )
         s.add(report)
@@ -751,6 +793,8 @@ def chat(
                 model=model_name,
                 input_tokens=itok,
                 output_tokens=otok,
+                cache_read_tokens=cread,
+                cache_write_tokens=cwrite,
                 cost_usd=cost,
             )
         )

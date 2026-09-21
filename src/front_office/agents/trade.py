@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -13,6 +12,7 @@ from front_office.agents.base import (
     REPO_ROOT,
     ROLE_MODELS,
     build_model,
+    compact_json,
     load_prompt,
     run_recorded,
     web_search,
@@ -147,7 +147,7 @@ def evaluate_trade(
     verdict, report_id = run_recorded(
         "personnel",
         agent,
-        "TRADE:\n" + json.dumps(ctx, indent=1, default=str),
+        "TRADE:\n" + compact_json(ctx),
         team_id=team_id,
         stage="trade",
         prompt_hash=prompt_hash,
