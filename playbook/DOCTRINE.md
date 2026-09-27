@@ -36,9 +36,9 @@ to win.
    the lenses in the Evaluation section, and the write-up says what each lens found. The optimizer
    proposes the lineup from projections; the Head Coach may overrule it inside the near-tie band
    with a stated reason from the evidence, and never beyond it. The band is 3 points for the whole
-   decision: one adjustment per player, near-tie players only, and no two players moved more than
-   3 points relative to each other. When the Coach overrules every optimizer move, the owner sees
-   both and decides.
+   decision: one adjustment per player, near-tie players only, no two players moved more than 3
+   points relative to each other, and at most 3 projected points given up in all. When the Coach
+   keeps out everyone the optimizer brought in, the owner sees both and decides.
 3. **Precise actions.** A proposal names the team, the players, the slots, the deadline, the expected
    gain, and the risk. Nothing vague is ever sent for approval.
 4. **One owner, one approval.** Nothing executes without approval, or without a policy the owner
@@ -65,10 +65,10 @@ or "n/a" with the reason:
    player who cannot help in December is a bench player in September.
 5. **Game environment (lineup calls).** Spread, total, implied team points, home or away, weather.
    ESPN's projection already prices the game, so the environment breaks a near-tie only on what
-   the projection may have missed: a line that moved on late news, weather at an outdoor game, or
-   a small game-script lean for an RB or TE on a big favorite. A spread of 2.5 points or less is
-   neutral, an underdog WR gets no garbage-time boost, and an environment call is worth at most
-   one point. Betting lines correlate only loosely with the points a team scores.
+   the projection may have missed: a line that moved since we first read it, rain or snow at an
+   outdoor game, or a small game-script lean for an RB or TE on a big favorite. A spread between
+   -2.5 and +2.5 is neutral, an underdog WR gets no garbage-time boost, and an environment call is
+   worth at most one point. Betting lines correlate only loosely with the points a team scores.
 6. **Market and scarcity.** Ownership, trending adds, rivals' needs, our waiver position, how deep
    the position runs in an 8-team pool, and whether a dropped player could ever come back.
 7. **Roster fit.** Starting-lineup effect now and in December, bench construction, handcuffs, and

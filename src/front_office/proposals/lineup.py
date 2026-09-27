@@ -30,7 +30,7 @@ from front_office.optimizer.judgment import (
 )
 from front_office.optimizer.lineup import describe_moves, optimize
 from front_office.projections.ingest import BENCH, IR, roster_players, store_projections
-from front_office.proposals.service import create_or_supersede
+from front_office.proposals.service import create_or_supersede, open_proposal
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
@@ -209,9 +209,26 @@ def propose_lineup(
     context["expires_pt"] = _fmt_pt(expires_at, settings.timezone)
     final_moves = describe_moves(final.moves, players)
 
-    # On a veto the coach's confidence is in holding, not in the card's move.
+    def swap_text(res) -> str:
+        ins = [names[m.player_id].name for m in res.moves if m.from_slot in (BENCH, IR)]
+        outs = [names[m.player_id].name for m in res.moves if m.to_slot in (BENCH, IR)]
+        if ins and outs:
+            return f"Start {', '.join(ins)} over {', '.join(outs)}"
+        return "; ".join(describe_moves(res.moves, players))
+
+    # The coach wrote his headline, bullets and confidence for the lineup after all of his
+    # adjustments. If any was rejected, that text describes a lineup the card does not propose.
+    coach_text = not rejected and not vetoed
+    if rejected and not vetoed:
+        explanation.headline = f"{swap_text(final)} (+{gain})"
+        explanation.bullets = [
+            f"Projected {pure.current_projected} → {card_total} on ESPN numbers.",
+            f"The Coach's call did not stand: {rejected[0]}",
+        ]
+
+    # On a veto the coach's confidence is in his own lineup, not in the card's move.
     confidence: dict[str, Any] = {
-        "staff": None if vetoed else explanation.confidence,
+        "staff": explanation.confidence if coach_text else None,
         "coach_hold": explanation.confidence if vetoed else None,
         "projection_odds": lineup_odds(gain, len(final.moves)),
     }
@@ -255,19 +272,38 @@ def propose_lineup(
                         for p in players
                         if p.slot not in (20, 21)
                     ],
-                    "proposed_lineup": [
+                    # On a veto the card carries the optimizer's lineup while the staff's
+                    # proposal is the coach's; label both so concur/dissent cannot be misread.
+                    ("optimizer_lineup" if vetoed else "proposed_lineup"): [
                         {
                             "slot": SLOT_LABELS.get(a.slot, a.slot),
                             "name": a.player.name if a.player else None,
                         }
                         for a in final.assignments
                     ],
+                    **(
+                        {
+                            "staff_lineup": [
+                                {
+                                    "slot": SLOT_LABELS.get(a.slot, a.slot),
+                                    "name": a.player.name if a.player else None,
+                                }
+                                for a in staff.assignments
+                            ]
+                        }
+                        if vetoed
+                        else {}
+                    ),
                     "gain_on_espn_numbers": gain,
                     "flags": pure.flags,
                 },
                 options=options,
                 proposal={
-                    "headline": "Hold: keep the current lineup over the optimizer's move"
+                    "headline": (
+                        "The Head Coach's lineup (staff_lineup) over the optimizer's move"
+                        if staff.moves
+                        else "Hold: keep the current lineup over the optimizer's move"
+                    )
                     if vetoed
                     else explanation.headline,
                     "bullets": explanation.bullets,
@@ -284,17 +320,13 @@ def propose_lineup(
 
     so = confidence.get("second_opinion") or {}
     if vetoed:
-        # The coach overruled every optimizer move. The owner decides: the card carries the
-        # optimizer's move, and leaving it alone keeps the coach's call.
+        # The coach kept out everyone the optimizer brought in. The owner decides: the card
+        # carries the optimizer's move, and leaving it alone keeps the current lineup.
         c = coach_calls[0]
-        ins = [names[m.player_id].name for m in final.moves if m.from_slot in (BENCH, IR)]
-        outs = [names[m.player_id].name for m in final.moves if m.to_slot in (BENCH, IR)]
-        swap = (
-            f"Start {', '.join(ins)} over {', '.join(outs)}"
-            if ins and outs
-            else "; ".join(final_moves)
-        )
-        card_lines = [f"**Decision: {swap} (+{gain} projected)? The Head Coach says hold.**"]
+        stance = "disagrees" if staff.moves else "says hold"
+        card_lines = [
+            f"**Decision: {swap_text(final)} (+{gain} projected)? The Head Coach {stance}.**"
+        ]
         card_lines.append(f"• Coach: {c['player']} {c['delta']:+.1f}: {c['reason']}")
         card_lines.append(
             "• Approve to make the optimizer's move; leave the card alone to keep your lineup."
@@ -330,9 +362,12 @@ def propose_lineup(
         detail_lines += ["", "Coach judgment inside the near-tie band:"]
         detail_lines += [f"- {c['player']} {c['delta']:+.1f}: {c['reason']}" for c in coach_calls]
         if vetoed:
+            coach_moves = "; ".join(describe_moves(staff.moves, players))
             detail_lines += [
                 "",
-                f"The Coach's lineup keeps everyone where they are ({coach_total} projected).",
+                f"The Coach's lineup ({coach_total} projected): {coach_moves}"
+                if staff.moves
+                else f"The Coach's lineup keeps everyone where they are ({coach_total} projected).",
                 "",
                 "Coach's read:",
             ]
@@ -350,6 +385,8 @@ def propose_lineup(
     detail = "\n".join(detail_lines)
 
     with session_scope() as session:
+        existing = open_proposal(session, team_id, "lineup")
+        was_veto = bool(existing) and (existing.confidence or {}).get("coach_hold") is not None
         proposal, outcome = create_or_supersede(
             session,
             team_id=team_id,
@@ -371,42 +408,45 @@ def propose_lineup(
             report_id=report_id,
             confidence=confidence,
             origin="fast_path" if fast else "agent",
+            force=existing is not None and was_veto != vetoed,
         )
         if outcome == "unchanged" and proposal.discord_message_id:
             return {"moves": len(final.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
-        session.add(
-            DecisionRecord(
-                team_id=team_id,
-                proposal_id=proposal.id,
-                snapshot_id=snapshot_id,
-                projection_ids=projection_ids,
-                news_ids=[],
-                feasible_set=near,
-                staff_choice={
-                    "starters": starters(staff),
-                    "coach_adjustments": coach_calls,
-                    "coach_veto": vetoed,
-                },
-                unchanged_choice={
-                    "lineup": {p.player_id: p.slot for p in players if p.slot not in (20, 21)}
-                },
-                optimizer_choice={"starters": starters(pure)},
-                expected_points={
-                    "staff": coach_total,
-                    "unchanged": pure.current_projected,
-                    "optimizer": pure.total_projected,
-                    "card": card_total,
-                },
-                inputs={
-                    "judgment_pool": context["judgment_pool"],
-                    "game_lines_as_of": intel.env_as_of if intel else None,
-                    "game_lines_stale": intel.env_stale if intel else None,
-                    "research_overrides": research_overrides,
-                    "coach_rejected": rejected,
-                    "fast": fast,
-                },
+        # Re-posting an unchanged card (its first post failed) keeps its one record.
+        if outcome != "unchanged":
+            session.add(
+                DecisionRecord(
+                    team_id=team_id,
+                    proposal_id=proposal.id,
+                    snapshot_id=snapshot_id,
+                    projection_ids=projection_ids,
+                    news_ids=[],
+                    feasible_set=near,
+                    staff_choice={
+                        "starters": starters(staff),
+                        "coach_adjustments": coach_calls,
+                        "coach_veto": vetoed,
+                    },
+                    unchanged_choice={
+                        "lineup": {p.player_id: p.slot for p in players if p.slot not in (20, 21)}
+                    },
+                    optimizer_choice={"starters": starters(pure)},
+                    expected_points={
+                        "staff": coach_total,
+                        "unchanged": pure.current_projected,
+                        "optimizer": pure.total_projected,
+                        "card": card_total,
+                    },
+                    inputs={
+                        "judgment_pool": context["judgment_pool"],
+                        "game_lines_as_of": intel.env_as_of if intel else None,
+                        "game_lines_stale": intel.env_stale if intel else None,
+                        "research_overrides": research_overrides,
+                        "coach_rejected": rejected,
+                        "fast": fast,
+                    },
+                )
             )
-        )
         proposal_id, version = proposal.id, proposal.version
         old_msg = None
         if outcome == "superseded" and proposal.supersedes_id:

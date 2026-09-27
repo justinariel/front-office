@@ -195,3 +195,26 @@ def test_terms_hash_mismatch_refused(db, team):
         message_id=1,
     )
     assert out.status == "mismatch" and db.query(Execution).count() == 0
+
+
+def test_force_supersedes_a_card_with_the_same_moves(db, team):
+    # The same moves can come back with a different recommendation (the coach backing them
+    # after dissenting); the owner must see the new card, not the stale one.
+    first, _ = _create(db, team)
+    same, outcome = _create(db, team)
+    assert outcome == "unchanged" and same.id == first.id
+    p, outcome = create_or_supersede(
+        db,
+        team_id=team.id,
+        kind="lineup",
+        scoring_period=1,
+        items=_items(),
+        reasoning="**Decision: x, now with the coach**",
+        expected_gain=5.0,
+        sources=[{"source": "espn_snapshot", "snapshot_id": 1, "scoring_period": 1}],
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        report_id=None,
+        force=True,
+    )
+    assert outcome == "superseded" and p.id != first.id and p.version == first.version + 1
+    assert p.supersedes_id == first.id and db.get(Proposal, first.id).status == "superseded"

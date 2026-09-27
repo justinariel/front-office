@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, func, select
+from sqlalchemy.orm import aliased
 
 from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import (
+    Approval,
     DecisionRecord,
     EspnAccount,
     Execution,
@@ -76,7 +78,7 @@ def record_starters(record: DecisionRecord, proposal: Proposal) -> tuple[set[int
 
 
 def _signed(x: float) -> str:
-    return f"{'+' if x >= 0 else ''}{round(x, 1)}"
+    return f"{round(x, 1) + 0.0:+.1f}"  # + 0.0 turns -0.0 into 0.0
 
 
 def hindsight_optimal(
@@ -103,18 +105,36 @@ def grade_week(session: Any, team_id: int, week: int, actual: dict[int, float]) 
     """Grade the week's lineup decision records against actual points and store one Outcome
     per record (re-running a week updates it). Staff is compared with the unchanged lineup, and
     wherever the Head Coach adjusted, with the optimizer's lineup."""
-    # Decision quality from frozen records for cards made during that week. A superseded
-    # card was replaced by a newer version of the same decision; grading both counts it twice.
+    # Decision quality from frozen records for cards made during that week: one decision per
+    # card, graded from its newest record. A card replaced by a newer version the same week is
+    # the same decision; grading both counts it twice. A card superseded by the next week's
+    # card was still this week's decision.
+    newer = aliased(Proposal)
+    replaced_same_week = exists().where(
+        newer.supersedes_id == Proposal.id, newer.scoring_period == Proposal.scoring_period
+    )
+    newest = (
+        select(func.max(DecisionRecord.id))
+        .where(DecisionRecord.team_id == team_id)
+        .group_by(DecisionRecord.proposal_id)
+    )
     rows = session.execute(
         select(DecisionRecord, Proposal)
         .join(Proposal, Proposal.id == DecisionRecord.proposal_id)
         .where(
             DecisionRecord.team_id == team_id,
+            DecisionRecord.id.in_(newest),
             Proposal.scoring_period == week,
             Proposal.kind == "lineup",
-            Proposal.status != "superseded",
+            ~replaced_same_week,
         )
     ).all()
+    decisions = {
+        a.proposal_id: a.decision
+        for a in session.execute(
+            select(Approval).where(Approval.proposal_id.in_([p.id for _, p in rows]))
+        ).scalars()
+    }
     records = [r for r, _ in rows]
     expected_delta = sum(
         float(r.expected_points.get("staff", 0)) - float(r.expected_points.get("unchanged", 0))
@@ -147,20 +167,20 @@ def grade_week(session: Any, team_id: int, week: int, actual: dict[int, float]) 
             .scalars()
             .all()
         )
+        # The owner's decision, not the card's status: an approved card moves on to executed,
+        # shadow or stale before Tuesday. None when the owner never decided.
+        decision = decisions.get(prop.id)
+        accepted = None if decision is None else decision == "approve"
         for out in existing:
             out.realized_points = realized
-            out.accepted = prop.status == "approved"
+            out.accepted = accepted
         if not existing:
             session.add(
-                Outcome(
-                    decision_record_id=r.id,
-                    realized_points=realized,
-                    accepted=prop.status == "approved",
-                )
+                Outcome(decision_record_id=r.id, realized_points=realized, accepted=accepted)
             )
     session.flush()
-    # Season to date: every graded coach call for this team, this week included.
-    graded: dict[int, float] = {}
+    # Season to date: every graded coach call for this team, this week included, one per card.
+    graded: dict[int, tuple[int, float]] = {}
     for rec, out in session.execute(
         select(DecisionRecord, Outcome)
         .join(Outcome, Outcome.decision_record_id == DecisionRecord.id)
@@ -168,8 +188,10 @@ def grade_week(session: Any, team_id: int, week: int, actual: dict[int, float]) 
     ).all():
         pts = out.realized_points or {}
         if (rec.staff_choice or {}).get("coach_adjustments") and "optimizer" in pts:
-            graded[rec.id] = float(pts["staff"]) - float(pts["optimizer"])
-    season_coach, season_calls = sum(graded.values()), len(graded)
+            if rec.id >= graded.get(rec.proposal_id, (0, 0.0))[0]:
+                graded[rec.proposal_id] = (rec.id, float(pts["staff"]) - float(pts["optimizer"]))
+    season_coach = sum(v for _, v in graded.values())
+    season_calls = len(graded)
     return {
         "records": len(records),
         "expected_delta": expected_delta,

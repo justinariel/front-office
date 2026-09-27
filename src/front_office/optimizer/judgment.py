@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Any
 
 from front_office.espn.snapshot import SLOT_LABELS
 from front_office.optimizer.lineup import OptimizerResult, optimize
 from front_office.projections.ingest import BENCH, IR, RosterPlayer
 
-NEAR_TIE = 3.0  # points: the most judgment may move any two players relative to each other
+NEAR_TIE = 3.0  # points: judgment's budget per decision, in relative moves and projected cost
 
 
 def near_tie_options(
@@ -130,8 +131,8 @@ class CoachOutcome:
     card: OptimizerResult  # the lineup a card should propose
     calls: list[dict[str, Any]]  # applied adjustments, empty when none changed a slot
     rejected: list[str]
-    vetoed: bool  # the calls undo every optimizer move: the card proposes the optimizer's
-    # lineup with the coach's dissent, and leaving it alone keeps the coach's call
+    vetoed: bool  # the calls keep out every player the optimizer brought in: the card
+    # proposes the optimizer's lineup with the coach's dissent; leaving it alone keeps yours
 
 
 def judge(
@@ -142,15 +143,35 @@ def judge(
     near: list[dict[str, Any]],
     margin: float = NEAR_TIE,
 ) -> CoachOutcome:
+    """Apply the coach's adjustments and decide what the card proposes.
+
+    Besides the per-adjustment rules in apply_adjustments, the calls together may give up at
+    most `margin` projected points against the optimizer: three separate -3 fades each flip a
+    near-tie, but together they would spend 9 points of ESPN's projection. Calls are dropped
+    from the end until the lineup fits.
+    """
     adjusted, calls, rejected = apply_adjustments(
         players, adjustments, margin, allowed=near_tie_pool(near)
     )
-    if not calls:
-        return CoachOutcome(pure, pure, [], rejected, False)
-    judged = optimize(adjusted, slot_counts)
-    if starter_ids(judged) == starter_ids(pure):
-        return CoachOutcome(pure, pure, [], rejected, False)  # changed nobody's slot
-    if pure.moves and not judged.moves:
+    original = {p.player_id: p.projection for p in players}
+    judged = pure
+    while calls:
+        judged = optimize(adjusted, slot_counts)
+        cost = round(espn_total(pure, original) - espn_total(judged, original), 2)
+        if cost <= margin:
+            break
+        dropped = calls.pop()
+        rejected.append(
+            f"{dropped['player']}: dropped; together the calls gave up {cost:.1f} projected "
+            f"points, beyond the ±{margin:.0f} band"
+        )
+        kept = [SimpleNamespace(**c) for c in calls]
+        adjusted, calls, _ = apply_adjustments(players, kept, margin, allowed=near_tie_pool(near))
+    if not calls or starter_ids(judged) == starter_ids(pure):
+        return CoachOutcome(pure, pure, [], rejected, False)  # nothing changed a slot
+    current = {p.player_id for p in players if p.slot not in (BENCH, IR)}
+    brought_in = starter_ids(pure) - current
+    if brought_in and not brought_in & starter_ids(judged):
         return CoachOutcome(judged, pure, calls, rejected, True)
     return CoachOutcome(judged, judged, calls, rejected, False)
 

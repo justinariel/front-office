@@ -93,12 +93,25 @@ def graded_team(db):
     return team, snap
 
 
-def _record(db, team, snap, *, status="open", items=None, staff=None, optimizer=None, **extra):
-    prop = Proposal(
+def _record(
+    db,
+    team,
+    snap,
+    *,
+    status="open",
+    items=None,
+    staff=None,
+    optimizer=None,
+    period=3,
+    supersedes=None,
+    proposal=None,
+    **extra,
+):
+    prop = proposal or Proposal(
         proposal_key=f"k{next(_KEYS)}",
         team_id=team.id,
         kind="lineup",
-        scoring_period=3,
+        scoring_period=period,
         version=1,
         status=status,
         items=items or [],
@@ -107,6 +120,7 @@ def _record(db, team, snap, *, status="open", items=None, staff=None, optimizer=
         sources=[],
         expires_at=datetime.now(UTC) + timedelta(hours=1),
         terms_hash="h",
+        supersedes_id=supersedes.proposal_id if supersedes else None,
     )
     db.add(prop)
     db.flush()
@@ -136,13 +150,57 @@ def test_grading_counts_both_rbs_and_both_wrs(db, graded_team):
     assert out["coach_graded"] == 0
 
 
-def test_superseded_versions_are_not_graded_twice(db, graded_team):
+STAFF = {"starters": {str(p): "X" for p in (QB, RB1, RB2, WR1, SUB)}, "coach_adjustments": []}
+
+
+def test_a_version_replaced_the_same_week_is_not_graded_twice(db, graded_team):
     team, snap = graded_team
-    staff = {"starters": {str(p): "X" for p in (QB, RB1, RB2, WR1, SUB)}, "coach_adjustments": []}
-    _record(db, team, snap, status="superseded", staff=staff)
-    _record(db, team, snap, status="approved", staff=staff)
+    old = _record(db, team, snap, status="superseded", staff=STAFF)
+    _record(db, team, snap, status="approved", staff=STAFF, supersedes=old)
     out = grade_week(db, team.id, 3, ACTUAL)
     assert out["records"] == 1 and out["expected_delta"] == pytest.approx(2.0)
+
+
+def test_a_card_replaced_by_next_weeks_card_is_still_this_weeks_decision(db, graded_team):
+    # open_proposal is not scoped by week, so week 4's first card marks a week-3 card that
+    # was left alone (a veto card, say) 'superseded'. It was still week 3's decision.
+    team, snap = graded_team
+    week3 = _record(db, team, snap, status="superseded", staff=STAFF)
+    _record(db, team, snap, staff=STAFF, period=4, supersedes=week3)
+    out = grade_week(db, team.id, 3, ACTUAL)
+    assert out["records"] == 1 and out["realized_delta"] == pytest.approx(6.0)
+
+
+def test_one_card_with_several_records_is_graded_once_from_the_newest(db, graded_team):
+    team, snap = graded_team
+    first = _record(db, team, snap, staff=STAFF, expected={"staff": 70.0, "unchanged": 58.0})
+    prop = db.get(Proposal, first.proposal_id)
+    _record(db, team, snap, staff=STAFF, proposal=prop)
+    out = grade_week(db, team.id, 3, ACTUAL)
+    assert out["records"] == 1 and out["expected_delta"] == pytest.approx(2.0), "the newest"
+
+
+def test_accepted_is_the_owners_decision_not_the_cards_status(db, graded_team):
+    from front_office.db.models import Approval
+
+    team, snap = graded_team
+    executed = _record(db, team, snap, status="executed", staff=STAFF)
+    rejected = _record(db, team, snap, status="rejected", staff=STAFF)
+    ignored = _record(db, team, snap, status="open", staff=STAFF)
+    for rec, decision in ((executed, "approve"), (rejected, "reject")):
+        db.add(
+            Approval(
+                proposal_id=rec.proposal_id,
+                version=1,
+                terms_hash="h",
+                approver_discord_id=1,
+                decision=decision,
+            )
+        )
+    db.flush()
+    grade_week(db, team.id, 3, ACTUAL)
+    accepted = {o.decision_record_id: o.accepted for o in db.query(Outcome).all()}
+    assert accepted == {executed.id: True, rejected.id: False, ignored.id: None}
 
 
 def test_legacy_slot_keyed_records_are_rebuilt_from_the_card_moves(db, graded_team):

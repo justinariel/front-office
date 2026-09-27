@@ -261,6 +261,22 @@ def parse_scoreboard(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return env
 
 
+def carry_first_seen(
+    new: dict[str, dict[str, Any]], previous: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Keep the first spread and total we saw for each team this week beside the current ones,
+    so a line move is visible. Each refresh otherwise overwrites the last."""
+    for abbr, game in new.items():
+        before = previous.get(abbr) or {}
+        game["spread_first_seen"] = before.get("spread_first_seen", before.get("spread"))
+        game["total_first_seen"] = before.get("total_first_seen", before.get("over_under"))
+        if game["spread_first_seen"] is None:
+            game["spread_first_seen"] = game.get("spread")
+        if game["total_first_seen"] is None:
+            game["total_first_seen"] = game.get("over_under")
+    return new
+
+
 def fetch_game_environment(
     season: int, week: int, http: httpx.Client | None = None
 ) -> dict[str, dict[str, Any]]:
@@ -316,13 +332,16 @@ class Intel:
         from sqlalchemy import select
 
         from front_office.db.models import SleeperPlayer
+        from front_office.db.session import get_setting
 
         schedule = cached(session, f"pro_schedule:{season}", 24, lambda: fetch_pro_schedule(season))
+        env_key = f"game_env:{season}:{period}"
+        previous = (get_setting(session, env_key) or {}).get("value") or {}
         env, env_as_of, env_stale = cached_entry(
             session,
-            f"game_env:{season}:{period}",
+            env_key,
             env_hours,
-            lambda: fetch_game_environment(season, period),
+            lambda: carry_first_seen(fetch_game_environment(season, period), previous),
         )
         players: dict[int, dict[str, Any]] = {}
         by_name: dict[str, list[dict[str, Any]]] = {}

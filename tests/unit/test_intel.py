@@ -270,3 +270,17 @@ def test_profile_carries_the_line_age_and_stale_flag():
     stale = Intel(season=2026, period=4, env=env, env_as_of="x", env_stale=True)
     assert stale.profile(player)["this_game"]["stale"] is True
     assert Intel(season=2026, period=4).profile(player)["this_game"] is None
+
+
+def test_first_seen_line_survives_refreshes_so_a_move_is_visible():
+    from front_office.analysis.intel import carry_first_seen
+
+    week_open = carry_first_seen({"KC": {"spread": -3.0, "over_under": 47.5}}, {})
+    assert week_open["KC"]["spread_first_seen"] == -3.0
+    assert week_open["KC"]["total_first_seen"] == 47.5
+    later = carry_first_seen({"KC": {"spread": -6.5, "over_under": 44.0}}, week_open)
+    assert later["KC"]["spread"] == -6.5 and later["KC"]["spread_first_seen"] == -3.0
+    assert later["KC"]["total_first_seen"] == 47.5
+    # A team whose first read had no line picks one up once the line appears.
+    late = carry_first_seen({"NE": {"spread": 2.0, "over_under": 41.0}}, {"NE": {"spread": None}})
+    assert late["NE"]["spread_first_seen"] == 2.0

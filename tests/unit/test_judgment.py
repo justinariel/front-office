@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from front_office.optimizer.judgment import (
     apply_adjustments,
     espn_total,
@@ -147,3 +149,59 @@ def test_starters_are_keyed_by_player_so_repeated_slots_keep_everyone():
     rbs = [_p(1, "A", 2, 10.0), _p(2, "B", 2, 9.0), _p(3, "C", BENCH, 8.0)]
     res = optimize(rbs, {"2": 2, "20": 1})
     assert starters(res) == {"1": "RB", "2": "RB"}
+
+
+def test_calls_together_may_not_give_up_more_than_the_band():
+    # Three starters at 15.0, each with a bench alternative at 12.1: three -3 fades each flip a
+    # near-tie inside the pairwise rule, but together they would give up 8.7 projected points.
+    def pos(pid, name, slot, proj, s):
+        return _p(pid, name, slot, proj, eligible=(s, BENCH))
+
+    players = [
+        pos(1, "R1", 2, 15.0, 2),
+        pos(2, "W1", 4, 15.0, 4),
+        pos(3, "T1", 6, 15.0, 6),
+        pos(4, "R2", BENCH, 12.1, 2),
+        pos(5, "W2", BENCH, 12.1, 4),
+        pos(6, "T2", BENCH, 12.1, 6),
+    ]
+    slots = {"2": 1, "4": 1, "6": 1, "20": 3}
+    pure = optimize(players, slots)
+    near = near_tie_options(pure, players)
+    fades = [_adj("R1", -3.0), _adj("W1", -3.0), _adj("T1", -3.0)]
+    out = judge(pure, players, slots, fades, near)
+    original = {p.player_id: p.projection for p in players}
+    cost = espn_total(pure, original) - espn_total(out.staff, original)
+    assert [c["player"] for c in out.calls] == ["R1"] and cost == pytest.approx(2.9)
+    assert sum("together the calls gave up" in r for r in out.rejected) == 2
+
+
+def test_veto_when_the_coach_keeps_the_optimizers_player_out_and_adds_his_own_swap():
+    # The optimizer's only move is Y (13.0) over X (12.0) at RB. The coach fades Y and favors Z,
+    # which keeps X and starts Z over W at WR: the optimizer's move did not survive.
+    players = [
+        _p(1, "X", 2, 12.0, eligible=(2, BENCH)),
+        _p(2, "Y", BENCH, 13.0, eligible=(2, BENCH)),
+        _p(3, "W", 4, 12.0, eligible=(4, BENCH)),
+        _p(4, "Z", BENCH, 11.2, eligible=(4, BENCH)),
+    ]
+    slots = {"2": 1, "4": 1, "20": 2}
+    pure = optimize(players, slots)
+    near = near_tie_options(pure, players)
+    out = judge(pure, players, slots, [_adj("Y", -2.0), _adj("Z", 1.0)], near)
+    assert out.vetoed and out.card is pure
+    assert {m.player_id for m in out.staff.moves} == {3, 4}, "the coach's own swap, recorded"
+
+
+def test_rejections_name_the_rule_that_failed():
+    players = _roster()
+    allowed = {"hurt", "far", "close"}
+    _, applied, rejected = apply_adjustments(
+        players, [_adj("Hurt", 1.0), _adj("Far", 0.0), _adj("close", 3.5)], 3.0, allowed=allowed
+    )
+    assert applied == []
+    assert rejected == [
+        "Hurt: no projection or not playable",
+        "Far: delta +0.0 outside the ±3 band",
+        "close: delta +3.5 outside the ±3 band",
+    ]
