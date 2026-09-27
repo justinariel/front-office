@@ -19,6 +19,8 @@ def confidence_line(conf: dict[str, Any]) -> str:
     parts = []
     if conf.get("staff") is not None:
         parts.append(f"staff {conf['staff']}%")
+    if conf.get("coach_hold") is not None:
+        parts.append(f"coach says hold {conf['coach_hold']}%")
     if conf.get("projection_odds") is not None:
         parts.append(f"projection odds {conf['projection_odds']}%")
     so = conf.get("second_opinion") or {}

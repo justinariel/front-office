@@ -23,13 +23,14 @@ from front_office.espn.snapshot import SLOT_LABELS
 from front_office.espn.store import store_snapshot
 from front_office.optimizer.judgment import (
     NEAR_TIE,
-    apply_adjustments,
     espn_total,
+    judge,
     near_tie_options,
+    starters,
 )
 from front_office.optimizer.lineup import describe_moves, optimize
-from front_office.projections.ingest import roster_players, store_projections
-from front_office.proposals.service import create_or_supersede
+from front_office.projections.ingest import BENCH, IR, roster_players, store_projections
+from front_office.proposals.service import create_or_supersede, open_proposal
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
@@ -75,7 +76,7 @@ def propose_lineup(
         projection_ids = store_projections(session, snap, players)
         team_id, channel_id, team_name = team.id, team.discord_channel_id, team.team_name
         snapshot_id, settings_hash = snap.id, snap.settings_hash
-        intel = None if fast else Intel.load(session, season, period)
+        intel = None if fast else Intel.load(session, season, period, env_hours=0.25)
         raw_players = {
             int(e["playerId"]): e["playerPoolEntry"]["player"]
             for t in payload["teams"]
@@ -152,7 +153,8 @@ def propose_lineup(
     }
     coach_calls: list[dict[str, Any]] = []
     rejected: list[str] = []
-    final = pure
+    final = staff = pure  # final: what the card proposes; staff: the coach's own lineup
+    vetoed = False
     if fast:
         from front_office.agents.head_coach import LineupExplanation
 
@@ -173,18 +175,14 @@ def propose_lineup(
     else:
         explanation, report_id = explain(team_id, context)
         if explanation.adjustments:
-            adjusted, coach_calls, rejected = apply_adjustments(
-                players, explanation.adjustments, NEAR_TIE
+            call = judge(pure, players, slots, explanation.adjustments, near, NEAR_TIE)
+            final, staff, coach_calls, rejected, vetoed = (
+                call.card,
+                call.staff,
+                call.calls,
+                call.rejected,
+                call.vetoed,
             )
-            if coach_calls:
-                judged = optimize(adjusted, slots)
-                same = {a.player.player_id for a in judged.assignments if a.player} == {
-                    a.player.player_id for a in pure.assignments if a.player
-                }
-                if same:
-                    coach_calls = []  # judgment that changes nobody's slot is not a call
-                else:
-                    final = judged
         for r in rejected:
             log.warning("coach adjustment rejected for %s: %s", slug, r)
 
@@ -196,8 +194,9 @@ def propose_lineup(
     if expires_at <= datetime.now(UTC):
         return {"moves": len(final.moves), "skipped": "kickoff already passed for a moved player"}
 
-    staff_total = espn_total(final, original)
-    gain = round(staff_total - pure.current_projected, 2)
+    card_total = espn_total(final, original)
+    coach_total = espn_total(staff, original)
+    gain = round(card_total - pure.current_projected, 2)
     items = [
         {
             "player_id": m.player_id,
@@ -210,17 +209,45 @@ def propose_lineup(
     context["expires_pt"] = _fmt_pt(expires_at, settings.timezone)
     final_moves = describe_moves(final.moves, players)
 
+    def swap_text(res) -> str:
+        ins = [names[m.player_id].name for m in res.moves if m.from_slot in (BENCH, IR)]
+        outs = [names[m.player_id].name for m in res.moves if m.to_slot in (BENCH, IR)]
+        if ins and outs:
+            return f"Start {', '.join(ins)} over {', '.join(outs)}"
+        return "; ".join(describe_moves(res.moves, players))
+
+    # The coach wrote his headline, bullets and confidence for the lineup after all of his
+    # adjustments. If any was rejected, that text describes a lineup the card does not propose.
+    coach_text = not rejected and not vetoed
+    if rejected and not vetoed:
+        explanation.headline = f"{swap_text(final)} (+{gain})"
+        explanation.bullets = [
+            f"Projected {pure.current_projected} → {card_total} on ESPN numbers.",
+            f"The Coach's call did not stand: {rejected[0]}",
+        ]
+
+    # On a veto the coach's confidence is in his own lineup, not in the card's move.
     confidence: dict[str, Any] = {
-        "staff": explanation.confidence,
+        "staff": explanation.confidence if coach_text else None,
+        "coach_hold": explanation.confidence if vetoed else None,
         "projection_odds": lineup_odds(gain, len(final.moves)),
     }
     if review_it:
         try:
             options = [
-                {"label": "proposed lineup", "moves": final_moves, "projected_espn": staff_total},
-                {"label": "keep current lineup", "projected": pure.current_projected},
+                {
+                    "label": "optimizer lineup" if vetoed else "proposed lineup",
+                    "moves": final_moves,
+                    "projected_espn": card_total,
+                },
+                {
+                    "label": "keep current lineup (the Head Coach's call)"
+                    if vetoed
+                    else "keep current lineup",
+                    "projected": pure.current_projected,
+                },
             ]
-            if coach_calls:
+            if coach_calls and not vetoed:
                 options.append(
                     {
                         "label": "optimizer lineup without the coach's adjustments",
@@ -245,19 +272,40 @@ def propose_lineup(
                         for p in players
                         if p.slot not in (20, 21)
                     ],
-                    "proposed_lineup": [
+                    # On a veto the card carries the optimizer's lineup while the staff's
+                    # proposal is the coach's; label both so concur/dissent cannot be misread.
+                    ("optimizer_lineup" if vetoed else "proposed_lineup"): [
                         {
                             "slot": SLOT_LABELS.get(a.slot, a.slot),
                             "name": a.player.name if a.player else None,
                         }
                         for a in final.assignments
                     ],
+                    **(
+                        {
+                            "staff_lineup": [
+                                {
+                                    "slot": SLOT_LABELS.get(a.slot, a.slot),
+                                    "name": a.player.name if a.player else None,
+                                }
+                                for a in staff.assignments
+                            ]
+                        }
+                        if vetoed
+                        else {}
+                    ),
                     "gain_on_espn_numbers": gain,
                     "flags": pure.flags,
                 },
                 options=options,
                 proposal={
-                    "headline": explanation.headline,
+                    "headline": (
+                        "The Head Coach's lineup (staff_lineup) over the optimizer's move"
+                        if staff.moves
+                        else "Hold: keep the current lineup over the optimizer's move"
+                    )
+                    if vetoed
+                    else explanation.headline,
                     "bullets": explanation.bullets,
                     "coach_adjustments": coach_calls,
                     "confidence": explanation.confidence,
@@ -270,22 +318,39 @@ def propose_lineup(
         except Exception as e:  # noqa: BLE001
             log.warning("reviewer unavailable for lineup card: %r", e)
 
-    card_lines = [f"**Decision: {explanation.headline}**"]
-    card_lines += [f"• {b}" for b in explanation.bullets[: 2 if coach_calls else 3]]
-    if coach_calls:
-        c = coach_calls[0]
-        card_lines.append(f"• Coach call: {c['player']} {c['delta']:+.1f}: {c['reason']}")
-    card_lines.append("• " + confidence_line(confidence))
     so = confidence.get("second_opinion") or {}
-    if so.get("verdict") == "dissent":
-        card_lines.append(f"• Reviewer dissents: {so.get('one_line')}")
+    if vetoed:
+        # The coach kept out everyone the optimizer brought in. The owner decides: the card
+        # carries the optimizer's move, and leaving it alone keeps the current lineup.
+        c = coach_calls[0]
+        stance = "disagrees" if staff.moves else "says hold"
+        card_lines = [
+            f"**Decision: {swap_text(final)} (+{gain} projected)? The Head Coach {stance}.**"
+        ]
+        card_lines.append(f"• Coach: {c['player']} {c['delta']:+.1f}: {c['reason']}")
+        card_lines.append(
+            "• Approve to make the optimizer's move; leave the card alone to keep your lineup."
+        )
+        card_lines.append("• " + confidence_line(confidence))
+        if so.get("verdict") in ("concur", "dissent"):
+            side = "the Coach" if so["verdict"] == "concur" else "the optimizer"
+            card_lines.append(f"• Reviewer backs {side}: {so.get('one_line')}")
+    else:
+        card_lines = [f"**Decision: {explanation.headline}**"]
+        card_lines += [f"• {b}" for b in explanation.bullets[: 2 if coach_calls else 3]]
+        if coach_calls:
+            c = coach_calls[0]
+            card_lines.append(f"• Coach call: {c['player']} {c['delta']:+.1f}: {c['reason']}")
+        card_lines.append("• " + confidence_line(confidence))
+        if so.get("verdict") == "dissent":
+            card_lines.append(f"• Reviewer dissents: {so.get('one_line')}")
     card_lines.append(f"Expires {context['expires_pt']} PT. Detail in the thread.")
     card = "\n".join(card_lines)
     detail_lines = [f"Lineup change for {team_name}, week {period}", ""]
     detail_lines += [f"- {m}" for m in final_moves]
     detail_lines += [
         "",
-        f"Projected on ESPN numbers: {pure.current_projected} → {staff_total} (+{gain})",
+        f"Projected on ESPN numbers: {pure.current_projected} → {card_total} (+{gain})",
         "",
     ]
     detail_lines += ["Lineup after the change:"]
@@ -296,11 +361,23 @@ def propose_lineup(
     if coach_calls:
         detail_lines += ["", "Coach judgment inside the near-tie band:"]
         detail_lines += [f"- {c['player']} {c['delta']:+.1f}: {c['reason']}" for c in coach_calls]
-        detail_lines += [
-            "",
-            f"Optimizer alone ({pure.total_projected} projected): "
-            + ("; ".join(context["moves"]) or "no change"),
-        ]
+        if vetoed:
+            coach_moves = "; ".join(describe_moves(staff.moves, players))
+            detail_lines += [
+                "",
+                f"The Coach's lineup ({coach_total} projected): {coach_moves}"
+                if staff.moves
+                else f"The Coach's lineup keeps everyone where they are ({coach_total} projected).",
+                "",
+                "Coach's read:",
+            ]
+            detail_lines += [f"- {b}" for b in explanation.bullets]
+        else:
+            detail_lines += [
+                "",
+                f"Optimizer alone ({pure.total_projected} projected): "
+                + ("; ".join(context["moves"]) or "no change"),
+            ]
     if rejected:
         detail_lines += ["", "Coach adjustments rejected:"] + [f"- {r}" for r in rejected]
     if explanation.flags or pure.flags:
@@ -308,6 +385,8 @@ def propose_lineup(
     detail = "\n".join(detail_lines)
 
     with session_scope() as session:
+        existing = open_proposal(session, team_id, "lineup")
+        was_veto = bool(existing) and (existing.confidence or {}).get("coach_hold") is not None
         proposal, outcome = create_or_supersede(
             session,
             team_id=team_id,
@@ -329,40 +408,45 @@ def propose_lineup(
             report_id=report_id,
             confidence=confidence,
             origin="fast_path" if fast else "agent",
+            force=existing is not None and was_veto != vetoed,
         )
         if outcome == "unchanged" and proposal.discord_message_id:
             return {"moves": len(final.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
-        session.add(
-            DecisionRecord(
-                team_id=team_id,
-                proposal_id=proposal.id,
-                snapshot_id=snapshot_id,
-                projection_ids=projection_ids,
-                news_ids=[],
-                feasible_set=[],
-                staff_choice={
-                    "lineup": {
-                        SLOT_LABELS.get(a.slot, a.slot): (a.player.player_id if a.player else None)
-                        for a in final.assignments
+        # Re-posting an unchanged card (its first post failed) keeps its one record.
+        if outcome != "unchanged":
+            session.add(
+                DecisionRecord(
+                    team_id=team_id,
+                    proposal_id=proposal.id,
+                    snapshot_id=snapshot_id,
+                    projection_ids=projection_ids,
+                    news_ids=[],
+                    feasible_set=near,
+                    staff_choice={
+                        "starters": starters(staff),
+                        "coach_adjustments": coach_calls,
+                        "coach_veto": vetoed,
                     },
-                    "coach_adjustments": coach_calls,
-                },
-                unchanged_choice={
-                    "lineup": {p.player_id: p.slot for p in players if p.slot not in (20, 21)}
-                },
-                optimizer_choice={
-                    "lineup": {
-                        SLOT_LABELS.get(a.slot, a.slot): (a.player.player_id if a.player else None)
-                        for a in pure.assignments
-                    }
-                },
-                expected_points={
-                    "staff": staff_total,
-                    "unchanged": pure.current_projected,
-                    "optimizer": pure.total_projected,
-                },
+                    unchanged_choice={
+                        "lineup": {p.player_id: p.slot for p in players if p.slot not in (20, 21)}
+                    },
+                    optimizer_choice={"starters": starters(pure)},
+                    expected_points={
+                        "staff": coach_total,
+                        "unchanged": pure.current_projected,
+                        "optimizer": pure.total_projected,
+                        "card": card_total,
+                    },
+                    inputs={
+                        "judgment_pool": context["judgment_pool"],
+                        "game_lines_as_of": intel.env_as_of if intel else None,
+                        "game_lines_stale": intel.env_stale if intel else None,
+                        "research_overrides": research_overrides,
+                        "coach_rejected": rejected,
+                        "fast": fast,
+                    },
+                )
             )
-        )
         proposal_id, version = proposal.id, proposal.version
         old_msg = None
         if outcome == "superseded" and proposal.supersedes_id:

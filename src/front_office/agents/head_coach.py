@@ -23,9 +23,17 @@ class Adjustment(BaseModel):
     delta: float = Field(
         ge=-NEAR_TIE,
         le=NEAR_TIE,
-        description="points added to (or taken from) his projection; inside the near-tie band",
+        description=(
+            "points added to (or taken from) his projection; one per player, and no two "
+            "players moved more than the band apart"
+        ),
     )
-    reason: str = Field(description="under 20 words, from the data given: matchup, usage, game")
+    reason: str = Field(
+        description=(
+            "under 20 words, from the data given: status, usage, matchup; game environment "
+            "only for what the projection missed, at most 1 point"
+        )
+    )
 
 
 class LineupExplanation(BaseModel):
@@ -37,7 +45,12 @@ class LineupExplanation(BaseModel):
         max_length=3,
         description="judgment calls inside the near-tie band; empty most weeks",
     )
-    confidence: int = Field(default=60, ge=0, le=100, description="that this change is right")
+    confidence: int = Field(
+        default=60,
+        ge=0,
+        le=100,
+        description="that the lineup after your adjustments is right",
+    )
 
 
 def explain(

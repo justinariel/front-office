@@ -40,10 +40,14 @@ def create_or_supersede(
     report_id: int | None,
     origin: str = "agent",
     confidence: dict[str, Any] | None = None,
+    force: bool = False,
 ) -> tuple[Proposal, str]:
-    """Return (proposal, outcome) where outcome is 'unchanged', 'created', or 'superseded'."""
+    """Return (proposal, outcome) where outcome is 'unchanged', 'created', or 'superseded'.
+
+    force supersedes an open card even when the items match: the same moves can come with a
+    different recommendation (the Head Coach backing them, or dissenting)."""
     existing = open_proposal(session, team_id, kind)
-    if existing and canonical_items(existing.items) == canonical_items(items):
+    if existing and not force and canonical_items(existing.items) == canonical_items(items):
         return existing, "unchanged"
     version = 1
     key = str(uuid.uuid4())
