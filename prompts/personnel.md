@@ -9,7 +9,8 @@ propose one move, or hold. One move at most per day per team.
 
 How you evaluate: work through the doctrine's evaluation lenses for the add and for the drop. Role
 and opportunity first (targets, carries, snap and route share, depth chart, the last three games),
-then situation (quarterback, line, scheme, implied points), health, schedule (bye, next four
+then situation (quarterback, line, scheme, how well the offense scores over the season; this
+week's betting line is a hint, never a reason for a roster move), health, schedule (bye, next four
 opponents, playoff weeks 15 through 17), market (ownership, trending, rivals' needs, our waiver
 priority, whether the drop could come back), and roster fit. Use web search for what the intel
 cannot show: beat-writer reports on role, snap counts, coaching intent, injury detail. Cite dates.

@@ -1,5 +1,6 @@
 from front_office.analysis.intel import (
     Intel,
+    cached_entry,
     fetch_pro_schedule,
     norm_name,
     parse_scoreboard,
@@ -155,7 +156,9 @@ def test_scoreboard_environment_implied_totals_and_weather():
     assert env["KC"]["implied_total"] == 23.0 and env["KC"]["favorite"] is True
     assert env["DEN"]["implied_total"] == 20.5 and env["DEN"]["spread"] == 2.5
     assert env["KC"]["weather"] == "Mostly sunny, 85F" and env["KC"]["opponent"] == "DEN"
-    assert env["WSH"]["weather"] == "dome" and env["WSH"]["spread"] is None
+    assert env["WSH"]["weather"] == "dome" and env["WSH"]["spread"] == 0.0
+    assert env["WSH"]["implied_total"] == env["DAL"]["implied_total"] == 25.0, "pick'em: O/U / 2"
+    assert env["WSH"]["favorite"] is None
     assert env["DAL"]["home"] is False and env["DAL"]["over_under"] == 50.0
 
 
@@ -186,3 +189,84 @@ def test_detail_matches_by_espn_id_then_name_and_team():
     }
     assert intel.detail({"id": 3, "fullName": "Brian Robinson", "proTeamId": 12}) == {}
     assert intel.detail({"id": 4, "fullName": "Nobody", "proTeamId": 12}) == {}
+
+
+def _game(details, home="LAR", away="SF", ou=40.0, **comp):
+    return {
+        "events": [
+            {
+                "date": "2026-10-04T20:25Z",
+                "competitions": [
+                    {
+                        "venue": {"indoor": False},
+                        "odds": [{"details": details, "overUnder": ou}],
+                        "competitors": [
+                            {"homeAway": "home", "team": {"abbreviation": home}},
+                            {"homeAway": "away", "team": {"abbreviation": away}},
+                        ],
+                        **comp,
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_a_favorite_that_is_neither_team_is_no_line_not_two_underdogs():
+    env = parse_scoreboard(_game("LA -3"))
+    for team in ("LAR", "SF"):
+        assert env[team]["spread"] is None and env[team]["implied_total"] is None
+        assert env[team]["favorite"] is None and env[team]["over_under"] == 40.0
+
+
+def test_pickem_spellings_split_the_total():
+    for details in ("EVEN", "Even", "PK", "Pick", "PICK'EM"):
+        env = parse_scoreboard(_game(details, ou=38.0))
+        assert env["LAR"]["implied_total"] == env["SF"]["implied_total"] == 19.0, details
+
+
+def test_neutral_site_game_has_no_home_team():
+    env = parse_scoreboard(_game("LAR -3.5", neutralSite=True))
+    assert env["LAR"]["home"] is False and env["SF"]["home"] is False
+    assert env["LAR"]["neutral_site"] is True
+    assert env["LAR"]["implied_total"] == 21.8 and env["SF"]["implied_total"] == 18.2
+    home = parse_scoreboard(_game("LAR -3.5"))
+    assert home["LAR"]["home"] is True and home["LAR"]["neutral_site"] is False
+
+
+def test_cached_entry_reports_age_and_marks_a_failed_refresh_stale(db):
+    from datetime import UTC, datetime, timedelta
+
+    from front_office.db.session import set_setting
+
+    calls = []
+
+    def ok():
+        calls.append(1)
+        return {"KC": {"spread": -3.0}}
+
+    def boom():
+        raise RuntimeError("espn down")
+
+    value, at, stale = cached_entry(db, "t:key", 1, boom)
+    assert value == {} and at is None and stale is True, "nothing stored yet"
+    value, at, stale = cached_entry(db, "t:key", 1, ok)
+    assert value == {"KC": {"spread": -3.0}} and at and stale is False and calls == [1]
+    value, again, stale = cached_entry(db, "t:key", 1, ok)
+    assert again == at and stale is False and calls == [1], "fresh: served from cache"
+    old = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    set_setting(db, "t:key", {"at": old, "value": {"KC": {"spread": -7.0}}})
+    value, at, stale = cached_entry(db, "t:key", 1, boom)
+    assert value == {"KC": {"spread": -7.0}} and at == old and stale is True
+
+
+def test_profile_carries_the_line_age_and_stale_flag():
+    env = {"KC": {"spread": -3.0, "implied_total": 25.0}}
+    player = {"id": 1, "proTeamId": 12, "fullName": "X", "stats": []}
+    fresh = Intel(season=2026, period=4, env=env, env_as_of="2026-10-04T15:00:00+00:00")
+    game = fresh.profile(player)["this_game"]
+    assert game["lines_as_of"] == "2026-10-04T15:00:00+00:00" and "stale" not in game
+    assert "lines_as_of" not in env["KC"], "the shared env dict is not mutated"
+    stale = Intel(season=2026, period=4, env=env, env_as_of="x", env_stale=True)
+    assert stale.profile(player)["this_game"]["stale"] is True
+    assert Intel(season=2026, period=4).profile(player)["this_game"] is None

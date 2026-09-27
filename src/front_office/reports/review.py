@@ -56,6 +56,29 @@ def lineup_points(
     return round(total, 1)
 
 
+def record_starters(record: DecisionRecord, proposal: Proposal) -> tuple[set[int], set[int] | None]:
+    """(staff starters, optimizer starters) of a decision record.
+
+    Records store starters keyed by player. Older records keyed them by slot label, which
+    dropped one of two RBs and one of two WRs; for those the staff lineup is rebuilt from the
+    unchanged lineup plus the card's moves, and the optimizer lineup cannot be recovered.
+    """
+    staff = (record.staff_choice or {}).get("starters")
+    if staff is not None:
+        opt = (record.optimizer_choice or {}).get("starters")
+        return {int(pid) for pid in staff}, ({int(pid) for pid in opt} if opt is not None else None)
+    unchanged = (record.unchanged_choice or {}).get("lineup") or {}
+    slots = {int(k): int(v) for k, v in unchanged.items()}
+    for item in proposal.items or []:
+        if "player_id" in item and "to_slot" in item:
+            slots[int(item["player_id"])] = int(item["to_slot"])
+    return {pid for pid, slot in slots.items() if slot not in (BENCH, IR)}, None
+
+
+def _signed(x: float) -> str:
+    return f"{'+' if x >= 0 else ''}{round(x, 1)}"
+
+
 def hindsight_optimal(
     players: list[RosterPlayer], actual: dict[int, float], slot_counts: dict
 ) -> float:
@@ -74,6 +97,89 @@ def hindsight_optimal(
         for p in players
     ]
     return optimize(replay, slot_counts).total_projected
+
+
+def grade_week(session: Any, team_id: int, week: int, actual: dict[int, float]) -> dict[str, Any]:
+    """Grade the week's lineup decision records against actual points and store one Outcome
+    per record (re-running a week updates it). Staff is compared with the unchanged lineup, and
+    wherever the Head Coach adjusted, with the optimizer's lineup."""
+    # Decision quality from frozen records for cards made during that week. A superseded
+    # card was replaced by a newer version of the same decision; grading both counts it twice.
+    rows = session.execute(
+        select(DecisionRecord, Proposal)
+        .join(Proposal, Proposal.id == DecisionRecord.proposal_id)
+        .where(
+            DecisionRecord.team_id == team_id,
+            Proposal.scoring_period == week,
+            Proposal.kind == "lineup",
+            Proposal.status != "superseded",
+        )
+    ).all()
+    records = [r for r, _ in rows]
+    expected_delta = sum(
+        float(r.expected_points.get("staff", 0)) - float(r.expected_points.get("unchanged", 0))
+        for r in records
+    )
+    realized_delta = 0.0
+    coach_expected = coach_realized = 0.0
+    coach_graded = 0
+    for r, prop in rows:
+        unchanged = {int(k): int(v) for k, v in (r.unchanged_choice.get("lineup") or {}).items()}
+        staff_ids, optimizer_ids = record_starters(r, prop)
+        staff_pts = round(sum(actual.get(pid, 0.0) for pid in staff_ids), 2)
+        unchanged_pts = round(
+            sum(actual.get(pid, 0.0) for pid, slot in unchanged.items() if slot not in (BENCH, IR)),
+            2,
+        )
+        realized_delta += staff_pts - unchanged_pts
+        realized = {"staff": staff_pts, "unchanged": unchanged_pts}
+        if optimizer_ids is not None:
+            realized["optimizer"] = round(sum(actual.get(pid, 0.0) for pid in optimizer_ids), 2)
+            if (r.staff_choice or {}).get("coach_adjustments"):
+                coach_graded += 1
+                coach_realized += staff_pts - realized["optimizer"]
+                coach_expected += float(r.expected_points.get("staff", 0)) - float(
+                    r.expected_points.get("optimizer", 0)
+                )
+        # Earlier reviews appended a new Outcome on every run; update whatever rows exist.
+        existing = (
+            session.execute(select(Outcome).where(Outcome.decision_record_id == r.id))
+            .scalars()
+            .all()
+        )
+        for out in existing:
+            out.realized_points = realized
+            out.accepted = prop.status == "approved"
+        if not existing:
+            session.add(
+                Outcome(
+                    decision_record_id=r.id,
+                    realized_points=realized,
+                    accepted=prop.status == "approved",
+                )
+            )
+    session.flush()
+    # Season to date: every graded coach call for this team, this week included.
+    graded: dict[int, float] = {}
+    for rec, out in session.execute(
+        select(DecisionRecord, Outcome)
+        .join(Outcome, Outcome.decision_record_id == DecisionRecord.id)
+        .where(DecisionRecord.team_id == team_id)
+    ).all():
+        pts = out.realized_points or {}
+        if (rec.staff_choice or {}).get("coach_adjustments") and "optimizer" in pts:
+            graded[rec.id] = float(pts["staff"]) - float(pts["optimizer"])
+    season_coach, season_calls = sum(graded.values()), len(graded)
+    return {
+        "records": len(records),
+        "expected_delta": expected_delta,
+        "realized_delta": realized_delta,
+        "coach_graded": coach_graded,
+        "coach_expected": coach_expected,
+        "coach_realized": coach_realized,
+        "season_coach": season_coach,
+        "season_calls": season_calls,
+    }
 
 
 def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
@@ -118,40 +224,7 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
                 "them": them,
                 "won": match.get("winner", "").upper() == side.upper(),
             }
-        # decision quality from frozen records for cards made during that week
-        records = (
-            session.execute(
-                select(DecisionRecord)
-                .join(Proposal, Proposal.id == DecisionRecord.proposal_id)
-                .where(DecisionRecord.team_id == team.id, Proposal.scoring_period == week)
-            )
-            .scalars()
-            .all()
-        )
-        expected_delta = sum(
-            float(r.expected_points.get("staff", 0)) - float(r.expected_points.get("unchanged", 0))
-            for r in records
-        )
-        realized_delta = 0.0
-        for r in records:
-            unchanged = {
-                int(k): int(v) for k, v in (r.unchanged_choice.get("lineup") or {}).items()
-            }
-            staff_slots = {}
-            for _slot_label, pid in (r.staff_choice.get("lineup") or {}).items():
-                if pid is not None:
-                    staff_slots[int(pid)] = 0  # any starting slot counts
-            staff_pts = sum(actual.get(pid, 0.0) for pid in staff_slots)
-            unchanged_pts = sum(
-                actual.get(pid, 0.0) for pid, slot in unchanged.items() if slot not in (BENCH, IR)
-            )
-            realized_delta += staff_pts - unchanged_pts
-            session.add(
-                Outcome(
-                    decision_record_id=r.id,
-                    realized_points={"staff": staff_pts, "unchanged": unchanged_pts},
-                )
-            )
+        graded = grade_week(session, team.id, week, actual)
         props = (
             session.execute(
                 select(Proposal).where(Proposal.team_id == team.id, Proposal.scoring_period == week)
@@ -179,12 +252,18 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
     lines.append(
         f"• Started {started} · best possible {best} · left on bench {round(best - started, 1)}."
     )
-    if records:
-        sign = "+" if realized_delta >= 0 else ""
+    if graded["records"]:
         lines.append(
-            f"• Staff cards: expected +{round(expected_delta, 1)} at decision time, "
-            f"realized {sign}{round(realized_delta, 1)} vs your unchanged lineup."
+            f"• Staff cards: expected {_signed(graded['expected_delta'])} at decision time, "
+            f"realized {_signed(graded['realized_delta'])} vs your unchanged lineup."
         )
+        if graded["coach_graded"]:
+            lines.append(
+                f"• Coach calls: {graded['coach_graded']} · "
+                f"{_signed(graded['coach_expected'])} on ESPN projections, "
+                f"{_signed(graded['coach_realized'])} in actual points vs the optimizer's lineup "
+                f"(season: {_signed(graded['season_coach'])} over {graded['season_calls']})."
+            )
     else:
         lines.append(
             "• No lineup card was needed this week; the lineup was already optimal on projections."
@@ -207,8 +286,10 @@ def team_review(slug: str, period: int | None = None) -> dict[str, Any]:
         "started": started,
         "best": best,
         "result": result,
-        "expected_delta": expected_delta,
-        "realized_delta": realized_delta,
+        "expected_delta": graded["expected_delta"],
+        "realized_delta": graded["realized_delta"],
+        "coach_calls": graded["coach_graded"],
+        "coach_realized_vs_optimizer": graded["coach_realized"],
         "cards": len(props),
         "mae": mae,
         "team": team_name,

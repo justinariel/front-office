@@ -192,6 +192,7 @@ def schedule_view(
 
 
 _DETAILS = re.compile(r"^([A-Z]{2,4})\s+(-?\d+(?:\.\d+)?)")
+_PICKEM = re.compile(r"^(EVEN|PK|PICK|PICK'?EM)\b", re.I)
 
 
 def parse_scoreboard(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -208,11 +209,15 @@ def parse_scoreboard(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
             continue
         odds = (comp.get("odds") or [{}])[0]
         ou = _num(odds.get("overUnder"))
-        fav, line = None, None
-        m = _DETAILS.match(str(odds.get("details") or ""))
+        details = str(odds.get("details") or "").strip()
+        fav, line, pickem = None, None, bool(_PICKEM.match(details))
+        m = _DETAILS.match(details)
         if m:
             fav = "WSH" if m.group(1) == "WAS" else m.group(1)
             line = float(m.group(2))
+            if fav not in sides.values():
+                fav, line = None, None  # a favorite we cannot place is no line at all
+        neutral = bool(comp.get("neutralSite"))
         weather = ev.get("weather") or comp.get("weather") or {}
         indoor = bool((comp.get("venue") or {}).get("indoor"))
         wx = (
@@ -236,12 +241,15 @@ def parse_scoreboard(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for side, abbr in sides.items():
             other = sides["away" if side == "home" else "home"]
             spread = None
-            if fav is not None and line is not None:
+            if pickem:
+                spread = 0.0
+            elif fav is not None and line is not None:
                 spread = line if abbr == fav else -line
             implied = round((ou - spread) / 2, 1) if ou is not None and spread is not None else None
             env[abbr] = {
                 "opponent": other,
-                "home": side == "home",
+                "home": side == "home" and not neutral,
+                "neutral_site": neutral,
                 "kickoff": ev.get("date"),
                 "spread": spread,
                 "over_under": ou,
@@ -264,20 +272,28 @@ def fetch_game_environment(
     return parse_scoreboard(r.json())
 
 
-def cached(session: Any, key: str, hours: float, fetch: Callable[[], Any]) -> Any:
-    """Settings-table cache with a TTL; a failed fetch returns the stale value or an empty dict."""
+def cached_entry(
+    session: Any, key: str, hours: float, fetch: Callable[[], Any]
+) -> tuple[Any, str | None, bool]:
+    """Settings-table cache with a TTL: (value, fetched_at, stale). A failed fetch returns the
+    last stored value marked stale, or an empty dict when there is none."""
     from front_office.db.session import get_setting, set_setting
 
     row = get_setting(session, key)
     if row and datetime.fromisoformat(row["at"]) > datetime.now(UTC) - timedelta(hours=hours):
-        return row["value"]
+        return row["value"], row["at"], False
     try:
         value = fetch()
     except Exception as e:  # noqa: BLE001
         log.warning("intel fetch %s failed: %r", key, e)
-        return (row or {}).get("value") or {}
-    set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "value": value})
-    return value
+        return (row or {}).get("value") or {}, (row or {}).get("at"), True
+    at = datetime.now(UTC).isoformat()
+    set_setting(session, key, {"at": at, "value": value})
+    return value, at, False
+
+
+def cached(session: Any, key: str, hours: float, fetch: Callable[[], Any]) -> Any:
+    return cached_entry(session, key, hours, fetch)[0]
 
 
 @dataclass
@@ -290,18 +306,22 @@ class Intel:
     env: dict[str, dict[str, Any]] = field(default_factory=dict)
     players: dict[int, dict[str, Any]] = field(default_factory=dict)  # by ESPN id
     by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # by norm_name
+    env_as_of: str | None = None  # when the game lines were fetched
+    env_stale: bool = False  # the last refresh failed; the lines are older than they should be
 
     @classmethod
-    def load(cls, session: Any, season: int, period: int) -> Intel:
+    def load(cls, session: Any, season: int, period: int, env_hours: float = 1.0) -> Intel:
+        """env_hours is how old the game lines may be before a refetch; lineup calls ask for
+        fresher lines than roster calls."""
         from sqlalchemy import select
 
         from front_office.db.models import SleeperPlayer
 
         schedule = cached(session, f"pro_schedule:{season}", 24, lambda: fetch_pro_schedule(season))
-        env = cached(
+        env, env_as_of, env_stale = cached_entry(
             session,
             f"game_env:{season}:{period}",
-            1,
+            env_hours,
             lambda: fetch_game_environment(season, period),
         )
         players: dict[int, dict[str, Any]] = {}
@@ -332,6 +352,8 @@ class Intel:
             env=env,
             players=players,
             by_name=by_name,
+            env_as_of=env_as_of,
+            env_stale=env_stale,
         )
 
     def detail(self, player: dict[str, Any]) -> dict[str, Any]:
@@ -357,10 +379,15 @@ class Intel:
         from front_office.agents.context import PRO_TEAMS
 
         abbr = PRO_TEAMS.get(player.get("proTeamId"))
+        game = self.env.get(abbr or "")
+        if game:
+            game = {**game, "lines_as_of": self.env_as_of}
+            if self.env_stale:
+                game["stale"] = True
         prof: dict[str, Any] = {
             "usage": usage_from_stats(player, self.season, self.period),
             "schedule": schedule_view(self.schedule, abbr, self.period),
-            "this_game": self.env.get(abbr or ""),
+            "this_game": game,
         }
         prof.update(self.detail(player))
         return prof

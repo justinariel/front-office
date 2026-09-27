@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from front_office.espn.snapshot import SLOT_LABELS
-from front_office.optimizer.lineup import OptimizerResult
+from front_office.optimizer.lineup import OptimizerResult, optimize
 from front_office.projections.ingest import BENCH, IR, RosterPlayer
 
-NEAR_TIE = 3.0  # points per player: the band inside which judgment may overrule the projection
+NEAR_TIE = 3.0  # points: the most judgment may move any two players relative to each other
 
 
 def near_tie_options(
@@ -55,11 +55,30 @@ def near_tie_options(
     return out
 
 
+def near_tie_pool(near: list[dict[str, Any]]) -> set[str]:
+    """Lowercased names of every starter and alternative in the near-ties: the only players
+    judgment may adjust."""
+    names = {str(n["starter"]).lower() for n in near}
+    for n in near:
+        names |= {str(a["name"]).lower() for a in n["alternatives"]}
+    return names
+
+
 def apply_adjustments(
-    players: list[RosterPlayer], adjustments: list[Any], margin: float = NEAR_TIE
+    players: list[RosterPlayer],
+    adjustments: list[Any],
+    margin: float = NEAR_TIE,
+    *,
+    allowed: set[str],
 ) -> tuple[list[RosterPlayer], list[dict[str, Any]], list[str]]:
-    """Copies of the players with bounded deltas applied. Unknown names and oversized deltas are
-    rejected, never clamped, so a rejected adjustment is visible."""
+    """Copies of the players with bounded deltas applied.
+
+    The band binds the whole decision, not each adjustment: one adjustment per player, only on
+    players in `allowed` (the near-tie pool), and the accepted deltas may move no two players more
+    than `margin` points relative to each other — an unadjusted player counts as 0, so a +2 and a
+    -2 is a 4-point swing. Adjustments are taken in order; one that would break a rule is
+    rejected, never clamped, so a rejected adjustment is visible.
+    """
     by_name = {p.name.lower(): p for p in players}
     applied: list[dict[str, Any]] = []
     rejected: list[str] = []
@@ -72,13 +91,27 @@ def apply_adjustments(
         if p is None:
             rejected.append(f"{name}: not on the roster")
             continue
+        if p.name.lower() not in allowed:
+            rejected.append(f"{name}: not in the near-ties")
+            continue
+        if p.player_id in deltas:
+            rejected.append(f"{name}: already adjusted; one adjustment per player")
+            continue
         if abs(delta) > margin or delta == 0:
             rejected.append(f"{name}: delta {delta:+.1f} outside the ±{margin:.0f} band")
             continue
         if p.projection is None or not p.playable:
             rejected.append(f"{name}: no projection or not playable")
             continue
-        deltas[p.player_id] = deltas.get(p.player_id, 0.0) + delta
+        trial = [*deltas.values(), delta]
+        swing = max(0.0, *trial) - min(0.0, *trial)
+        if swing > margin:
+            rejected.append(
+                f"{name}: {delta:+.1f} would move two players {swing:.1f} points apart, "
+                f"beyond the ±{margin:.0f} band"
+            )
+            continue
+        deltas[p.player_id] = delta
         applied.append({"player": p.name, "delta": delta, "reason": reason})
     out = [
         replace(p, projection=round((p.projection or 0.0) + deltas[p.player_id], 2))
@@ -87,6 +120,53 @@ def apply_adjustments(
         for p in players
     ]
     return out, applied, rejected
+
+
+@dataclass
+class CoachOutcome:
+    """What the Head Coach's adjustments did to the optimizer's lineup."""
+
+    staff: OptimizerResult  # the coach's lineup; the optimizer's when no call changed a slot
+    card: OptimizerResult  # the lineup a card should propose
+    calls: list[dict[str, Any]]  # applied adjustments, empty when none changed a slot
+    rejected: list[str]
+    vetoed: bool  # the calls undo every optimizer move: the card proposes the optimizer's
+    # lineup with the coach's dissent, and leaving it alone keeps the coach's call
+
+
+def judge(
+    pure: OptimizerResult,
+    players: list[RosterPlayer],
+    slot_counts: dict,
+    adjustments: list[Any],
+    near: list[dict[str, Any]],
+    margin: float = NEAR_TIE,
+) -> CoachOutcome:
+    adjusted, calls, rejected = apply_adjustments(
+        players, adjustments, margin, allowed=near_tie_pool(near)
+    )
+    if not calls:
+        return CoachOutcome(pure, pure, [], rejected, False)
+    judged = optimize(adjusted, slot_counts)
+    if starter_ids(judged) == starter_ids(pure):
+        return CoachOutcome(pure, pure, [], rejected, False)  # changed nobody's slot
+    if pure.moves and not judged.moves:
+        return CoachOutcome(judged, pure, calls, rejected, True)
+    return CoachOutcome(judged, judged, calls, rejected, False)
+
+
+def starter_ids(result: OptimizerResult) -> set[int]:
+    return {a.player.player_id for a in result.assignments if a.player}
+
+
+def starters(result: OptimizerResult) -> dict[str, str]:
+    """player_id -> slot label for every starter. Keyed by player, because slot labels repeat
+    (two RB slots are both 'RB') and a slot-keyed dict silently drops a starter."""
+    return {
+        str(a.player.player_id): SLOT_LABELS.get(a.slot, str(a.slot))
+        for a in result.assignments
+        if a.player
+    }
 
 
 def espn_total(result: OptimizerResult, original: dict[int, float | None]) -> float:

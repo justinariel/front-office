@@ -296,6 +296,9 @@ class DecisionRecord(Base):
     unchanged_choice: Mapped[dict[str, Any]] = mapped_column(JSONB)
     optimizer_choice: Mapped[dict[str, Any]] = mapped_column(JSONB)
     expected_points: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    # What the judgment saw, frozen: each candidate's intel with the game lines and their age,
+    # research overrides, rejected coach adjustments. Lines are refetched hourly and overwritten.
+    inputs: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _now()
 
 
