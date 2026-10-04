@@ -62,8 +62,14 @@ def test_lanes_split_kickoff_critical_jobs_from_the_rest(db):
     queue.enqueue(db, "gm_notes", {}, idempotency_key="slow", priority=queue.URGENT)
     queue.enqueue(db, "status_check", {"slug": "a"}, idempotency_key="fast", priority=queue.URGENT)
     queue.enqueue(db, "execute", {}, idempotency_key="exec", priority=queue.URGENT)
-    fast = [queue.claim(db, "w", 60, kinds=queue.FAST_KINDS) for _ in range(3)]
-    assert [j.kind if j else None for j in fast] == ["status_check", "execute", None]
+    queue.enqueue(db, "policy_check", {}, idempotency_key="policy", priority=queue.URGENT)
+    fast = [queue.claim(db, "w", 60, kinds=queue.FAST_KINDS) for _ in range(4)]
+    assert [j.kind if j else None for j in fast] == [
+        "status_check",
+        "execute",
+        "policy_check",
+        None,
+    ]
     slow = queue.claim(db, "w", 60, exclude=queue.FAST_KINDS)
     assert slow.kind == "gm_notes"
     assert queue.claim(db, "w", 60, exclude=queue.FAST_KINDS) is None
