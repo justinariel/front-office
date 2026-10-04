@@ -11,7 +11,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ToolOutput
+from pydantic_ai.exceptions import ModelHTTPError
 
 from front_office.db.models import AgentReport, ModelCall
 from front_office.db.session import session_scope
@@ -22,27 +23,63 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# USD per million tokens (input, output), published 2026-09-12. Cache rates handled as input.
-PRICES: dict[str, tuple[float, float]] = {
-    "claude-fable-5-1": (10.0, 50.0),
-    "claude-opus-5": (5.0, 25.0),
-    "claude-sonnet-5": (2.0, 10.0),
-    "claude-haiku-4-5": (1.0, 5.0),
-    "gpt-6-astra": (10.0, 50.0),
-    "gpt-5.6-sol": (4.0, 20.0),
-    "gpt-5.6-terra": (2.0, 12.0),
-    "gpt-5.6-luna": (0.20, 1.20),
+# USD per million tokens (input, output, cached input), checked 2026-10-04 (D51). Cache writes bill
+# at 1.25x input for the 5-minute TTL and 2x for the 1-hour one. Looked up by longest prefix, so a
+# dated snapshot id prices like its alias.
+PRICES: dict[str, tuple[float, float, float]] = {
+    "claude-fable-5-1": (10.0, 50.0, 0.25),
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-opus-5": (5.0, 25.0, 0.50),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.20),
+    "claude-sonnet-5": (2.0, 10.0, 0.20),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
+    "gpt-6-astra": (10.0, 50.0, 1.00),
+    "gpt-6.1-sol": (2.0, 10.0, 0.10),
+    "gpt-6-sol": (2.0, 10.0, 0.20),
+    "gpt-6-luna": (0.10, 0.50, 0.01),
+    "gpt-5.6-sol": (4.0, 20.0, 0.40),
+    "gpt-5.6-terra": (2.0, 12.0, 0.20),
+    "gpt-5.6-luna": (0.20, 1.20, 0.02),
 }
+WEB_SEARCH_USD = 0.01  # $10 per thousand searches, both providers
 
 ROLE_MODELS: dict[str, str] = {
-    "gm": "anthropic:claude-opus-5",  # chat stays fast
-    "personnel": "anthropic:claude-sonnet-5",  # D49: cost over "smartest possible"
-    "head_coach": "anthropic:claude-sonnet-5",  # explains a lineup the optimizer computed
-    "gm_notes": "anthropic:claude-sonnet-5",  # short news notes in the GM's voice
-    "game_update": "anthropic:claude-sonnet-5",  # game-day score blurbs
+    "gm": "anthropic:claude-opus-5-5",  # chat and playbook drafts (D51)
+    "personnel": "anthropic:claude-sonnet-5-5",  # D49: cost over "smartest possible"
+    "head_coach": "anthropic:claude-sonnet-5-5",  # explains a lineup the optimizer computed
+    "gm_notes": "anthropic:claude-sonnet-5-5",  # short news notes in the GM's voice
+    "game_update": "anthropic:claude-sonnet-5-5",  # game-day score blurbs
+    "scout_briefing": "anthropic:claude-sonnet-5-5",
+    "research": "anthropic:claude-sonnet-5-5",  # injury web research for flagged players
+    "scout_triage": "openai:gpt-6-luna",
+    "reviewer": "openai:gpt-6.1-sol",  # second opinion stays another family (D49)
+}
+
+# Thinking effort per Anthropic role (D51). Thinking bills as output, so this is the main lever
+# on what a call costs; the 5.5 models default to medium (Opus) and high (Sonnet).
+ROLE_EFFORT: dict[str, str] = {
+    "gm": "medium",
+    "personnel": "high",
+    "head_coach": "medium",
+    "gm_notes": "low",
+    "game_update": "low",
+    "scout_briefing": "low",
+    "research": "low",
+}
+
+# The model each migrated role ran on before D51, retried once with the old request shape when
+# the new one is rejected (HTTP 400). pydantic-ai 2.54 asks every adaptive-thinking Claude model
+# for structured answers as native JSON rather than through an output tool, and Anthropic documents
+# native JSON as incompatible with citations, which web search always produces. The spend report
+# shows a fallback as its own row.
+ROLE_FALLBACKS: dict[str, str] = {
+    "gm": "anthropic:claude-opus-5",
+    "personnel": "anthropic:claude-sonnet-5",
+    "head_coach": "anthropic:claude-sonnet-5",
+    "gm_notes": "anthropic:claude-sonnet-5",
+    "game_update": "anthropic:claude-sonnet-5",
     "scout_briefing": "anthropic:claude-sonnet-5",
-    "scout_triage": "openai:gpt-5.6-luna",
-    "reviewer": "openai:gpt-5.6-sol",  # second opinion stays another family (D49)
+    "research": "anthropic:claude-sonnet-5",
 }
 
 
@@ -61,6 +98,8 @@ def build_model(spec: str, effort: str | None = None):
             anthropic_cache_instructions="1h",
             anthropic_cache_tool_definitions="1h",
         )
+        if effort:
+            ms["anthropic_effort"] = effort
         return AnthropicModel(
             model_name, provider=AnthropicProvider(api_key=settings.anthropic_api_key)
         ), ms
@@ -72,6 +111,11 @@ def build_model(spec: str, effort: str | None = None):
             model_name, provider=OpenAIProvider(api_key=settings.openai_api_key)
         ), None
     raise ValueError(f"unknown provider in {spec!r}")
+
+
+def role_model(role: str, effort: str | None = None):
+    """The role's model and settings, at the role's effort unless one is passed."""
+    return build_model(ROLE_MODELS[role], effort or ROLE_EFFORT.get(role))
 
 
 def web_search(max_uses: int = 4):
@@ -105,24 +149,72 @@ def load_doctrine() -> str:
     return (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
 
 
+def price(model_name: str) -> tuple[float, float, float]:
+    """Rates for a model id, matched on the longest known prefix; unknown ids price at zero."""
+    key = max((k for k in PRICES if model_name.startswith(k)), key=len, default=None)
+    if key is None:
+        log.warning("no price for model %r; its calls are recorded at $0", model_name)
+        return (0.0, 0.0, 0.0)
+    return PRICES[key]
+
+
 def cost_usd(
     model_name: str,
     input_tokens: int,
     output_tokens: int,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    *,
+    cache_write_1h_tokens: int = 0,
+    web_searches: int = 0,
 ) -> Decimal:
-    """Cache reads bill at 0.1x the input rate and writes at 1.25x (5m) or 2x (1h); usage does
-    not split writes by TTL, so writes are priced at 1.25x — the 1h instruction prefix writes
-    are small next to message-cache writes."""
-    pin, pout = PRICES.get(model_name, (0.0, 0.0))
+    """`input_tokens` is pydantic-ai's total, which already counts cache reads and writes, so
+    only the remainder bills at the full input rate."""
+    pin, pout, pread = price(model_name)
+    fresh = max(input_tokens - cache_read_tokens - cache_write_tokens, 0)
+    write_5m = max(cache_write_tokens - cache_write_1h_tokens, 0)
     usd = (
-        input_tokens * pin
+        fresh * pin
         + output_tokens * pout
-        + cache_read_tokens * pin * 0.1
-        + cache_write_tokens * pin * 1.25
-    ) / 1_000_000
+        + cache_read_tokens * pread
+        + write_5m * pin * 1.25
+        + cache_write_1h_tokens * pin * 2
+    ) / 1_000_000 + web_searches * WEB_SEARCH_USD
     return Decimal(str(round(usd, 5)))
+
+
+def run_usage(result, default_model: str) -> tuple[str, dict[str, int], Decimal]:
+    """Tokens and cost of one agent run, priced per response at the model that served it, so a
+    fallback bills at its own rate. Returns the model that served the final response."""
+    from pydantic_ai.messages import ModelResponse
+
+    tokens = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0, "cache_write": 0}
+    searches = 0
+    cost = Decimal(0)
+    served = default_model
+    for msg in result.new_messages():
+        if not isinstance(msg, ModelResponse):
+            continue
+        u = msg.usage
+        served = msg.model_name or default_model
+        n_search = int(getattr(u, "web_searches", 0) or 0)
+        tokens["input_tokens"] += u.input_tokens
+        tokens["output_tokens"] += u.output_tokens
+        tokens["cache_read"] += u.cache_read_tokens
+        tokens["cache_write"] += u.cache_write_tokens
+        searches += n_search
+        cost += cost_usd(
+            served,
+            u.input_tokens,
+            u.output_tokens,
+            u.cache_read_tokens,
+            u.cache_write_tokens,
+            cache_write_1h_tokens=int(getattr(u, "cache_write_1h_tokens", 0) or 0),
+            web_searches=n_search,
+        )
+    if searches:
+        tokens["web_searches"] = searches
+    return served, tokens, cost
 
 
 def run_recorded(
@@ -140,14 +232,24 @@ def run_recorded(
     spec = ROLE_MODELS[role]
     provider_name, model_name = spec.split(":", 1)
     t0 = time.monotonic()
-    result = agent.run_sync(prompt, model_settings=model_settings)
+    try:
+        result = agent.run_sync(prompt, model_settings=model_settings)
+    except ModelHTTPError as e:
+        fallback = ROLE_FALLBACKS.get(role)
+        if fallback is None or e.status_code != 400:
+            raise
+        log.warning(
+            "%s: %s rejected the request (%s); retrying on %s", role, model_name, e, fallback
+        )
+        # The pre-D51 request shape: the answer through an output tool, not native JSON.
+        with agent.override(model=build_model(fallback)[0]):
+            result = agent.run_sync(
+                prompt, model_settings=model_settings, output_type=ToolOutput(agent.output_type)
+            )
     latency_ms = int((time.monotonic() - t0) * 1000)
-    usage = result.usage() if callable(result.usage) else result.usage
-    itok = int(getattr(usage, "input_tokens", 0) or 0)
-    otok = int(getattr(usage, "output_tokens", 0) or 0)
-    cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
-    cwrite = int(getattr(usage, "cache_write_tokens", 0) or 0)
-    cost = cost_usd(model_name, itok, otok, cread, cwrite)
+    model_name, tokens, cost = run_usage(result, model_name)
+    itok, otok = tokens["input_tokens"], tokens["output_tokens"]
+    cread, cwrite = tokens["cache_read"], tokens["cache_write"]
     output = result.output
     with session_scope() as session:
         report = AgentReport(
@@ -162,12 +264,7 @@ def run_recorded(
             if hasattr(output, "model_dump")
             else {"text": str(output)},
             sources=(input_ref or {}).get("sources", []),
-            usage={
-                "input_tokens": itok,
-                "output_tokens": otok,
-                "cache_read": cread,
-                "cache_write": cwrite,
-            },
+            usage=tokens,
             cost_usd=cost,
             latency_ms=latency_ms,
         )

@@ -10,10 +10,9 @@ from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
-    ROLE_MODELS,
-    build_model,
     compact_json,
     load_prompt,
+    role_model,
     run_recorded,
 )
 from front_office.agents.context import roster_context
@@ -61,7 +60,7 @@ class PlaybookDraft(BaseModel):
 def _agent() -> tuple[Agent, object, str]:
     instructions, prompt_hash = load_prompt("gm")
     doctrine = (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
-    model, settings = build_model(ROLE_MODELS["gm"])
+    model, settings = role_model("gm", effort="high")  # drafts are rare and worth the thought
     agent = Agent(
         model, output_type=PlaybookDraft, instructions=instructions + "\n\nDOCTRINE:\n" + doctrine
     )

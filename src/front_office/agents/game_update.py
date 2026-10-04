@@ -11,10 +11,9 @@ from pydantic_ai import Agent
 from sqlalchemy import select
 
 from front_office.agents.base import (
-    ROLE_MODELS,
-    build_model,
     compact_json,
     load_prompt,
+    role_model,
     run_recorded,
 )
 from front_office.analysis.gameday import GAME_LENGTH
@@ -98,7 +97,7 @@ def game_day_update(slug: str, label: str) -> dict[str, Any]:
         "open_cards": open_cards,
     }
     instructions, prompt_hash = load_prompt("gm")
-    model, ms = build_model(ROLE_MODELS["game_update"])
+    model, ms = role_model("game_update")
     agent = Agent(
         model,
         output_type=Update,
