@@ -22,8 +22,9 @@ BACKGROUND = 20
 EXECUTION_KINDS = frozenset({"execute", "reconcile"})
 
 # Kickoff-critical jobs run in their own lane so a long model call never holds them up (D53):
-# a status check has 90 seconds, and an approved swap has the kickoff lock.
-FAST_KINDS = frozenset({"status_check"}) | EXECUTION_KINDS
+# a status check has 90 seconds, a policy check fires at once for a late scratch, and an
+# approved swap has the kickoff lock. None of them calls a model.
+FAST_KINDS = frozenset({"status_check", "policy_check"}) | EXECUTION_KINDS
 
 
 def enqueue(
