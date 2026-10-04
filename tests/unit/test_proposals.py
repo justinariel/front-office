@@ -218,3 +218,33 @@ def test_force_supersedes_a_card_with_the_same_moves(db, team):
     )
     assert outcome == "superseded" and p.id != first.id and p.version == first.version + 1
     assert p.supersedes_id == first.id and db.get(Proposal, first.id).status == "superseded"
+
+
+def test_proposal_creation_is_serialized_per_team_and_kind(db, engine):
+    """A second creator for the same team and kind waits until the first commits."""
+    from sqlalchemy import text
+
+    acct = EspnAccount(name="lock", secret_ref="espn:lock")
+    db.add(acct)
+    db.flush()
+    team = Team(slug="lock", league_id=1, espn_team_id=1, team_name="L", account_id=acct.id)
+    db.add(team)
+    db.flush()
+    create_or_supersede(
+        db,
+        team_id=team.id,
+        kind="lineup",
+        scoring_period=1,
+        items=[{"type": "MOVE", "player_id": 1, "from_slot": 20, "to_slot": 2}],
+        reasoning="r",
+        expected_gain=1.0,
+        sources=[],
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        report_id=None,
+    )
+    probe = "select pg_try_advisory_xact_lock(:t, hashtext(:k))"
+    with engine.connect() as other:
+        held = other.execute(text(probe), {"t": team.id, "k": "lineup"}).scalar()
+        free = other.execute(text(probe), {"t": team.id, "k": "add_drop"}).scalar()
+        other.rollback()
+    assert held is False and free is True

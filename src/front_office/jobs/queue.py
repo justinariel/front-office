@@ -21,6 +21,10 @@ BACKGROUND = 20
 # Execution-class jobs are never rerun blindly after a lease expires (DESIGN 11.3).
 EXECUTION_KINDS = frozenset({"execute", "reconcile"})
 
+# Kickoff-critical jobs run in their own lane so a long model call never holds them up (D53):
+# a status check has 90 seconds, and an approved swap has the kickoff lock.
+FAST_KINDS = frozenset({"status_check"}) | EXECUTION_KINDS
+
 
 def enqueue(
     session: Session,
@@ -51,14 +55,25 @@ def enqueue(
     return job
 
 
-def claim(session: Session, worker_id: str, lease_seconds: int) -> Job | None:
-    """Claim the highest-priority runnable job with SKIP LOCKED and a fresh owner token."""
+def claim(
+    session: Session,
+    worker_id: str,
+    lease_seconds: int,
+    *,
+    kinds: frozenset[str] | None = None,
+    exclude: frozenset[str] = frozenset(),
+) -> Job | None:
+    """Claim the highest-priority runnable job with SKIP LOCKED and a fresh owner token,
+    optionally only of `kinds` or not of `exclude` (the worker's two lanes)."""
     token = str(uuid.uuid4())
     now = datetime.now(UTC)
+    runnable = select(Job.id).where(Job.status == "queued", Job.run_at <= now)
+    if kinds is not None:
+        runnable = runnable.where(Job.kind.in_(kinds))
+    if exclude:
+        runnable = runnable.where(Job.kind.not_in(exclude))
     candidate = (
-        select(Job.id)
-        .where(Job.status == "queued", Job.run_at <= now)
-        .order_by(Job.priority, Job.run_at, Job.id)
+        runnable.order_by(Job.priority, Job.run_at, Job.id)
         .limit(1)
         .with_for_update(skip_locked=True)
         .scalar_subquery()
