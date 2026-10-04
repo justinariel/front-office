@@ -12,7 +12,7 @@ from front_office.agents.base import REPO_ROOT
 from front_office.analysis.intel import Intel
 from front_office.analysis.upgrades import _proj, clears_waivers_likelihood
 from front_office.chat.cards import post_decision_card
-from front_office.db.models import EspnAccount, Proposal, Team
+from front_office.db.models import Approval, EspnAccount, Proposal, Team
 from front_office.db.session import get_setting, session_scope
 from front_office.espn.reads import EspnReadClient
 from front_office.espn.store import store_snapshot
@@ -20,6 +20,57 @@ from front_office.projections.ingest import roster_players
 from front_office.proposals.service import create_or_supersede
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
+
+REFUSAL_DAYS = 14
+
+
+def refused_moves(session, team_id: int, days: int = REFUSAL_DAYS) -> list[dict[str, Any]]:
+    """Add/drop and waiver cards the owner rejected in the last `days`, newest first."""
+    since = datetime.now(UTC) - timedelta(days=days)
+    rows = session.execute(
+        select(Proposal, Approval.created_at)
+        .join(Approval, Approval.proposal_id == Proposal.id)
+        .where(
+            Proposal.team_id == team_id,
+            Proposal.kind.in_(("add_drop", "waiver")),
+            Approval.decision == "reject",
+            Approval.created_at >= since,
+        )
+        .order_by(Approval.created_at.desc())
+    ).all()
+    out = []
+    for proposal, refused_at in rows:
+        add = next((i for i in proposal.items if i.get("type") == "ADD"), {})
+        drop = next((i for i in proposal.items if i.get("type") == "DROP"), {})
+        out.append(
+            {
+                "add": add.get("name"),
+                "drop": drop.get("name"),
+                "drop_status": drop.get("status"),
+                "refused": refused_at.date().isoformat(),
+            }
+        )
+    return out
+
+
+def refused_drop(
+    drop_name: str | None, refused: list[dict[str, Any]], roster: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The owner's recent refusal of dropping this player, unless the player's status changed
+    since. A refusal recorded without a status (cards before D52) holds for the whole window."""
+    if not drop_name:
+        return None
+    wanted = drop_name.strip().lower()
+    now_status = next(
+        (p.get("injury_status") for p in roster if (p.get("name") or "").lower() == wanted), None
+    )
+    for r in refused:
+        if (r.get("drop") or "").lower() != wanted:
+            continue
+        if r.get("drop_status") and now_status and r["drop_status"] != now_status:
+            continue
+        return r
+    return None
 
 
 def untouchables(slug: str) -> set[str]:
@@ -127,7 +178,15 @@ def propose_add_drop(
 
     items = [{"type": "ADD", "player_id": add_id, "name": fa["player"]["fullName"]}]
     if drop:
-        items.append({"type": "DROP", "player_id": drop.player_id, "name": drop.name})
+        # The status rides along so a refused drop can be re-proposed once it changes.
+        items.append(
+            {
+                "type": "DROP",
+                "player_id": drop.player_id,
+                "name": drop.name,
+                "status": drop.injury_status,
+            }
+        )
     expires_at = datetime.now(UTC) + timedelta(hours=24)
     gain = round((add_ssn or 0) - (drop_ssn or 0), 1)
     verb = "Claim" if kind == "waiver" else "Add"

@@ -17,6 +17,7 @@ from front_office.analysis.upgrades import scan
 from front_office.db.models import EspnAccount, LeagueSnapshot, NewsItem, Player, Team
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import EspnReadClient
+from front_office.proposals.roster import refused_drop, refused_moves
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
@@ -81,6 +82,7 @@ def personnel_context(slug: str) -> dict[str, Any]:
         intel = Intel.load(s, int(payload["seasonId"]), int(payload["scoringPeriodId"]))
         roster = roster_context(payload, espn_team_id, session=s, intel=intel)["roster"]
         watch = watchlist(s)
+        refused = refused_moves(s, team.id)
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     result = scan(reads, payload, league_id, espn_team_id, intel=intel, extra=watch)
     return {
@@ -96,6 +98,7 @@ def personnel_context(slug: str) -> dict[str, Any]:
         ],
         "playbook": playbook,
         "owner_notes": notes,
+        "owner_refused": refused,
     }
 
 
@@ -152,6 +155,28 @@ def roster_scan(slug: str, trigger: str | None = None) -> dict[str, Any]:
             "opportunities": len(opportunities),
             "posted": False,
             "reason": "personnel holds",
+            "report_id": report_id,
+        }
+    # Checked before the add is marked seen, so it can return with another drop.
+    refusal = refused_drop(decision.drop, ctx["owner_refused"], ctx["roster"])
+    if refusal:
+        reason = f"the owner refused dropping {decision.drop} on {refusal['refused']}"
+        record_personnel(
+            slug,
+            {
+                "decision": "hold",
+                "trigger": trigger,
+                "add": decision.add,
+                "drop": decision.drop,
+                "confidence": decision.confidence,
+                "reason": decision.reasons[0] if decision.reasons else None,
+                "not_posted": reason,
+            },
+        )
+        return {
+            "opportunities": len(opportunities),
+            "posted": False,
+            "reason": reason,
             "report_id": report_id,
         }
     with session_scope() as s:

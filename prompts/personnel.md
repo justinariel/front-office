@@ -25,6 +25,11 @@ value in a one-QB league.
 When `trigger` is present, the scan is running because of news or the Tuesday waiver window rather
 than the clock; it says what to weigh first. Without it, this is the 7:00 am daily pass.
 
+`owner_refused` lists the add/drop and waiver cards the owner rejected in the last two weeks, with
+the dropped player's injury status at the time. A rejection is the owner's answer on that drop: a
+card that drops a player listed there is not posted unless that injury status has changed since, so
+pick another drop or hold, and do not re-propose a rejected add without new evidence.
+
 Output: the decision, the horizon it serves, a confidence (0-100) that the move improves our chance
 to win the league, reasons as one line each with numbers, and one line per lens under `lenses`
 ("Role: ...", "Situation: ...", "Health: ...", "Schedule: ...", "Market: ...", "Fit: ..."). If you

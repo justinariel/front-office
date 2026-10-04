@@ -22,14 +22,24 @@ from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
+from front_office.projections.ingest import BENCH, IR, roster_players
 from front_office.settings import get_settings
 
 NOTE_INSTRUCTIONS = (
     "\n\nYou are writing a short note to the owner about news the Scout flagged. Say what it "
     "means for this team and what you intend to do. Only claim an action you can take now, which "
     "is a lineup change. Roster adds and drops are proposals for later: say 'I want to', not "
-    "'I am'. If nothing changes what we should do, set worth_telling false."
+    "'I am'. If nothing changes what we should do, set worth_telling false. A confirmation that "
+    "nothing changed (active as expected, role unchanged) is not worth telling."
 )
+
+QUIET_INTENTS = ("watch", "none")
+
+
+def bench_only_no_action(intent: str, named: set[int], benched: set[int]) -> bool:
+    """A note that intends nothing about players who are all on our bench or IR says nothing the
+    owner can use; the prompt asks the model to stay quiet, and this holds when it does not."""
+    return intent in QUIET_INTENTS and bool(named) and named <= benched
 
 
 class Note(BaseModel):
@@ -64,6 +74,8 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             for r in rows
         ]
         ctx: dict[str, Any] = {"news": items}
+        named = {int(pid) for r in rows for pid in (r.player_ids or [])}
+        benched: set[int] = set()
         channel_id = None
         if team:
             snap = session.execute(
@@ -73,6 +85,11 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
                 .limit(1)
             ).scalar_one()
             ctx["team"] = roster_context(snap.payload, team.espn_team_id)
+            benched = {
+                p.player_id
+                for p in roster_players(snap.payload, team.espn_team_id)
+                if p.slot in (BENCH, IR)
+            }
             ctx["playbook"] = (REPO_ROOT / "playbook" / f"{team.slug}.md").read_text()[:6000]
             channel_id = team.discord_channel_id
         row_ids = [r.id for r in rows]
@@ -97,6 +114,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         model_settings=ms,
     )
 
+    quiet = note.worth_telling and bench_only_no_action(note.intent, named, benched)
     with session_scope() as session:
         for rid in row_ids:
             r = session.get(NewsItem, rid)
@@ -104,7 +122,8 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
                 **(r.triage or {}),
                 "notified_at": datetime.now(UTC).isoformat(),
                 "note_report_id": report_id,
-                "worth_telling": note.worth_telling,
+                "worth_telling": note.worth_telling and not quiet,
+                **({"suppressed": "bench, no action"} if quiet else {}),
             }
         if note.worth_telling and note.intent == "propose_lineup" and team:
             from front_office.jobs.queue import URGENT, enqueue
@@ -116,7 +135,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
                 idempotency_key=f"lineup_proposal:{team.slug}:note-{report_id}",
                 priority=URGENT,
             )
-    if note.worth_telling and channel_id and settings.discord_bot_token:
+    if note.worth_telling and not quiet and channel_id and settings.discord_bot_token:
         text = f"**{note.headline}**\n" + "\n".join(f"• {b}" for b in note.bullets[:3])
         if note.intent == "propose_lineup":
             text += "\nA lineup card follows if the numbers agree."
@@ -127,4 +146,6 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         post_message(settings.discord_bot_token, channel_id, text, role="gm")
         log_channel_post(channel_id, text)
         return {"posted": True, "intent": note.intent, "report_id": report_id}
+    if quiet:
+        return {"posted": False, "intent": note.intent, "reason": "bench, no action"}
     return {"posted": False, "intent": note.intent, "worth_telling": note.worth_telling}
