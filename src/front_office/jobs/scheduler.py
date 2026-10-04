@@ -10,7 +10,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import select
 
-from front_office.db.models import Team
+from front_office.db.models import Job, Team
 from front_office.db.session import session_scope
 from front_office.jobs.queue import BACKGROUND, NORMAL, URGENT, enqueue, occurrence_key
 from front_office.settings import get_settings
@@ -83,23 +83,41 @@ def enqueue_claim_pass() -> None:
         )
 
 
+def enqueue_status_check(session, slug: str, now: datetime):
+    """Queue a status check unless one for the team is already waiting: that one reads fresh data
+    when it runs, so a second only adds to the line. It keeps its own deadline, so a stuck lane
+    still shows on the watchdog."""
+    waiting = session.execute(
+        select(Job.id)
+        .where(
+            Job.kind == "status_check",
+            Job.status == "queued",
+            Job.payload["slug"].astext == slug,
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    if waiting:
+        return None
+    bucket = now.strftime("%Y%m%dT%H%M") + ("a" if now.second < 30 else "b")
+    return enqueue(
+        session,
+        "status_check",
+        {"slug": slug},
+        idempotency_key=f"status_check:{slug}:{bucket}",
+        priority=URGENT,
+        deadline=now + timedelta(seconds=90),
+        max_attempts=1,
+    )
+
+
 def kickoff_tick() -> None:
     """Every 30 seconds: queue a status check for each team with a starter near kickoff."""
     from front_office.news.kickoff import active_windows
 
     now = datetime.now(UTC)
-    bucket = now.strftime("%Y%m%dT%H%M") + ("a" if now.second < 30 else "b")
     for w in active_windows(now):
         with session_scope() as session:
-            enqueue(
-                session,
-                "status_check",
-                {"slug": w["slug"]},
-                idempotency_key=f"status_check:{w['slug']}:{bucket}",
-                priority=URGENT,
-                deadline=now + timedelta(seconds=90),
-                max_attempts=1,
-            )
+            enqueue_status_check(session, w["slug"], now)
 
 
 def enqueue_briefing() -> None:

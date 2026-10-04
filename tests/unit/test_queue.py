@@ -56,3 +56,26 @@ def test_reclaim_expired_requeues_research_and_stalls_execution(db):
 def test_occurrence_key_is_minute_granular():
     t = datetime(2026, 9, 13, 14, 30, 45, tzinfo=UTC)
     assert queue.occurrence_key("league_sync", "x", t) == "league_sync:x:20260913T1430"
+
+
+def test_lanes_split_kickoff_critical_jobs_from_the_rest(db):
+    queue.enqueue(db, "gm_notes", {}, idempotency_key="slow", priority=queue.URGENT)
+    queue.enqueue(db, "status_check", {"slug": "a"}, idempotency_key="fast", priority=queue.URGENT)
+    queue.enqueue(db, "execute", {}, idempotency_key="exec", priority=queue.URGENT)
+    fast = [queue.claim(db, "w", 60, kinds=queue.FAST_KINDS) for _ in range(3)]
+    assert [j.kind if j else None for j in fast] == ["status_check", "execute", None]
+    slow = queue.claim(db, "w", 60, exclude=queue.FAST_KINDS)
+    assert slow.kind == "gm_notes"
+    assert queue.claim(db, "w", 60, exclude=queue.FAST_KINDS) is None
+
+
+def test_one_status_check_waits_per_team(db):
+    from front_office.jobs.scheduler import enqueue_status_check
+
+    t0 = datetime(2026, 10, 4, 20, 0, 5, tzinfo=UTC)
+    first = enqueue_status_check(db, "a", t0)
+    assert first is not None and first.deadline == t0 + timedelta(seconds=90)
+    assert enqueue_status_check(db, "a", t0 + timedelta(seconds=30)) is None, "one is waiting"
+    assert enqueue_status_check(db, "b", t0 + timedelta(seconds=30)) is not None
+    queue.claim(db, "w", 60, kinds=frozenset({"status_check"}))  # a's check starts running
+    assert enqueue_status_check(db, "a", t0 + timedelta(seconds=60)) is not None

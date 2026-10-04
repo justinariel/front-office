@@ -1,4 +1,4 @@
-"""The single worker process: heartbeat, job loop, lease reclaim, scheduler, Discord bot."""
+"""The single worker process: heartbeat, two job lanes, lease reclaim, scheduler, Discord bot."""
 
 from __future__ import annotations
 
@@ -87,11 +87,17 @@ async def _run_job(job_id: int, kind: str, payload: dict, token: str, lease: int
         ka.cancel()
 
 
-async def job_loop(worker_id: str, lease: int) -> None:
+async def job_loop(
+    worker_id: str,
+    lease: int,
+    *,
+    kinds: frozenset[str] | None = None,
+    exclude: frozenset[str] = frozenset(),
+) -> None:
     while True:
         try:
             with session_scope() as session:
-                job = queue.claim(session, worker_id, lease)
+                job = queue.claim(session, worker_id, lease, kinds=kinds, exclude=exclude)
                 if job is None:
                     await asyncio.sleep(1)
                     continue
@@ -108,7 +114,13 @@ async def run_worker() -> None:
     log.info("front office worker %s starting as %s", __version__, settings.worker_id)
     tasks = [
         asyncio.create_task(heartbeat_loop(settings.worker_id, settings.heartbeat_seconds)),
-        asyncio.create_task(job_loop(settings.worker_id, settings.job_lease_seconds)),
+        # Two lanes: kickoff-critical jobs never wait behind a model call (D53).
+        asyncio.create_task(
+            job_loop(settings.worker_id, settings.job_lease_seconds, kinds=queue.FAST_KINDS)
+        ),
+        asyncio.create_task(
+            job_loop(settings.worker_id, settings.job_lease_seconds, exclude=queue.FAST_KINDS)
+        ),
         asyncio.create_task(reclaim_loop()),
     ]
     sched = build_scheduler()

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -46,6 +46,13 @@ def create_or_supersede(
 
     force supersedes an open card even when the items match: the same moves can come with a
     different recommendation (the Head Coach backing them, or dissenting)."""
+    # Serialize creators for one team and kind until this transaction commits: a status check
+    # and a note-triggered lineup run can land together, and each must see the other's card.
+    # The two-key form keeps clear of the executor's single-key account locks.
+    session.execute(
+        text("select pg_advisory_xact_lock(:team, hashtext(:kind))"),
+        {"team": team_id, "kind": kind},
+    )
     existing = open_proposal(session, team_id, kind)
     if existing and not force and canonical_items(existing.items) == canonical_items(items):
         return existing, "unchanged"
