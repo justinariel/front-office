@@ -8,11 +8,10 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
 from front_office.agents.base import (
-    ROLE_MODELS,
-    build_model,
     compact_json,
     load_doctrine,
     load_prompt,
+    role_model,
     run_recorded,
 )
 from front_office.optimizer.judgment import NEAR_TIE
@@ -57,7 +56,7 @@ def explain(
     team_id: int, context: dict[str, Any], prompt_hash_extra: str = ""
 ) -> tuple[LineupExplanation, int]:
     instructions, prompt_hash = load_prompt("head_coach")
-    model, settings = build_model(ROLE_MODELS["head_coach"])
+    model, settings = role_model("head_coach")
     agent = Agent(
         model,
         output_type=LineupExplanation,

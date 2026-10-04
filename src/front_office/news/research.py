@@ -14,14 +14,12 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from sqlalchemy import select
 
-from front_office.agents.base import build_model, load_prompt, run_recorded, web_search
+from front_office.agents.base import load_prompt, role_model, run_recorded, web_search
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
 from front_office.projections.ingest import roster_players
 
 log = logging.getLogger(__name__)
-
-RESEARCH_MODEL = "anthropic:claude-sonnet-5"
 
 
 class Availability(BaseModel):
@@ -34,7 +32,7 @@ class Availability(BaseModel):
 
 def _agent() -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("scout")
-    model, settings = build_model(RESEARCH_MODEL)
+    model, settings = role_model("research")
     agent = Agent(
         model,
         output_type=Availability,
@@ -96,7 +94,7 @@ def research_flagged(max_players: int = 8, min_age_hours: int = 20) -> dict[str,
         )
         try:
             verdict, report_id = run_recorded(
-                "scout_briefing",
+                "research",
                 agent,
                 prompt,
                 team_id=team_id,

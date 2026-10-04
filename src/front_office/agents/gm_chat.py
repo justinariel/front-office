@@ -12,15 +12,21 @@ from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    ThinkingPart,
+    UserPromptPart,
+)
 from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
     ROLE_MODELS,
-    build_model,
     in_fresh_thread,
     load_prompt,
+    role_model,
     web_search,
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
@@ -85,6 +91,22 @@ def _strip_media(messages: list) -> list:
             if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
                 gone = "(attachment from this message is no longer available)"
                 part.content = [c if isinstance(c, str) else gone for c in part.content]
+    return messages
+
+
+def _strip_thinking(messages: list) -> list:
+    """Drop earlier turns' thinking before persisting history.
+
+    The 5.5 models bind each thinking block to the exact conversation before it, and
+    _strip_situation edits that conversation, so a replayed block would be rejected (or
+    dropped after a failed request). Old reasoning also bills as input on every later turn.
+    A response that is only thinking keeps it, so no assistant turn goes empty.
+    """
+    for msg in messages:
+        if isinstance(msg, ModelResponse):
+            kept = [p for p in msg.parts if not isinstance(p, ThinkingPart)]
+            if kept:
+                msg.parts = kept
     return messages
 
 
@@ -215,7 +237,7 @@ def _team(session, slug: str | None) -> Team:
 def build_gm_agent() -> tuple[Agent, Any, str]:
     instructions, prompt_hash = load_prompt("gm")
     doctrine = (REPO_ROOT / "playbook" / "DOCTRINE.md").read_text()
-    model, settings = build_model(ROLE_MODELS["gm"])
+    model, settings = role_model("gm")
     agent: Agent[Deps, str] = Agent(
         model,
         deps_type=Deps,
@@ -728,8 +750,9 @@ def chat(
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
         conv = s.get(Conversation, key)
+        # Stripped on load too: rows stored under Opus 5 still carry its thinking.
         history = (
-            _trim_history(ModelMessagesTypeAdapter.validate_python(conv.messages))
+            _strip_thinking(_trim_history(ModelMessagesTypeAdapter.validate_python(conv.messages)))
             if conv and conv.messages
             else []
         )
@@ -749,19 +772,13 @@ def chat(
         return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
 
     result = _run_with_recovery(run_once, history)
-    usage = result.usage() if callable(result.usage) else result.usage
-    from front_office.agents.base import cost_usd
+    from front_office.agents.base import run_usage
     from front_office.db.models import AgentReport, ModelCall
 
-    model_name = ROLE_MODELS["gm"].split(":", 1)[1]
-    itok, otok = (
-        int(getattr(usage, "input_tokens", 0) or 0),
-        int(getattr(usage, "output_tokens", 0) or 0),
-    )
-    cread = int(getattr(usage, "cache_read_tokens", 0) or 0)
-    cwrite = int(getattr(usage, "cache_write_tokens", 0) or 0)
-    cost = cost_usd(model_name, itok, otok, cread, cwrite)
-    messages = _strip_situation(_strip_media(_trim_history(result.all_messages())))
+    model_name, tokens, cost = run_usage(result, ROLE_MODELS["gm"].split(":", 1)[1])
+    itok, otok = tokens["input_tokens"], tokens["output_tokens"]
+    cread, cwrite = tokens["cache_read"], tokens["cache_write"]
+    messages = _strip_thinking(_strip_situation(_strip_media(_trim_history(result.all_messages()))))
     with session_scope() as s:
         conv = s.get(Conversation, key) or Conversation(key=key, team_slug=team_slug, messages=[])
         conv.messages = json.loads(ModelMessagesTypeAdapter.dump_json(messages))
@@ -776,12 +793,7 @@ def chat(
             prompt_hash=prompt_hash,
             input_ref={"conversation": key},
             output={"reply": result.output[:4000]},
-            usage={
-                "input_tokens": itok,
-                "output_tokens": otok,
-                "cache_read": cread,
-                "cache_write": cwrite,
-            },
+            usage=tokens,
             cost_usd=cost,
         )
         s.add(report)

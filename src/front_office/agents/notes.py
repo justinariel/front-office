@@ -11,10 +11,9 @@ from sqlalchemy import select
 
 from front_office.agents.base import (
     REPO_ROOT,
-    ROLE_MODELS,
-    build_model,
     compact_json,
     load_prompt,
+    role_model,
     run_recorded,
     web_search,
 )
@@ -79,7 +78,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
         row_ids = [r.id for r in rows]
 
     instructions, prompt_hash = load_prompt("gm")
-    model, ms = build_model(ROLE_MODELS["gm_notes"])
+    model, ms = role_model("gm_notes")
     agent = Agent(
         model,
         output_type=Note,

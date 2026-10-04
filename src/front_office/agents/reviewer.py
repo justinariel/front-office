@@ -10,10 +10,10 @@ from pydantic_ai import Agent
 
 from front_office.agents.base import (
     ROLE_MODELS,
-    build_model,
     compact_json,
     load_doctrine,
     load_prompt,
+    role_model,
     run_recorded,
     web_search,
 )
@@ -37,7 +37,7 @@ def _agent(output_type) -> tuple[Agent, Any, str]:
     # The stage note rides on the prompt, not in the instructions, so both stages share one
     # byte-stable prefix that the provider's prompt cache can reuse.
     instructions, prompt_hash = load_prompt("reviewer")
-    model, settings = build_model(ROLE_MODELS["reviewer"])
+    model, settings = role_model("reviewer")
     agent = Agent(
         model,
         output_type=output_type,

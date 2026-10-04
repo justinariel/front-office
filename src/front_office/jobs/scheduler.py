@@ -175,6 +175,8 @@ def enqueue_cookie_health() -> None:
 
 def build_scheduler() -> AsyncIOScheduler:
     tz = get_settings().timezone
+    # Every CronTrigger takes tz itself: a trigger built without one uses the host zone, not the
+    # scheduler's, so on Render (UTC) the 7:00 scan ran at midnight Pacific.
     sched = AsyncIOScheduler(timezone=tz)
     sched.add_job(
         enqueue_league_sync_all,
@@ -183,14 +185,20 @@ def build_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
     sched.add_job(
-        enqueue_prune, CronTrigger(hour=3, minute=0), id="prune_snapshots", replace_existing=True
+        enqueue_prune,
+        CronTrigger(timezone=tz, hour=3, minute=0),
+        id="prune_snapshots",
+        replace_existing=True,
     )
     sched.add_job(
-        plan_game_day, CronTrigger(hour=6, minute=5), id="plan_game_day", replace_existing=True
+        plan_game_day,
+        CronTrigger(timezone=tz, hour=6, minute=5),
+        id="plan_game_day",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_cookie_health,
-        CronTrigger(hour=6, minute=0),
+        CronTrigger(timezone=tz, hour=6, minute=0),
         id="cookie_health",
         replace_existing=True,
     )
@@ -199,13 +207,13 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     sched.add_job(
         enqueue_news_ingest,
-        CronTrigger(day_of_week="sun", hour="9-20", minute="15,30,45"),
+        CronTrigger(timezone=tz, day_of_week="sun", hour="9-20", minute="15,30,45"),
         id="news_ingest_sunday",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_research,
-        CronTrigger(hour=6, minute=30),
+        CronTrigger(timezone=tz, hour=6, minute=30),
         id="research_flagged",
         replace_existing=True,
     )
@@ -214,41 +222,44 @@ def build_scheduler() -> AsyncIOScheduler:
     )
     # The Personnel Director decides at 7:00 so the 7:45 briefing can carry his call in one line.
     sched.add_job(
-        enqueue_briefing, CronTrigger(hour=7, minute=45), id="briefing", replace_existing=True
+        enqueue_briefing,
+        CronTrigger(timezone=tz, hour=7, minute=45),
+        id="briefing",
+        replace_existing=True,
     )
     sched.add_job(
         enqueue_claim_pass,
-        CronTrigger(day_of_week="tue", hour=16, minute=0),
+        CronTrigger(timezone=tz, day_of_week="tue", hour=16, minute=0),
         id="claim_pass_tue",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_weekly_review,
-        CronTrigger(day_of_week="tue", hour=9, minute=0),
+        CronTrigger(timezone=tz, day_of_week="tue", hour=9, minute=0),
         id="weekly_review",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_spend_report,
-        CronTrigger(day_of_week="mon", hour=9, minute=0),
+        CronTrigger(timezone=tz, day_of_week="mon", hour=9, minute=0),
         id="spend_report",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_roster_scans,
-        CronTrigger(hour=7, minute=0),
+        CronTrigger(timezone=tz, hour=7, minute=0),
         id="roster_scan",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_lineup_proposals,
-        CronTrigger(day_of_week="thu", hour=9, minute=0),
+        CronTrigger(timezone=tz, day_of_week="thu", hour=9, minute=0),
         id="lineup_thu",
         replace_existing=True,
     )
     sched.add_job(
         enqueue_lineup_proposals,
-        CronTrigger(day_of_week="sun", hour=8, minute=45),
+        CronTrigger(timezone=tz, day_of_week="sun", hour=8, minute=45),
         id="lineup_sun",
         replace_existing=True,
     )

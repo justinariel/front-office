@@ -11,9 +11,9 @@ from sqlalchemy import select
 from front_office.agents.base import (
     REPO_ROOT,
     ROLE_MODELS,
-    build_model,
     compact_json,
     load_prompt,
+    role_model,
     run_recorded,
     web_search,
 )
@@ -137,7 +137,7 @@ def evaluate_trade(
         "owner_notes": notes,
     }
     instructions, prompt_hash = load_prompt("personnel")
-    model, ms = build_model(ROLE_MODELS["personnel"])
+    model, ms = role_model("personnel")
     agent = Agent(
         model,
         output_type=TradeVerdict,
