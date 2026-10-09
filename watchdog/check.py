@@ -1,7 +1,8 @@
 """Independent watchdog: a Render cron every two minutes with no dependency on the worker.
 
-Checks: stale heartbeat, Discord gateway gone deaf, owner messages the GM never answered,
-unreachable Postgres, urgent jobs past deadline, executions stuck in `sent`.
+Checks: stale heartbeat, Discord gateway gone deaf, GM channel history unreadable, unreachable
+Postgres, urgent jobs past deadline, executions stuck in `sent`. Owner messages the GM never
+answered are reported once each, in place and in #ops, as events rather than conditions.
 Alerts repeat on a backoff until the condition clears, then post a single recovery note.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -178,30 +180,79 @@ def owner_chat_channels(cur) -> dict[str, int]:
     return {k.split(":", 2)[2]: int(v["v"]) for k, v in cur.fetchall()}
 
 
-def check_unanswered(cur, now: datetime) -> str | None:
-    """Read each GM channel's recent history; tell the owner in place about anything dropped."""
+def _discord_get(url: str, headers: dict) -> httpx.Response | None:
+    """GET with a short retry for 429, 5xx and transport errors. None means unknown this run;
+    a 401/403/404 comes back as is, since retrying cannot fix it."""
+    for _ in range(3):
+        try:
+            r = httpx.get(url, headers=headers, timeout=15)
+        except httpx.HTTPError as e:
+            print(f"[discord read failed] {type(e).__name__}: {e}")
+            time.sleep(1)
+            continue
+        if r.status_code == 429:
+            try:
+                wait = float(r.json().get("retry_after", 1))
+            except Exception:  # noqa: BLE001
+                wait = 1.0
+            time.sleep(min(wait, 5))
+            continue
+        if r.status_code >= 500:
+            time.sleep(1)
+            continue
+        return r
+    return None
+
+
+def _chat_places(cur, headers: dict, now: datetime) -> list[tuple[str, int]]:
+    """GM channels plus their active threads with recent posts (cards' threads, chat threads)."""
+    channels = owner_chat_channels(cur)
+    places = [(f"#{name}", cid) for name, cid in channels.items()]
+    guild = _setting(cur, "discord:guild_id")
+    if not guild:
+        return places
+    r = _discord_get(f"{API}/guilds/{guild}/threads/active", headers)
+    if r is None or r.status_code >= 300:
+        return places
+    by_id = {cid: name for name, cid in channels.items()}
+    for t in r.json().get("threads", []):
+        parent = int(t.get("parent_id") or 0)
+        last = t.get("last_message_id")
+        if parent in by_id and last and now - snowflake_time(last) <= UNANSWERED_WINDOW:
+            places.append((f"#{by_id[parent]} thread {t.get('name', '')}"[:80], int(t["id"])))
+    return places
+
+
+def check_unanswered(cur, now: datetime) -> list[str]:
+    """Tell the owner, in place and once, about any message the GM dropped, and note each in
+    #ops once. A drop is an event, not a standing condition. Returns the GM channels the bot
+    cannot read (401/403/404), which is.
+    """
     owner = os.environ.get("FO_DISCORD_OWNER_ID") or _setting(cur, "discord:owner_id")
     since = _setting(cur, "discord:marks_since")
     route = bot_route()
     if not owner or not since or not route:
         print("[unanswered check skipped: no owner id, marking start, or bot route yet]")
-        return None
+        return []
     token, _ = route
     headers = {"Authorization": f"Bot {token}"}
     flagged = frozenset(str(i) for i in _setting(cur, FLAGGED_KEY) or [])
-    missed = []
-    for name, cid in owner_chat_channels(cur).items():
-        r = httpx.get(f"{API}/channels/{cid}/messages?limit=25", headers=headers, timeout=15)
+    unreadable = []
+    for where, cid in _chat_places(cur, headers, now):
+        r = _discord_get(f"{API}/channels/{cid}/messages?limit=25", headers)
+        if r is None:
+            continue  # unknown this run; the next run looks again
         if r.status_code >= 300:
-            missed.append(f"#{name}: history unreadable ({r.status_code})")
+            unreadable.append(f"{where} ({r.status_code})")
             continue
         found = unanswered(r.json(), int(owner), now, datetime.fromisoformat(since), flagged)
         for m in found:
+            if m["_flagged"]:
+                continue
             when = snowflake_time(m["id"]).strftime("%H:%M UTC")
             why = "received, never finished" if m["_seen"] else "never received"
-            missed.append(f"#{name} {when} ({why})")
-            if not m["_flagged"]:
-                httpx.post(
+            try:
+                reply = httpx.post(
                     f"{API}/channels/{cid}/messages",
                     headers=headers,
                     json={
@@ -209,16 +260,32 @@ def check_unanswered(cur, now: datetime) -> str | None:
                         "connection problem; details in #ops). Ask again once it recovers.",
                         "message_reference": {"message_id": m["id"], "fail_if_not_exists": False},
                         "allowed_mentions": {"parse": []},
+                        # Discord returns the first message instead of a second one when a
+                        # retry follows a timeout that did land.
+                        "nonce": str(m["id"])[-25:],
+                        "enforce_nonce": True,
                     },
                     timeout=15,
                 )
-                _remember_flagged(cur, [str(m["id"])])
+                status = reply.status_code
+            except httpx.HTTPError as e:
+                print(f"[in-place reply failed] {type(e).__name__}: {e}")
+                continue  # not told yet; retried next run
+            if status >= 300 and status not in (403, 404):
+                print(f"[in-place reply failed {status}]")
+                continue  # 429/5xx: retried next run
+            _remember_flagged(cur, [str(m["id"])])
+            told = "owner told in place" if status < 300 else f"could not reply in place ({status})"
+            post(f"watchdog: the GM did not answer the owner in {where} at {when} ({why}); {told}")
+            try:
                 httpx.put(
                     f"{API}/channels/{cid}/messages/{m['id']}/reactions/{FLAG}/@me",
                     headers=headers,
                     timeout=15,
                 )
-    return ("owner messages the GM never answered: " + "; ".join(missed)) if missed else None
+            except httpx.HTTPError:
+                pass
+    return unreadable
 
 
 def find_conditions(conn) -> dict[str, str]:
@@ -240,12 +307,15 @@ def find_conditions(conn) -> dict[str, str]:
             )
 
         try:
-            text = check_unanswered(cur, now)
+            unreadable = check_unanswered(cur, now)
         except Exception as e:  # noqa: BLE001
-            text = None
+            unreadable = []
             print(f"[unanswered check failed] {type(e).__name__}: {e}")
-        if text:
-            found["unanswered"] = text
+        if unreadable:
+            found["gm_history"] = (
+                "the bot cannot read GM channel history, so dropped owner messages go unseen: "
+                + ", ".join(unreadable)
+            )
 
         cur.execute(
             "select id, kind, status, deadline from jobs "

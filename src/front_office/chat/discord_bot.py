@@ -27,8 +27,11 @@ WEBHOOK_NAME = "Front Office"
 
 # Owner chat never shares the default executor with the job lanes and APScheduler (D53 put
 # two long-lived handler threads there), and #ops reports never wait behind a chat turn.
-CHAT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gm-chat")
+CHAT_THREADS = 4
+CHAT_POOL = ThreadPoolExecutor(max_workers=CHAT_THREADS, thread_name_prefix="gm-chat")
 OPS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bot-ops")
+# The claim and owner commands (!kill, !reset) never queue behind a GM turn.
+CONTROL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-control")
 
 CLAIM_TIMEOUT = 20  # seconds; the claim is one INSERT
 ACK_AFTER = 120  # seconds before an interim note; the SEEN reaction already shows receipt
@@ -37,7 +40,11 @@ GATEWAY_BEAT_SECONDS = 30
 GATEWAY_OK_KEY = "discord:gateway_ok_at"
 # The watchdog checks owner messages only from when this worker began marking them, and finds
 # the owner here rather than in its own environment.
-MARKS_SINCE_KEY, OWNER_KEY = "discord:marks_since", "discord:owner_id"
+MARKS_SINCE_KEY, OWNER_KEY, GUILD_KEY = (
+    "discord:marks_since",
+    "discord:owner_id",
+    "discord:guild_id",
+)
 
 # Marks on the owner's message; watchdog/check.py reads them (keep the two in step).
 SEEN, ANSWERED, FAILED = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}", "\N{CROSS MARK}"
@@ -108,26 +115,35 @@ class DecisionButton(
 
 
 class FrontOfficeBot(discord.Client):
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, listen: bool = True):
+        """`listen` is the worker's long-lived client; a CLI one-shot session neither answers
+        the owner nor announces itself."""
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.settings = settings
+        self.listen = listen
         self._ready_count = 0
         self._background: set[asyncio.Future] = set()
+        self._turn_slots = asyncio.Semaphore(CHAT_THREADS)
 
     async def setup_hook(self) -> None:
         self.add_dynamic_items(DecisionButton)
-        self._spawn(self._gateway_beat())
+        if self.listen:
+            self._spawn(self._gateway_beat())
 
     async def on_ready(self) -> None:
         self._ready_count += 1
         log.info("discord connected as %s (ready #%d)", self.user, self._ready_count)
+        if not self.listen:
+            return
         if self._ready_count == 1:
             self._ops(f"GM is listening on Discord as {self.user}.")
-            owner = self.settings.discord_owner_id
+            owner, guild = self.settings.discord_owner_id, self.settings.discord_guild_id
             try:
-                await asyncio.get_running_loop().run_in_executor(OPS_POOL, _record_marking, owner)
+                await asyncio.get_running_loop().run_in_executor(
+                    OPS_POOL, _record_marking, owner, guild
+                )
             except Exception as e:  # noqa: BLE001
                 log.warning("could not record the marking start: %s", e)
         else:
@@ -145,6 +161,8 @@ class FrontOfficeBot(discord.Client):
 
     async def on_message(self, message: discord.Message) -> None:
         """Owner commands (!...) and conversation with the GM. Never ends silently."""
+        if not self.listen:
+            return
         if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
         where = getattr(message.channel, "name", "?")
@@ -178,7 +196,7 @@ class FrontOfficeBot(discord.Client):
             return
         self._react(message, SEEN)  # proof of receipt, before any DB or thread work
         claimed = await asyncio.wait_for(
-            loop.run_in_executor(CHAT_POOL, self.claim_fn, message.id), CLAIM_TIMEOUT
+            loop.run_in_executor(CONTROL_POOL, self.claim_fn, message.id), CLAIM_TIMEOUT
         )
         if not claimed:
             log.info("message %s already claimed by another instance", message.id)
@@ -192,7 +210,7 @@ class FrontOfficeBot(discord.Client):
             from front_office.execution.commands import owner_command
 
             reply = await loop.run_in_executor(
-                CHAT_POOL, owner_command, message.content, message.channel.id
+                CONTROL_POOL, owner_command, message.content, message.channel.id
             )
             await message.reply((reply or "(no output)")[:1900], mention_author=False)
             self._react(message, ANSWERED)
@@ -202,24 +220,44 @@ class FrontOfficeBot(discord.Client):
             team_slug = incoming.channel_name[5:]
         text = message.content.replace(f"<@{self.user.id}>", "").strip()
         log.info("engaging GM for %s in %s", team_slug, incoming.channel_name)
+        attachments = list(getattr(message, "attachments", []))
         images = [
             a.url
-            for a in getattr(message, "attachments", [])
+            for a in attachments
             if (getattr(a, "content_type", "") or "").startswith("image/")
         ]
+        if not text and not images and attachments:
+            names = ", ".join(getattr(a, "filename", "that file") for a in attachments)
+            await self._send_reply(
+                message,
+                f"I can read text and images, not {names}. Paste the part you want me to look "
+                "at, or send a screenshot.",
+            )
+            self._react(message, ANSWERED)
+            return
+        if self._turn_slots.locked():
+            await self._say(
+                message.channel, "Queued behind answers already in progress; I'll get to this."
+            )
+        await self._turn_slots.acquire()  # the deadline below starts when a thread is free
         cancel = CancellationToken()
-        fut = loop.run_in_executor(
-            CHAT_POOL,
-            functools.partial(
-                self.chat_fn,
-                str(message.channel.id),
-                team_slug,
-                text,
-                message.author.id,
-                images,
-                cancel=cancel,
-            ),
-        )
+        try:
+            fut = loop.run_in_executor(
+                CHAT_POOL,
+                functools.partial(
+                    self.chat_fn,
+                    str(message.channel.id),
+                    team_slug,
+                    text,
+                    message.author.id,
+                    images,
+                    cancel=cancel,
+                ),
+            )
+        except BaseException:
+            self._turn_slots.release()
+            raise
+        fut.add_done_callback(lambda _: self._turn_slots.release())
         async with _SafeTyping(message.channel):
             done, _ = await asyncio.wait({fut}, timeout=ACK_AFTER)
             if not done:
@@ -336,13 +374,16 @@ class FrontOfficeBot(discord.Client):
         resolved = getattr(ref, "resolved", None) if ref else None
         if resolved is not None and getattr(resolved, "author", None) is not None:
             replies_to_bot = resolved.author.id == self.user.id
+        attachments = list(getattr(message, "attachments", []))
         has_image = any(
-            (getattr(a, "content_type", "") or "").startswith("image/")
-            for a in getattr(message, "attachments", [])
+            (getattr(a, "content_type", "") or "").startswith("image/") for a in attachments
         )
+        # Any attachment is owed an answer (the watchdog checks the same rule): images go to
+        # the GM; other files get a visible "text and images only".
+        placeholder = "(image attached)" if has_image else "(file attached)" if attachments else ""
         return Incoming(
             author_id=message.author.id,
-            content=message.content or ("(image attached)" if has_image else ""),
+            content=message.content or placeholder,
             channel_name=channel_name,
             is_thread=is_thread,
             thread_owner_is_bot=bool(
@@ -414,13 +455,15 @@ def _record_gateway_ok() -> None:
         set_setting(session, GATEWAY_OK_KEY, datetime.now(UTC).isoformat())
 
 
-def _record_marking(owner_id: int) -> None:
+def _record_marking(owner_id: int, guild_id: int | None = None) -> None:
     """Once: when owner messages started getting SEEN/ANSWERED marks. Earlier messages have
-    none and must not read as unanswered."""
+    none and must not read as unanswered. The owner and guild let the watchdog find them."""
     from front_office.db.session import get_setting
 
     with session_scope() as session:
         set_setting(session, OWNER_KEY, owner_id)
+        if guild_id:
+            set_setting(session, GUILD_KEY, guild_id)
         if not get_setting(session, MARKS_SINCE_KEY):
             set_setting(session, MARKS_SINCE_KEY, datetime.now(UTC).isoformat())
 
@@ -459,7 +502,7 @@ async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:
 
 async def one_shot(settings: Settings, action: Callable[[FrontOfficeBot], Awaitable[None]]) -> None:
     """Connect, run one action once ready, disconnect."""
-    bot = FrontOfficeBot(settings)
+    bot = FrontOfficeBot(settings, listen=False)
     done = asyncio.Event()
     error: list[BaseException] = []
 

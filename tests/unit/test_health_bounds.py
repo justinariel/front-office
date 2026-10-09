@@ -19,6 +19,7 @@ OWNER = 801687583599230996
 def test_engine_bounds_lock_waits_and_dead_sockets(engine):
     with get_engine().connect() as c:
         assert c.execute(text("show lock_timeout")).scalar() == "1min"
+        assert c.execute(text("show tcp_keepalives_idle")).scalar() == "30"  # server side too
         params = c.connection.dbapi_connection.info.get_parameters()
     assert params["connect_timeout"] == "10" and params["keepalives_idle"] == "30"
     assert params["tcp_user_timeout"] == "60000"
@@ -90,7 +91,7 @@ def test_watchdog_reports_a_deaf_gateway(engine, monkeypatch):
     old = (datetime.now(UTC) - timedelta(minutes=9)).isoformat()
     with session_scope() as s:
         set_setting(s, "discord:gateway_ok_at", old)
-    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: None)
+    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
     url = str(engine.url.render_as_string(hide_password=False)).replace("+psycopg", "")
     try:
         with psycopg.connect(url, autocommit=True) as conn:
@@ -106,7 +107,7 @@ def test_fresh_gateway_is_quiet(engine, monkeypatch):
 
     with session_scope() as s:
         set_setting(s, "discord:gateway_ok_at", datetime.now(UTC).isoformat())
-    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: None)
+    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
     url = str(engine.url.render_as_string(hide_password=False)).replace("+psycopg", "")
     try:
         with psycopg.connect(url, autocommit=True) as conn:
@@ -117,65 +118,155 @@ def test_fresh_gateway_is_quiet(engine, monkeypatch):
     assert "gateway" not in found
 
 
-def test_watchdog_tells_the_owner_in_place_once(engine, monkeypatch):
-    from types import SimpleNamespace
+class FakeDiscord:
+    """Channel histories, active threads, and what the watchdog posted."""
 
+    def __init__(self, histories, threads=(), post_status=(200,), history_status=200):
+        from types import SimpleNamespace
+
+        self.ns = SimpleNamespace
+        self.histories, self.threads = histories, list(threads)
+        self.post_status, self.history_status = list(post_status), history_status
+        self.posts, self.puts = [], []
+
+    def get(self, url, **kw):
+        if "/threads/active" in url:
+            return self.ns(status_code=200, json=lambda: {"threads": self.threads})
+        cid = url.split("/channels/")[1].split("/")[0]
+        status = self.history_status
+        return self.ns(status_code=status, json=lambda: self.histories.get(cid, []))
+
+    def post(self, url, **kw):
+        status = self.post_status.pop(0) if len(self.post_status) > 1 else self.post_status[0]
+        self.posts.append((url, kw["json"], status))
+        return self.ns(status_code=status)
+
+    def put(self, url, **kw):
+        self.puts.append(url)
+        return self.ns(status_code=403)  # reactions refused: dedupe must not depend on them
+
+
+def _watch(engine, monkeypatch, fake, *, marks_since, guild=None):
     from front_office.db.session import session_scope, set_setting
 
-    now = datetime.now(UTC)
-    dropped = _msg(now - timedelta(minutes=5))  # never received (no SEEN) at 06:52
-    history = {"555": [dropped]}
-    calls = []
-
-    def get(url, **kw):
-        cid = url.split("/channels/")[1].split("/")[0]
-        return SimpleNamespace(status_code=200, json=lambda: history[cid])
-
-    def post(url, **kw):
-        calls.append(("post", url, kw["json"]))
-        return SimpleNamespace(status_code=200)
-
-    def put(url, **kw):
-        calls.append(("put", url))  # the reaction fails (missing permission): no FLAG mark
-        return SimpleNamespace(status_code=403)
-
-    monkeypatch.setattr(check, "httpx", SimpleNamespace(get=get, post=post, put=put))
+    ops = []
+    monkeypatch.setattr(
+        check, "httpx", fake.ns(get=fake.get, post=fake.post, put=fake.put, HTTPError=Exception)
+    )
     monkeypatch.setattr(check, "bot_route", lambda: ("tok", 1))
+    monkeypatch.setattr(check, "post", lambda text: ops.append(text))
+    monkeypatch.setattr(check.time, "sleep", lambda s: None)
     monkeypatch.delenv("FO_DISCORD_OWNER_ID", raising=False)
     with session_scope() as s:
         set_setting(s, "discord:channel:team-locker-room-guy", 555)
         set_setting(s, "discord:owner_id", OWNER)  # written by the worker, no env var needed
-        set_setting(s, "discord:marks_since", (now - timedelta(hours=1)).isoformat())
+        if marks_since:
+            set_setting(s, "discord:marks_since", marks_since.isoformat())
+        if guild:
+            set_setting(s, "discord:guild_id", guild)
     url = str(engine.url.render_as_string(hide_password=False)).replace("+psycopg", "")
-    try:
+
+    def run(now):
         with psycopg.connect(url, autocommit=True) as conn, conn.cursor() as cur:
-            first = check.check_unanswered(cur, now)
-            second = check.check_unanswered(cur, now)
-    finally:
-        with session_scope() as s:
-            s.execute(
-                text(
-                    "delete from settings where key like 'discord:%' "
-                    "or key = 'watchdog:flagged_messages'"
-                )
+            return check.check_unanswered(cur, now)
+
+    return run, ops
+
+
+def _cleanup():
+    from front_office.db.session import session_scope
+
+    with session_scope() as s:
+        s.execute(
+            text(
+                "delete from settings where key like 'discord:%' "
+                "or key = 'watchdog:flagged_messages'"
             )
-    posts = [c for c in calls if c[0] == "post"]
-    assert len(posts) == 1 and posts[0][2]["message_reference"]["message_id"] == dropped["id"]
-    assert "team-locker-room-guy" in first and "never received" in first
-    assert second == first  # still reported to #ops until answered; owner told only once
+        )
+
+
+def test_watchdog_tells_the_owner_in_place_once(engine, monkeypatch):
+    now = datetime.now(UTC)
+    dropped = _msg(now - timedelta(minutes=5))  # never received (no SEEN) at 06:52
+    fake = FakeDiscord({"555": [dropped]})
+    run, ops = _watch(engine, monkeypatch, fake, marks_since=now - timedelta(hours=1))
+    try:
+        assert run(now) == [] and run(now) == []
+    finally:
+        _cleanup()
+    assert len(fake.posts) == 1, "told once, though the flag reaction was refused"
+    body = fake.posts[0][1]
+    assert body["message_reference"]["message_id"] == dropped["id"]
+    assert body["enforce_nonce"] and body["nonce"]
+    assert len(ops) == 1 and "#team-locker-room-guy" in ops[0] and "never received" in ops[0]
+
+
+def test_a_failed_in_place_reply_is_retried_not_marked_told(engine, monkeypatch):
+    now = datetime.now(UTC)
+    fake = FakeDiscord({"555": [_msg(now - timedelta(minutes=5))]}, post_status=(503, 200))
+    run, ops = _watch(engine, monkeypatch, fake, marks_since=now - timedelta(hours=1))
+    try:
+        run(now)
+        assert ops == [], "nothing recorded as told while the reply failed"
+        run(now)
+    finally:
+        _cleanup()
+    assert [p[2] for p in fake.posts] == [503, 200] and len(ops) == 1
+
+
+def test_history_errors_are_unknown_or_a_condition_never_a_drop(engine, monkeypatch):
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=1)
+    try:
+        flaky = FakeDiscord({"555": [_msg(now - timedelta(minutes=5))]}, history_status=503)
+        run, ops = _watch(engine, monkeypatch, flaky, marks_since=since)
+        assert run(now) == [] and not ops and not flaky.posts  # unknown this run: no change
+        denied = FakeDiscord({}, history_status=403)
+        run, ops = _watch(engine, monkeypatch, denied, marks_since=since)
+        assert run(now) == ["#team-locker-room-guy (403)"]
+    finally:
+        _cleanup()
+
+
+def test_owner_messages_in_threads_under_gm_channels_are_checked(engine, monkeypatch):
+    now = datetime.now(UTC)
+    asked = _msg(now - timedelta(minutes=5))
+    thread = {
+        "id": "777",
+        "parent_id": "555",
+        "name": "Roster move",
+        "last_message_id": asked["id"],
+    }
+    stale = {
+        "id": "778",
+        "parent_id": "555",
+        "name": "old",
+        "last_message_id": _snowflake(now - timedelta(hours=3)),
+    }
+    other = {"id": "779", "parent_id": "999", "name": "elsewhere", "last_message_id": asked["id"]}
+    fake = FakeDiscord({"777": [asked], "779": [asked]}, threads=[thread, stale, other])
+    run, ops = _watch(engine, monkeypatch, fake, marks_since=now - timedelta(hours=1), guild=1)
+    try:
+        run(now)
+    finally:
+        _cleanup()
+    assert [p[0].split("/channels/")[1].split("/")[0] for p in fake.posts] == ["777"]
+    assert len(ops) == 1 and "thread Roster move" in ops[0]
 
 
 def test_unanswered_check_waits_for_the_worker_to_start_marking(engine, monkeypatch):
     """Before this deploy no message carries marks; none may read as unanswered."""
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(check, "bot_route", lambda: ("tok", 1))
-    monkeypatch.setattr(
-        check, "httpx", SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(AssertionError))
-    )
-    url = str(engine.url.render_as_string(hide_password=False)).replace("+psycopg", "")
-    with psycopg.connect(url, autocommit=True) as conn, conn.cursor() as cur:
-        assert check.check_unanswered(cur, datetime.now(UTC)) is None
+    now = datetime.now(UTC)
+    fake = FakeDiscord({"555": [_msg(now - timedelta(minutes=10))]})
+    reads = []
+    original = fake.get
+    fake.get = lambda url, **kw: reads.append(url) or original(url, **kw)
+    run, ops = _watch(engine, monkeypatch, fake, marks_since=None)
+    try:
+        assert run(now) == []
+    finally:
+        _cleanup()
+    assert reads == [] and fake.posts == [] and ops == []
 
 
 def test_gateway_lifecycle_lines_reach_the_logs():

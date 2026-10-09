@@ -16,7 +16,12 @@ from front_office.settings import get_settings
 # account lock on an open connection across ESPN calls, and killing that would drop the lock.
 CONNECT_ARGS = {
     "connect_timeout": 10,
-    "options": "-c lock_timeout=60s",
+    # The server side mirrors the keepalives, so a dead client's session (and any session
+    # advisory lock it holds, such as the executor's account lock) is dropped within a minute.
+    "options": (
+        "-c lock_timeout=60s -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 "
+        "-c tcp_keepalives_count=3 -c tcp_user_timeout=60000"
+    ),
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,

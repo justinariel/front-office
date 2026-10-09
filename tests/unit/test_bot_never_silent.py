@@ -280,7 +280,7 @@ async def test_on_error_reaches_ops(monkeypatch):
 
 async def test_reconnect_that_lost_events_is_announced(bot, monkeypatch):
     recorded = []
-    monkeypatch.setattr(discord_bot, "_record_marking", lambda owner: recorded.append(owner))
+    monkeypatch.setattr(discord_bot, "_record_marking", lambda owner, guild: recorded.append(owner))
     await bot.on_ready()
     await bot.on_ready()
     assert "listening" in bot.ops_posts[0] and "re-identified" in bot.ops_posts[1]
@@ -294,10 +294,11 @@ def test_marking_start_is_kept_across_restarts(engine):
     from front_office.db.session import get_setting, session_scope
 
     try:
-        discord_bot._record_marking(OWNER)
+        discord_bot._record_marking(OWNER, 1234)
         with session_scope() as s:
             first = get_setting(s, discord_bot.MARKS_SINCE_KEY)
             assert get_setting(s, discord_bot.OWNER_KEY) == OWNER
+            assert get_setting(s, discord_bot.GUILD_KEY) == 1234
         time.sleep(0.01)
         discord_bot._record_marking(OWNER)
         with session_scope() as s:
@@ -332,3 +333,92 @@ async def test_image_only_message_reaches_the_gm(bot, monkeypatch):
     msg.attachments = [SimpleNamespace(url="https://cdn/x.png", content_type="image/png")]
     await bot.on_message(msg)
     assert calls == [["https://cdn/x.png"]] and ch.sent == ["ok"]
+
+
+async def test_commands_never_wait_behind_busy_gm_turns(bot, monkeypatch):
+    """Review 2026-10-09: with every chat thread busy, a claim timed out and !kill never ran."""
+    from front_office.execution import commands
+
+    release = threading.Event()
+    _chat(monkeypatch, lambda *a, **k: release.wait(5) and "late answer")
+    monkeypatch.setattr(commands, "owner_command", lambda content, cid: f"ran {content}")
+    turns = []
+    for i in range(discord_bot.CHAT_THREADS):
+        msg, _ = _message(Channel(name=f"team-t{i}"))
+        msg.id = 100 + i
+        turns.append(asyncio.create_task(bot.on_message(msg)))
+    await asyncio.sleep(0.2)
+    ch = Channel(name="front-office")
+    replies = []
+
+    async def reply(text, mention_author=False):
+        replies.append(text)
+
+    kill, reactions = _message(ch, content="!kill on")
+    kill.reply = reply
+    try:
+        await asyncio.wait_for(bot.on_message(kill), 2)
+    finally:
+        release.set()
+        await asyncio.gather(*turns)
+    await _settle()
+    assert replies == ["ran !kill on"] and reactions == [SEEN, ANSWERED] and not bot.ops_posts
+
+
+async def test_a_turn_past_the_thread_limit_queues_visibly_then_answers(bot, monkeypatch):
+    release = threading.Event()
+    calls = []
+
+    def chat(key, slug, text, owner, images=None, **k):
+        calls.append(text)
+        if text != "fifth":
+            release.wait(5)
+        return f"answer to {text}"
+
+    _chat(monkeypatch, chat)
+    busy = []
+    for i in range(discord_bot.CHAT_THREADS):
+        msg, _ = _message(Channel(name=f"team-t{i}"), content=f"q{i}")
+        busy.append(asyncio.create_task(bot.on_message(msg)))
+    await asyncio.sleep(0.2)
+    ch = Channel()
+    fifth, reactions = _message(ch, content="fifth")
+    task = asyncio.create_task(bot.on_message(fifth))
+    await asyncio.sleep(0.3)
+    assert ch.sent == ["Queued behind answers already in progress; I'll get to this."]
+    assert "fifth" not in calls, "it waits for a thread instead of starting its clock in a queue"
+    release.set()
+    await asyncio.wait_for(asyncio.gather(task, *busy), 5)
+    await _settle()
+    assert ch.sent[-1] == "answer to fifth" and reactions[-1] == ANSWERED
+
+
+async def test_a_file_the_gm_cannot_read_gets_a_visible_answer(bot, monkeypatch):
+    called = []
+    _chat(monkeypatch, lambda *a, **k: called.append(a) or "never")
+    ch = Channel()
+    msg, reactions = _message(ch, content="")
+    msg.attachments = [SimpleNamespace(filename="offer.pdf", content_type="application/pdf")]
+    await bot.on_message(msg)
+    await _settle()
+    assert not called
+    assert len(ch.sent) == 1 and "offer.pdf" in ch.sent[0] and "text and images" in ch.sent[0]
+    assert reactions == [SEEN, ANSWERED]
+
+
+async def test_a_cli_session_neither_answers_nor_announces(monkeypatch):
+    settings = Settings(_env_file=None, discord_owner_id=OWNER, discord_bot_token="x")
+    b = FrontOfficeBot(settings, listen=False)
+    monkeypatch.setattr(type(b), "user", property(lambda self: SimpleNamespace(id=42)))
+    claims, posts = [], []
+    monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: claims.append(mid)))
+    monkeypatch.setattr(b, "_ops", lambda text: posts.append(text))
+    monkeypatch.setattr(
+        discord_bot, "_record_marking", lambda *a: (_ for _ in ()).throw(AssertionError)
+    )
+    await b.on_ready()
+    ch = Channel()
+    msg, reactions = _message(ch)
+    await b.on_message(msg)
+    await _settle()
+    assert not posts and not claims and not ch.sent and not reactions

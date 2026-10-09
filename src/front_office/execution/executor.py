@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from front_office.chat.cards import post_ops, update_card
 from front_office.db.models import Approval, EspnAccount, Execution, LeagueSnapshot, Proposal, Team
@@ -473,7 +474,12 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
         return {"uncertain": True, "problems": problems}
     finally:
         if acquired:
-            conn.execute(text("select pg_advisory_unlock(:k)"), {"k": account_id})
+            try:
+                conn.execute(text("select pg_advisory_unlock(:k)"), {"k": account_id})
+            except DBAPIError as e:
+                # A dead lock connection: the server drops the session, and its lock, itself.
+                # Do not let this replace the execution's own result or error.
+                log.warning("account lock connection lost before unlock: %s", e)
         conn.close()
 
 
