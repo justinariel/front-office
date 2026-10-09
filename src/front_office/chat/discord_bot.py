@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import math
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 
 import discord
+from pydantic_ai import CancellationToken  # imported here: a first-message import blocks the loop
 from sqlalchemy import select
 
 from front_office.chat.engage import Incoming, should_engage
@@ -19,6 +24,30 @@ from front_office.settings import Settings
 log = logging.getLogger(__name__)
 
 WEBHOOK_NAME = "Front Office"
+
+# Owner chat never shares the default executor with the job lanes and APScheduler (D53 put
+# two long-lived handler threads there), and #ops reports never wait behind a chat turn.
+CHAT_THREADS = 4
+CHAT_POOL = ThreadPoolExecutor(max_workers=CHAT_THREADS, thread_name_prefix="gm-chat")
+OPS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bot-ops")
+# The claim and owner commands (!kill, !reset) never queue behind a GM turn.
+CONTROL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-control")
+
+CLAIM_TIMEOUT = 20  # seconds; the claim is one INSERT
+ACK_AFTER = 120  # seconds before an interim note; the SEEN reaction already shows receipt
+CHAT_DEADLINE = 10 * 60  # seconds before the turn is cancelled with a visible error
+GATEWAY_BEAT_SECONDS = 30
+GATEWAY_OK_KEY = "discord:gateway_ok_at"
+# The watchdog checks owner messages only from when this worker began marking them, and finds
+# the owner here rather than in its own environment.
+MARKS_SINCE_KEY, OWNER_KEY, GUILD_KEY = (
+    "discord:marks_since",
+    "discord:owner_id",
+    "discord:guild_id",
+)
+
+# Marks on the owner's message; watchdog/check.py reads them (keep the two in step).
+SEEN, ANSWERED, FAILED = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}", "\N{CROSS MARK}"
 
 
 def bot_permissions() -> discord.Permissions:
@@ -86,23 +115,90 @@ class DecisionButton(
 
 
 class FrontOfficeBot(discord.Client):
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, listen: bool = True):
+        """`listen` is the worker's long-lived client; a CLI one-shot session neither answers
+        the owner nor announces itself."""
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.settings = settings
+        self.listen = listen
+        self._ready_count = 0
+        self._background: set[asyncio.Future] = set()
+        self._turn_slots = asyncio.Semaphore(CHAT_THREADS)
 
     async def setup_hook(self) -> None:
         self.add_dynamic_items(DecisionButton)
+        if self.listen:
+            self._spawn(self._gateway_beat())
 
     async def on_ready(self) -> None:
-        log.info("discord connected as %s", self.user)
+        self._ready_count += 1
+        log.info("discord connected as %s (ready #%d)", self.user, self._ready_count)
+        if not self.listen:
+            return
+        if self._ready_count == 1:
+            self._ops(f"GM is listening on Discord as {self.user}.")
+            owner, guild = self.settings.discord_owner_id, self.settings.discord_guild_id
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    OPS_POOL, _record_marking, owner, guild
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not record the marking start: %s", e)
+        else:
+            self._ops(
+                "Discord gateway re-identified: owner messages sent during the gap were not "
+                "delivered to the GM. Anything unanswered needs a re-ask."
+            )
+
+    async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
+        import sys
+
+        log.exception("unhandled exception in %s", event_method)
+        exc = sys.exc_info()[1]
+        self._ops(f"Discord bot: unhandled {type(exc).__name__} in {event_method}: {exc}"[:500])
 
     async def on_message(self, message: discord.Message) -> None:
-        """Owner commands (!...) and conversation with the GM."""
+        """Owner commands (!...) and conversation with the GM. Never ends silently."""
+        if not self.listen:
+            return
         if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
-        if not await asyncio.to_thread(self.claim_fn, message.id):
+        where = getattr(message.channel, "name", "?")
+        log.info("owner message %s received in %s", message.id, where)
+        try:
+            await self._handle_owner_message(message)
+        except asyncio.CancelledError:
+            log.warning("owner message %s in %s: handling cancelled (shutdown?)", message.id, where)
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("owner message %s in %s failed", message.id, where)
+            await self._say(
+                message.channel,
+                f"Something broke before I could answer ({type(e).__name__}). "
+                "It's flagged in #ops; ask again in a minute.",
+            )
+            self._react(message, FAILED)
+            self._ops(f"GM chat: {type(e).__name__} handling a message in #{where}: {e}"[:500])
+
+    async def _handle_owner_message(self, message: discord.Message) -> None:
+        loop = asyncio.get_running_loop()
+        is_command = message.content.startswith("!")
+        incoming = self._incoming(message)
+        if incoming.channel_name is None and not isinstance(message.channel, discord.DMChannel):
+            # Channel missing from the gateway cache (a PartialMessageable has no name), which
+            # would read as "not a GM channel". Look it up instead of ignoring the owner.
+            message.channel = await self.fetch_channel(message.channel.id)
+            incoming = self._incoming(message)
+        if not is_command and not should_engage(incoming, self.settings.discord_owner_id):
+            log.info("not engaging: %s", incoming)
+            return
+        self._react(message, SEEN)  # proof of receipt, before any DB or thread work
+        claimed = await asyncio.wait_for(
+            loop.run_in_executor(CONTROL_POOL, self.claim_fn, message.id), CLAIM_TIMEOUT
+        )
+        if not claimed:
             log.info("message %s already claimed by another instance", message.id)
             return
         log.info(
@@ -110,45 +206,163 @@ class FrontOfficeBot(discord.Client):
             getattr(message.channel, "name", "?"),
             len(message.content or ""),
         )
-        if message.content.startswith("!"):
+        if is_command:
             from front_office.execution.commands import owner_command
 
-            reply = await asyncio.to_thread(owner_command, message.content, message.channel.id)
-            await message.reply(reply[:1900], mention_author=False)
-            return
-        incoming = self._incoming(message)
-        if not should_engage(incoming, self.settings.discord_owner_id):
-            log.info("not engaging: %s", incoming)
+            reply = await loop.run_in_executor(
+                CONTROL_POOL, owner_command, message.content, message.channel.id
+            )
+            await message.reply((reply or "(no output)")[:1900], mention_author=False)
+            self._react(message, ANSWERED)
             return
         team_slug = None
         if incoming.channel_name and incoming.channel_name.startswith("team-"):
             team_slug = incoming.channel_name[5:]
         text = message.content.replace(f"<@{self.user.id}>", "").strip()
         log.info("engaging GM for %s in %s", team_slug, incoming.channel_name)
-        async with message.channel.typing():
-            try:
-                images = [
-                    a.url
-                    for a in getattr(message, "attachments", [])
-                    if (getattr(a, "content_type", "") or "").startswith("image/")
-                ]
-                reply = await asyncio.to_thread(
+        attachments = list(getattr(message, "attachments", []))
+        images = [
+            a.url
+            for a in attachments
+            if (getattr(a, "content_type", "") or "").startswith("image/")
+        ]
+        if not text and not images and attachments:
+            names = ", ".join(getattr(a, "filename", "that file") for a in attachments)
+            await self._send_reply(
+                message,
+                f"I can read text and images, not {names}. Paste the part you want me to look "
+                "at, or send a screenshot.",
+            )
+            self._react(message, ANSWERED)
+            return
+        if self._turn_slots.locked():
+            await self._say(
+                message.channel, "Queued behind answers already in progress; I'll get to this."
+            )
+        await self._turn_slots.acquire()  # the deadline below starts when a thread is free
+        cancel = CancellationToken()
+        try:
+            fut = loop.run_in_executor(
+                CHAT_POOL,
+                functools.partial(
                     self.chat_fn,
                     str(message.channel.id),
                     team_slug,
                     text,
                     message.author.id,
                     images,
+                    cancel=cancel,
+                ),
+            )
+        except BaseException:
+            self._turn_slots.release()
+            raise
+        fut.add_done_callback(lambda _: self._turn_slots.release())
+        async with _SafeTyping(message.channel):
+            done, _ = await asyncio.wait({fut}, timeout=ACK_AFTER)
+            if not done:
+                await self._say(
+                    message.channel,
+                    "Still on it: checking the roster and the people I consult. "
+                    "I'll post here when I have it.",
                 )
+                done, _ = await asyncio.wait({fut}, timeout=max(0.0, CHAT_DEADLINE - ACK_AFTER))
+        if not done:
+            cancel.cancel()
+            fut.add_done_callback(_log_late_turn)
+            log.error("gm chat in %s passed the %ss deadline", where_of(message), CHAT_DEADLINE)
+            await self._say(
+                message.channel,
+                f"I gave up after {CHAT_DEADLINE // 60} minutes without an answer. That's a "
+                "fault on my side and it's flagged in #ops; ask again.",
+            )
+            self._react(message, FAILED)
+            self._ops(f"GM chat in #{where_of(message)} hit the {CHAT_DEADLINE}s deadline.")
+            return
+        try:
+            reply = fut.result()
+        except Exception as e:  # noqa: BLE001
+            log.exception("gm chat failed")
+            reply = (
+                f"I couldn't answer that ({type(e).__name__}), even after retrying. "
+                "Ask again in a minute; if it keeps happening, `!reset` clears this "
+                "channel's chat memory."
+            )
+            await self._send_reply(message, reply)
+            self._react(message, FAILED)
+            return
+        ok = await self._send_reply(message, reply)
+        self._react(message, ANSWERED if ok else FAILED)
+
+    async def _send_reply(self, message: discord.Message, reply: str) -> bool:
+        """Post every chunk; on any failure say so in the channel. True when all posted."""
+        chunks = _chunks(reply) or [
+            "I came up empty on that one: no answer text came back. Ask again?"
+        ]
+        for i, chunk in enumerate(chunks):
+            try:
+                await message.channel.send(chunk)
             except Exception as e:  # noqa: BLE001
-                log.exception("gm chat failed")
-                reply = (
-                    f"I couldn't answer that ({type(e).__name__}), even after retrying. "
-                    "Ask again in a minute; if it keeps happening, `!reset` clears this "
-                    "channel's chat memory."
+                code = getattr(e, "code", None)
+                log.exception("gm reply chunk %d/%d failed (code %s)", i + 1, len(chunks), code)
+                what = "My answer" if i == 0 else "The rest of my answer"
+                await self._say(
+                    message.channel, f"{what} failed to post ({type(e).__name__}). Ask again."
                 )
-        for chunk in _chunks(reply):
-            await message.channel.send(chunk)
+                self._ops(f"GM reply failed in #{where_of(message)}: {type(e).__name__} {e}"[:500])
+                return False
+        return True
+
+    async def _say(self, channel, text: str) -> bool:
+        try:
+            await channel.send(text)
+            return True
+        except Exception:  # noqa: BLE001
+            log.exception("could not post a notice in %s", getattr(channel, "name", "?"))
+            return False
+
+    def _react(self, message: discord.Message, emoji: str) -> None:
+        """Best-effort marker on the owner's message; never blocks or fails the turn."""
+
+        async def go() -> None:
+            try:
+                await message.add_reaction(emoji)
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not react %s on %s: %s", emoji, message.id, e)
+
+        self._spawn(go())
+
+    def _ops(self, text: str) -> None:
+        """Post to #ops off the event loop (post_ops is sync REST with retries)."""
+
+        def go() -> None:
+            from front_office.chat.cards import post_ops
+
+            try:
+                post_ops(text)
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not post to #ops: %s", e)
+
+        try:
+            self._spawn(asyncio.get_running_loop().run_in_executor(OPS_POOL, go))
+        except RuntimeError:
+            go()
+
+    def _spawn(self, aw) -> None:
+        fut = asyncio.ensure_future(aw)
+        self._background.add(fut)
+        fut.add_done_callback(self._background.discard)
+
+    async def _gateway_beat(self) -> None:
+        """Record gateway liveness so the watchdog can tell a deaf bot from a dead worker."""
+        loop = asyncio.get_running_loop()
+        while not self.is_closed():
+            await asyncio.sleep(GATEWAY_BEAT_SECONDS)
+            if self.is_ready() and math.isfinite(self.latency):
+                try:
+                    await loop.run_in_executor(OPS_POOL, _record_gateway_ok)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("gateway beat not recorded: %s", e)
 
     def _incoming(self, message: discord.Message) -> Incoming:
         channel = message.channel
@@ -160,9 +374,16 @@ class FrontOfficeBot(discord.Client):
         resolved = getattr(ref, "resolved", None) if ref else None
         if resolved is not None and getattr(resolved, "author", None) is not None:
             replies_to_bot = resolved.author.id == self.user.id
+        attachments = list(getattr(message, "attachments", []))
+        has_image = any(
+            (getattr(a, "content_type", "") or "").startswith("image/") for a in attachments
+        )
+        # Any attachment is owed an answer (the watchdog checks the same rule): images go to
+        # the GM; other files get a visible "text and images only".
+        placeholder = "(image attached)" if has_image else "(file attached)" if attachments else ""
         return Incoming(
             author_id=message.author.id,
-            content=message.content or "",
+            content=message.content or placeholder,
             channel_name=channel_name,
             is_thread=is_thread,
             thread_owner_is_bot=bool(
@@ -180,11 +401,71 @@ class FrontOfficeBot(discord.Client):
 
     @staticmethod
     def chat_fn(
-        key: str, team_slug: str | None, text: str, owner_id: int, images: list[str] | None = None
+        key: str,
+        team_slug: str | None,
+        text: str,
+        owner_id: int,
+        images: list[str] | None = None,
+        *,
+        cancel=None,
     ) -> str:
         from front_office.agents.gm_chat import chat
 
-        return chat(key, team_slug, text, owner_id, images)
+        return chat(key, team_slug, text, owner_id, images, cancel=cancel)
+
+
+class _SafeTyping:
+    """channel.typing() that never stops a turn: a failed typing POST is only a warning."""
+
+    def __init__(self, channel):
+        self.channel, self.cm = channel, None
+
+    async def __aenter__(self):
+        try:
+            cm = self.channel.typing()
+            await cm.__aenter__()
+            self.cm = cm
+        except Exception as e:  # noqa: BLE001
+            log.warning("typing unavailable in %s: %s", getattr(self.channel, "name", "?"), e)
+        return self
+
+    async def __aexit__(self, *exc):
+        if self.cm is not None:
+            try:
+                await self.cm.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def where_of(message) -> str:
+    return getattr(message.channel, "name", "?")
+
+
+def _log_late_turn(fut) -> None:
+    try:
+        fut.result()
+        log.warning("a cancelled gm chat turn finished after its deadline; reply discarded")
+    except BaseException as e:  # noqa: BLE001
+        log.info("cancelled gm chat turn ended: %s", type(e).__name__)
+
+
+def _record_gateway_ok() -> None:
+    with session_scope() as session:
+        set_setting(session, GATEWAY_OK_KEY, datetime.now(UTC).isoformat())
+
+
+def _record_marking(owner_id: int, guild_id: int | None = None) -> None:
+    """Once: when owner messages started getting SEEN/ANSWERED marks. Earlier messages have
+    none and must not read as unanswered. The owner and guild let the watchdog find them."""
+    from front_office.db.session import get_setting
+
+    with session_scope() as session:
+        set_setting(session, OWNER_KEY, owner_id)
+        if guild_id:
+            set_setting(session, GUILD_KEY, guild_id)
+        if not get_setting(session, MARKS_SINCE_KEY):
+            set_setting(session, MARKS_SINCE_KEY, datetime.now(UTC).isoformat())
 
 
 async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:
@@ -221,7 +502,7 @@ async def setup_guild(bot: FrontOfficeBot, vault: Vault) -> dict[str, int]:
 
 async def one_shot(settings: Settings, action: Callable[[FrontOfficeBot], Awaitable[None]]) -> None:
     """Connect, run one action once ready, disconnect."""
-    bot = FrontOfficeBot(settings)
+    bot = FrontOfficeBot(settings, listen=False)
     done = asyncio.Event()
     error: list[BaseException] = []
 
@@ -280,14 +561,36 @@ async def rotate_webhook(bot: FrontOfficeBot, channel_id: int, vault: Vault, nam
 
 
 def _chunks(text: str, limit: int = 1900) -> list[str]:
-    out, cur = [], ""
-    for para in text.split("\n\n"):
-        cand = (cur + "\n\n" + para) if cur else para
-        if len(cand) > limit and cur:
-            out.append(cur)
-            cur = para
+    """Split a reply into Discord messages: none blank, none over `limit` (Discord: 2000).
+
+    Paragraphs pack together; a paragraph over the limit splits at its last line break, then
+    its last space, then hard at the limit. Blank input gives [] so the caller can say so.
+    """
+    out: list[str] = []
+    cur = ""
+    for para in (text or "").split("\n\n"):
+        for piece in _split_long(para, limit):
+            cand = f"{cur}\n\n{piece}" if cur else piece
+            if len(cand) > limit:
+                out.append(cur)
+                cur = piece
+            else:
+                cur = cand
+    out.append(cur)
+    return [c for c in out if c.strip()]
+
+
+def _split_long(para: str, limit: int) -> list[str]:
+    pieces: list[str] = []
+    while len(para) > limit:
+        cut = para.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = para.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            pieces.append(para[:limit])
+            para = para[limit:]
         else:
-            cur = cand
-    if cur:
-        out.append(cur)
-    return out or [text[:limit]]
+            pieces.append(para[:cut])
+            para = para[cut + 1 :]
+    pieces.append(para)
+    return pieces

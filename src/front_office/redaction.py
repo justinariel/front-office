@@ -62,3 +62,6 @@ def configure_logging(level: int = logging.INFO) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("discord").setLevel(logging.ERROR)
     logging.getLogger("discord.client").setLevel(logging.ERROR)
+    # Connect, RESUMED, session-invalidated and "heartbeat blocked" lines: the only record
+    # of a bot that is up but deaf.
+    logging.getLogger("discord.gateway").setLevel(logging.INFO)

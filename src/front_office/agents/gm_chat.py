@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -745,8 +745,15 @@ def gm_agent() -> tuple[Agent, Any, str]:
 
 
 def chat(
-    key: str, team_slug: str | None, text: str, owner_id: int, images: list[str] | None = None
+    key: str,
+    team_slug: str | None,
+    text: str,
+    owner_id: int,
+    images: list[str] | None = None,
+    *,
+    cancel=None,
 ) -> str:
+    """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline."""
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
         conv = s.get(Conversation, key)
@@ -769,9 +776,16 @@ def chat(
         prompt = [lead] + [ImageUrl(url=u) for u in images[:4]]
 
     def run_once(h: list):
-        return agent.run_sync(prompt, deps=deps, message_history=h, model_settings=settings)
+        return agent.run_sync(
+            prompt, deps=deps, message_history=h, model_settings=settings, cancellation_token=cancel
+        )
 
     result = _run_with_recovery(run_once, history)
+    if not (result.output or "").strip():
+        # Whitespace counts as text to pydantic-ai, so no retry happened; Discord rejects a
+        # blank message, and a stored whitespace block makes the next turn a 400. Fail loudly
+        # and keep this turn out of history.
+        raise UnexpectedModelBehavior("the model returned a blank reply")
     from front_office.agents.base import run_usage
     from front_office.db.models import AgentReport, ModelCall
 

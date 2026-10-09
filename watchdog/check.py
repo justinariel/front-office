@@ -1,7 +1,8 @@
 """Independent watchdog: a Render cron every two minutes with no dependency on the worker.
 
-Checks: stale heartbeat, unreachable Postgres, urgent jobs past deadline, executions stuck
-in `sent`.
+Checks: stale heartbeat, Discord gateway gone deaf, GM channel history unreadable, unreachable
+Postgres, urgent jobs past deadline, executions stuck in `sent`. Owner messages the GM never
+answered are reported once each, in place and in #ops, as events rather than conditions.
 Alerts repeat on a backoff until the condition clears, then post a single recovery note.
 """
 
@@ -9,15 +10,32 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import psycopg
+from psycopg.types.json import Jsonb
 
 HEARTBEAT_MAX_AGE = timedelta(minutes=2)
 SENT_MAX_AGE = timedelta(minutes=5)
 BACKOFF_BASE = timedelta(minutes=2)
 BACKOFF_MAX = timedelta(minutes=60)
+GATEWAY_MAX_AGE = timedelta(minutes=5)
+# The worker marks each owner message: SEEN on receipt, then ANSWERED or FAILED once something
+# visible was posted (chat/discord_bot.py). FLAG is ours: the owner was already told.
+SEEN, ANSWERED, FAILED, FLAG = (
+    "\N{EYES}",
+    "\N{WHITE HEAVY CHECK MARK}",
+    "\N{CROSS MARK}",
+    "\N{HEAVY EXCLAMATION MARK SYMBOL}",
+)
+NOT_SEEN_AFTER = timedelta(minutes=3)  # never received: gateway, event loop, or process
+NOT_DONE_AFTER = timedelta(minutes=12)  # received, but no answer or error by the bot deadline
+UNANSWERED_WINDOW = timedelta(hours=1)  # older drops age out of the #ops alert
+FLAGGED_KEY = "watchdog:flagged_messages"  # owner already told; kept in Postgres, not a reaction
+DISCORD_EPOCH_MS = 1420070400000
+API = "https://discord.com/api/v10"
 
 
 def db_url() -> str:
@@ -102,6 +120,174 @@ def post(content: str) -> None:
     httpx.post(hook, json={"content": content[:1900], "username": "Watchdog"}, timeout=15)
 
 
+def snowflake_time(snowflake: int | str) -> datetime:
+    return datetime.fromtimestamp(((int(snowflake) >> 22) + DISCORD_EPOCH_MS) / 1000, UTC)
+
+
+def unanswered(
+    messages: list[dict],
+    owner_id: int,
+    now: datetime,
+    since: datetime,
+    flagged: frozenset[str] = frozenset(),
+) -> list[dict]:
+    """Owner messages with no answer or visible error from the GM, past the point it should exist.
+
+    `messages` is Discord's channel history JSON as the bot sees it (`reactions[].me` is the bot).
+    Only messages after `since`, when the worker began marking them, are judged; one with no
+    text and no attachment never reaches the GM, so it is not owed an answer.
+    """
+    out = []
+    for m in messages:
+        if int(m["author"]["id"]) != owner_id:
+            continue
+        if not (m.get("content") or "").strip() and not m.get("attachments"):
+            continue
+        sent = snowflake_time(m["id"])
+        if sent < since:
+            continue
+        mine = {r["emoji"]["name"] for r in m.get("reactions") or [] if r.get("me")}
+        if mine & {ANSWERED, FAILED}:
+            continue
+        age = now - sent
+        due = NOT_DONE_AFTER if SEEN in mine else NOT_SEEN_AFTER
+        if due <= age <= UNANSWERED_WINDOW:
+            done = FLAG in mine or str(m["id"]) in flagged
+            out.append({**m, "_seen": SEEN in mine, "_flagged": done})
+    return out
+
+
+def _setting(cur, key: str):
+    cur.execute("select value from settings where key = %s", (key,))
+    row = cur.fetchone()
+    return row[0].get("v") if row else None
+
+
+def _remember_flagged(cur, ids: list[str]) -> None:
+    kept = (list(_setting(cur, FLAGGED_KEY) or []) + ids)[-200:]
+    cur.execute(
+        "insert into settings (key, value) values (%s, %s) "
+        "on conflict (key) do update set value = excluded.value, updated_at = now()",
+        (FLAGGED_KEY, Jsonb({"v": kept})),
+    )
+
+
+def owner_chat_channels(cur) -> dict[str, int]:
+    cur.execute(
+        "select key, value from settings "
+        "where key = 'discord:channel:front-office' or key like 'discord:channel:team-%%'"
+    )
+    return {k.split(":", 2)[2]: int(v["v"]) for k, v in cur.fetchall()}
+
+
+def _discord_get(url: str, headers: dict) -> httpx.Response | None:
+    """GET with a short retry for 429, 5xx and transport errors. None means unknown this run;
+    a 401/403/404 comes back as is, since retrying cannot fix it."""
+    for _ in range(3):
+        try:
+            r = httpx.get(url, headers=headers, timeout=15)
+        except httpx.HTTPError as e:
+            print(f"[discord read failed] {type(e).__name__}: {e}")
+            time.sleep(1)
+            continue
+        if r.status_code == 429:
+            try:
+                wait = float(r.json().get("retry_after", 1))
+            except Exception:  # noqa: BLE001
+                wait = 1.0
+            time.sleep(min(wait, 5))
+            continue
+        if r.status_code >= 500:
+            time.sleep(1)
+            continue
+        return r
+    return None
+
+
+def _chat_places(cur, headers: dict, now: datetime) -> list[tuple[str, int]]:
+    """GM channels plus their active threads with recent posts (cards' threads, chat threads)."""
+    channels = owner_chat_channels(cur)
+    places = [(f"#{name}", cid) for name, cid in channels.items()]
+    guild = _setting(cur, "discord:guild_id")
+    if not guild:
+        return places
+    r = _discord_get(f"{API}/guilds/{guild}/threads/active", headers)
+    if r is None or r.status_code >= 300:
+        return places
+    by_id = {cid: name for name, cid in channels.items()}
+    for t in r.json().get("threads", []):
+        parent = int(t.get("parent_id") or 0)
+        last = t.get("last_message_id")
+        if parent in by_id and last and now - snowflake_time(last) <= UNANSWERED_WINDOW:
+            places.append((f"#{by_id[parent]} thread {t.get('name', '')}"[:80], int(t["id"])))
+    return places
+
+
+def check_unanswered(cur, now: datetime) -> list[str]:
+    """Tell the owner, in place and once, about any message the GM dropped, and note each in
+    #ops once. A drop is an event, not a standing condition. Returns the GM channels the bot
+    cannot read (401/403/404), which is.
+    """
+    owner = os.environ.get("FO_DISCORD_OWNER_ID") or _setting(cur, "discord:owner_id")
+    since = _setting(cur, "discord:marks_since")
+    route = bot_route()
+    if not owner or not since or not route:
+        print("[unanswered check skipped: no owner id, marking start, or bot route yet]")
+        return []
+    token, _ = route
+    headers = {"Authorization": f"Bot {token}"}
+    flagged = frozenset(str(i) for i in _setting(cur, FLAGGED_KEY) or [])
+    unreadable = []
+    for where, cid in _chat_places(cur, headers, now):
+        r = _discord_get(f"{API}/channels/{cid}/messages?limit=25", headers)
+        if r is None:
+            continue  # unknown this run; the next run looks again
+        if r.status_code >= 300:
+            unreadable.append(f"{where} ({r.status_code})")
+            continue
+        found = unanswered(r.json(), int(owner), now, datetime.fromisoformat(since), flagged)
+        for m in found:
+            if m["_flagged"]:
+                continue
+            when = snowflake_time(m["id"]).strftime("%H:%M UTC")
+            why = "received, never finished" if m["_seen"] else "never received"
+            try:
+                reply = httpx.post(
+                    f"{API}/channels/{cid}/messages",
+                    headers=headers,
+                    json={
+                        "content": "**Watchdog**\nThe GM did not answer this (worker or Discord "
+                        "connection problem; details in #ops). Ask again once it recovers.",
+                        "message_reference": {"message_id": m["id"], "fail_if_not_exists": False},
+                        "allowed_mentions": {"parse": []},
+                        # Discord returns the first message instead of a second one when a
+                        # retry follows a timeout that did land.
+                        "nonce": str(m["id"])[-25:],
+                        "enforce_nonce": True,
+                    },
+                    timeout=15,
+                )
+                status = reply.status_code
+            except httpx.HTTPError as e:
+                print(f"[in-place reply failed] {type(e).__name__}: {e}")
+                continue  # not told yet; retried next run
+            if status >= 300 and status not in (403, 404):
+                print(f"[in-place reply failed {status}]")
+                continue  # 429/5xx: retried next run
+            _remember_flagged(cur, [str(m["id"])])
+            told = "owner told in place" if status < 300 else f"could not reply in place ({status})"
+            post(f"watchdog: the GM did not answer the owner in {where} at {when} ({why}); {told}")
+            try:
+                httpx.put(
+                    f"{API}/channels/{cid}/messages/{m['id']}/reactions/{FLAG}/@me",
+                    headers=headers,
+                    timeout=15,
+                )
+            except httpx.HTTPError:
+                pass
+    return unreadable
+
+
 def find_conditions(conn) -> dict[str, str]:
     now = datetime.now(UTC)
     found: dict[str, str] = {}
@@ -112,6 +298,24 @@ def find_conditions(conn) -> dict[str, str]:
             found["heartbeat"] = "no worker heartbeat has ever been recorded"
         elif now - beat > HEARTBEAT_MAX_AGE:
             found["heartbeat"] = f"worker heartbeat is stale: last beat {beat.isoformat()}"
+
+        cur.execute("select value from settings where key = 'discord:gateway_ok_at'")
+        row = cur.fetchone()
+        if row and now - datetime.fromisoformat(row[0]["v"]) > GATEWAY_MAX_AGE:
+            found["gateway"] = (
+                f"Discord gateway silent since {row[0]['v']}: the bot cannot hear the owner"
+            )
+
+        try:
+            unreadable = check_unanswered(cur, now)
+        except Exception as e:  # noqa: BLE001
+            unreadable = []
+            print(f"[unanswered check failed] {type(e).__name__}: {e}")
+        if unreadable:
+            found["gm_history"] = (
+                "the bot cannot read GM channel history, so dropped owner messages go unseen: "
+                + ", ".join(unreadable)
+            )
 
         cur.execute(
             "select id, kind, status, deadline from jobs "
