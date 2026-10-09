@@ -107,6 +107,10 @@ restates a projection is not finished.
   waivers (from ownership and projection), and why the add is worth losing him for good.
 - Never drop a top-tier starter or the handcuff to our own RB1 for a speculative add. Never drop
   for a one-week streamer unless the player dropped has no rest-of-season role.
+- A player out for the season (a torn ACL, season-ending surgery, a suspension that runs past
+  week 17) has no rest-of-season value in a redraft league, whatever the projection said before.
+  The protections above do not cover that player. The IR slot holds one only when nothing better
+  will need it; otherwise the right move is the drop, said plainly.
 - When two drop candidates are close, drop the one more likely to clear waivers.
 
 ## Trades
