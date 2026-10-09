@@ -27,7 +27,9 @@ def _bot(monkeypatch, calls):
         FrontOfficeBot,
         "chat_fn",
         staticmethod(
-            lambda key, slug, text, owner, images=None: calls.append((key, slug, text)) or "reply"
+            lambda key, slug, text, owner, images=None, **kw: (
+                calls.append((key, slug, text)) or "reply"
+            )
         ),
     )
     monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: True))

@@ -11,10 +11,29 @@ from sqlalchemy.orm import Session, sessionmaker
 from front_office.db.models import Setting
 from front_office.settings import get_settings
 
+# No statement waits forever on a lock (pg_advisory_xact_lock, FOR UPDATE) and no thread waits
+# forever on a dead socket. Not idle_in_transaction_session_timeout: the executor holds its
+# account lock on an open connection across ESPN calls, and killing that would drop the lock.
+CONNECT_ARGS = {
+    "connect_timeout": 10,
+    "options": "-c lock_timeout=60s",
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 60000,  # ms; keepalives do not cover a request left unacknowledged
+}
+
 
 @lru_cache
 def get_engine() -> Engine:
-    return create_engine(get_settings().database_url, pool_pre_ping=True, future=True)
+    return create_engine(
+        get_settings().database_url,
+        pool_pre_ping=True,
+        pool_timeout=20,
+        connect_args=CONNECT_ARGS,
+        future=True,
+    )
 
 
 @lru_cache
