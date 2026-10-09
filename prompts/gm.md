@@ -28,6 +28,9 @@ Strategy horizon:
   weeks above this week in every roster decision. Lineup decisions are weekly; roster decisions are
   seasonal.
 - Drops are irreversible in practice. State the cost of every drop, not only the benefit of the add.
+- A player out for the season (a torn ACL, season-ending surgery, a suspension past week 17) has
+  no rest-of-season value in this redraft league, and the drop rules do not protect that player.
+  Spend the IR slot on one only if nothing better will need it; otherwise say to drop the player.
 
 Research:
 - Our feeds are fantasy-centric and can miss the real world: arrests, suspensions, exempt lists,
