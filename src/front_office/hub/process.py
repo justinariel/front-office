@@ -4,7 +4,9 @@ A decision goes through the same `handle_decision` a button tap does, so the own
 expiry and terms-hash guards, the atomic execution and urgent job, and the in-place card edit all
 apply. A chat message goes through the same `chat()` as a Discord message, on the same
 conversation, and is mirrored to that conversation's Discord channel so Discord stays the full
-record. Nothing here logs a key, a signature or a message body.
+record. While a request runs, a thread of its own keeps its lease alive (`keep_lease`), so the sweep
+fails only a request a dead worker left behind. Nothing here logs a key, a signature or a message
+body.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ import logging
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic_ai import CancellationToken
@@ -50,17 +54,32 @@ log = logging.getLogger(__name__)
 # against `created_at`, the database's clock when the row was filed: a signature is no standing
 # order, so one filed more than MAX_AGE_MS after it was made is refused, and so is one dated more
 # than MAX_AHEAD_MS ahead of the database (clock skew). Then the time in the queue, `created_at`
-# to the claim, is capped by kind: a decision is an instruction to act now, while a chat may
-# wait behind a long turn for about as long as the GM's own deadline.
+# to the claim, is capped by kind: a decision is an instruction to act now, while a chat is taken
+# in turn and may wait behind another hub chat for as long as that one may run (its renewal cap
+# below), with minutes to spare.
 MAX_AGE_MS = 5 * 60 * 1000
 MAX_AHEAD_MS = 60 * 1000
-MAX_QUEUE_MS = {"decision": 5 * 60 * 1000, "chat": 10 * 60 * 1000}
+MAX_QUEUE_MS = {"decision": 5 * 60 * 1000, "chat": 40 * 60 * 1000}
 MAX_BODY = 2000  # characters in a chat message
-# A chat turn gets this long once it holds its conversation, and may wait this long for it behind
-# a turn that began earlier (a Discord message can run ten minutes). Each is under the 10-minute
-# lease, which restarts when the wait ends, so a live request never loses its row to the sweep.
-CHAT_DEADLINE_SECONDS = 8 * 60
-CHAT_WAIT_SECONDS = 8 * 60
+# A chat turn gets CHAT_DEADLINE_SECONDS once it holds its conversation, and may wait
+# CHAT_WAIT_SECONDS for it behind a turn that began earlier: the bot's QUEUE_WAIT and the
+# conversation lock's LOCK_WAIT_SECONDS, the same ten minutes. The hub can wait longer than
+# Discord, and a question that needs the staff has to be able to finish. The deadline is soft: the
+# token cancels the run only once the GM's tool in flight returns, and one consult can take
+# minutes. Neither has to fit inside the lease, which follows the worker (below).
+CHAT_DEADLINE_SECONDS = 15 * 60
+CHAT_WAIT_SECONDS = 10 * 60
+# The lease says the worker is alive, not how long a request takes: while this worker runs one,
+# `keep_lease` renews its row every LEASE_RENEW_SECONDS, and the sweep fails only a row that has
+# gone inbox.LEASE_SECONDS without a renewal. Renewal stops at a cap per kind, so a turn that
+# hangs for good is still swept. A decision is quick. A chat may wait for its conversation, run to
+# its deadline and then wait for the tool in flight, for which the cap allows ten minutes more.
+LEASE_RENEW_SECONDS = 60
+LEASE_JOIN_SECONDS = 5  # how long a finished request waits for its renewal thread to stop
+RENEW_CAP_SECONDS = {
+    "decision": 10 * 60,
+    "chat": CHAT_WAIT_SECONDS + CHAT_DEADLINE_SECONDS + 10 * 60,
+}
 FINISH_TRIES = 3
 OWNER_PREFIX = "\N{MOBILE PHONE} Justin (from the hub): "
 
@@ -203,7 +222,11 @@ def _chat_failure(e: BaseException, cancelled: bool) -> str:
             "turn was stopped. Ask again."
         )
     if isinstance(e, ConversationBusy):
-        return "The GM was still busy with an earlier message in this chat. Ask again in a minute."
+        # The earlier turn can be a hub chat that still has most of its deadline to run.
+        return (
+            "The GM was still busy with an earlier message in this chat. "
+            "Ask again in a few minutes."
+        )
     if isinstance(e, UnexpectedModelBehavior):
         return "The GM could not produce a usable reply. Ask again."
     if isinstance(e, ModelHTTPError):
@@ -233,8 +256,9 @@ def run_chat(request: Request) -> Result:
     timers: list[threading.Timer] = []
 
     def turn_began() -> None:
-        """The conversation is this turn's: its eight minutes start now, and so does the lease.
-        (Waiting behind a Discord turn is not time the GM spent on him.)"""
+        """The conversation is this turn's: its deadline starts now. (Waiting behind a Discord
+        turn is not time the GM spent on him.) The lease is renewed here too, as `keep_lease`
+        renews it every minute while the request runs."""
         timer = threading.Timer(CHAT_DEADLINE_SECONDS, cancel.cancel)
         timer.daemon = True
         timer.start()
@@ -277,12 +301,17 @@ def run_chat(request: Request) -> Result:
     )
 
 
-def _renew_lease(request_id: int) -> None:
+def _renew_lease(request_id: int) -> bool:
+    """Restart the request's lease in a session of its own. False only when the row is no longer
+    `working`, so renewing it again would change nothing. A renewal that fails is logged by type
+    and counts as True: the turn goes on, the next renewal tries again, and at worst the sweep is
+    early."""
     try:
         with session_scope() as session:
-            renew(session, request_id)
-    except Exception as e:  # noqa: BLE001 - the turn goes on; at worst the sweep is early
+            return renew(session, request_id)
+    except Exception as e:  # noqa: BLE001
         log.warning("hub request %s: could not renew its lease: %s", request_id, type(e).__name__)
+        return True
 
 
 def _report_chat_failure(mirror: _Mirror, target: ChatTarget, reason: str) -> None:
@@ -343,6 +372,49 @@ def _record(request_id: int, result: Result) -> bool:
     return False
 
 
+@contextmanager
+def keep_lease(request_id: int, cap_seconds: float) -> Iterator[None]:
+    """Keep this request's lease alive for as long as this worker is running it.
+
+    The lease says the worker is alive, not how long a request may take. A chat turn's deadline
+    is soft: pydantic_ai runs the GM's sync tools in threads it cannot abandon, so the
+    cancellation lands only when the tool in flight returns, and a consult can take minutes. No
+    fixed lease fits that. A thread renews the row every LEASE_RENEW_SECONDS until the block ends,
+    until the row is no longer `working` (the sweep failed it; a renewal would not bring it back),
+    or until `cap_seconds` have passed: a turn that hangs for good must still be swept, and a
+    lease renewed forever never runs out. Leaving the block stops the thread and waits briefly
+    for it, so a finished request is renewed no further.
+    """
+    stop = threading.Event()
+
+    def renew_until_stopped() -> None:
+        began = time.monotonic()
+        while not stop.wait(LEASE_RENEW_SECONDS):
+            if time.monotonic() - began >= cap_seconds:
+                log.warning(
+                    "hub request %s is still running after %d minutes; its lease is no longer "
+                    "renewed, so the sweep will fail it",
+                    request_id,
+                    cap_seconds // 60,
+                )
+                return
+            if not _renew_lease(request_id):
+                log.info(
+                    "hub request %s is no longer working; its lease is not renewed", request_id
+                )
+                return
+
+    keeper = threading.Thread(
+        target=renew_until_stopped, name=f"hub-lease-{request_id}", daemon=True
+    )
+    keeper.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        keeper.join(LEASE_JOIN_SECONDS)
+
+
 def process_next(kind: str) -> bool:
     """Claim, run and finish the oldest pending request of this kind; False when none waits."""
     key = get_settings().hub_request_key
@@ -351,8 +423,12 @@ def process_next(kind: str) -> bool:
         request = claim_next(session, kind)
     if request is None:
         return False
-    result = run(request, key=key)
-    if _record(request.id, result):
+    # The row is ours to keep alive until its outcome is recorded, however long the turn takes.
+    cap = RENEW_CAP_SECONDS.get(request.kind, RENEW_CAP_SECONDS["decision"])
+    with keep_lease(request.id, cap):
+        result = run(request, key=key)
+        recorded = _record(request.id, result)
+    if recorded:
         log.info("hub request %s (%s): %s, %s", request.id, kind, result.status, result.outcome)
     else:
         log.warning(

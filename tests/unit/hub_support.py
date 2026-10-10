@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 
 from front_office.chat import cards, surface
 from front_office.db.models import (
@@ -24,7 +24,7 @@ from front_office.db.models import (
     Setting,
     Team,
 )
-from front_office.db.session import session_scope, set_setting
+from front_office.db.session import get_session_factory, session_scope, set_setting
 from front_office.execution import decisions
 from front_office.hub import process, signing
 from front_office.proposals.service import create_or_supersede
@@ -56,6 +56,18 @@ def wipe() -> None:
     with session_scope() as s:
         for model in WIPE:
             s.execute(delete(model))
+
+
+def warm_pool(connections: int = 4) -> None:
+    """Open the pool's connections before a test that watches a clock. A new connection is a
+    backend the server forks, and on a busy machine that can outlast a test's whole lease."""
+    sessions = [get_session_factory()() for _ in range(connections)]
+    try:
+        for s in sessions:
+            s.execute(text("select 1"))
+    finally:
+        for s in sessions:
+            s.close()
 
 
 def now_ms() -> int:

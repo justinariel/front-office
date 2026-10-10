@@ -206,6 +206,45 @@ def test_the_lease_is_ten_minutes():
     assert inbox.LEASE_SECONDS == 600
 
 
+def test_renewing_restarts_the_lease_of_a_working_request(clean):
+    request_id = _chat()
+    with session_scope() as s:
+        claim_next(s, "chat")
+    _age(request_id, 11)  # no renewal for longer than the lease: the sweep would take it
+    with session_scope() as s:
+        assert inbox.renew(s, request_id)
+    assert (datetime.now(UTC) - get_request(request_id).claimed_at).total_seconds() < 30
+    with session_scope() as s:
+        assert reclaim_stuck(s) == []
+    assert get_request(request_id).status == "working"
+
+
+@pytest.mark.parametrize("status", ["pending", "done", "failed"])
+def test_renewing_says_so_when_the_request_is_no_longer_working_and_changes_nothing(clean, status):
+    """The worker stops renewing on this answer. A request the sweep failed stays failed."""
+    request_id = _chat()
+    _age(request_id, 11, status=status)
+    with session_scope() as s:
+        assert not inbox.renew(s, request_id)
+    row = get_request(request_id)
+    assert row.status == status
+    assert datetime.now(UTC) - row.claimed_at > timedelta(minutes=10), "its stamp is left alone"
+
+
+def test_a_request_is_judged_by_its_last_renewal_not_by_when_it_was_claimed(clean):
+    renewed, abandoned = _chat("a"), _chat("b")
+    for _ in range(2):
+        with session_scope() as s:
+            claim_next(s, "chat")
+    _age(renewed, 30)  # taken half an hour ago...
+    _age(abandoned, 30)
+    with session_scope() as s:
+        assert inbox.renew(s, renewed)  # ...but its worker was still there a moment ago
+        assert reclaim_stuck(s) == [(abandoned, "chat")]
+    assert get_request(renewed).status == "working"
+    assert get_request(abandoned).message == inbox.STUCK_CHAT
+
+
 def test_a_late_result_for_a_reclaimed_request_is_discarded(clean):
     request_id = _chat()
     with session_scope() as s:

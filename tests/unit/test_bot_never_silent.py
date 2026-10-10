@@ -449,7 +449,7 @@ async def test_a_message_queued_behind_a_hub_turn_waits_without_spending_its_dea
 ):
     """Review 2026-10-10: a Discord turn behind a hub turn spent its own ten minutes waiting on
     the lock, posted a false "Still on it", and was cancelled without ever running the model.
-    Scaled 1:300: ACK_AFTER 120 s, CHAT_DEADLINE 600 s, a hub turn of up to 480 s."""
+    Scaled 1:300: ACK_AFTER 120 s, CHAT_DEADLINE 600 s, a hub turn longer than all of it."""
     monkeypatch.setattr(discord_bot, "ACK_AFTER", 0.4)
     monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 2)
     ran: list[str] = []

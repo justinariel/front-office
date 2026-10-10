@@ -3,6 +3,11 @@
 Same shape as the job queue (queue.py): one SKIP LOCKED claim, a lease, terminal states. A claimed
 row is never run twice: it leaves `pending` when taken, and a row left in `working` by a worker
 that died is failed, not rerun, because a decision must never be applied on a guess (D56).
+
+The lease says the worker is alive, not how long a request may take: `claimed_at` is when the row
+was taken and then when its worker last renewed it, and the worker renews it every minute while it
+runs the request (process.keep_lease). A row that has gone `LEASE_SECONDS` without a renewal is
+one whose worker died or was restarted.
 """
 
 from __future__ import annotations
@@ -19,7 +24,9 @@ from front_office.db.models import HubMessage, HubRequest
 
 log = logging.getLogger(__name__)
 
-LEASE_SECONDS = 10 * 60  # a row in `working` longer than this belongs to a worker that died
+# Renewals, not duration: a row in `working` that nobody has renewed for this long belongs to a
+# worker that died. The worker renews every process.LEASE_RENEW_SECONDS while it runs the request.
+LEASE_SECONDS = 10 * 60
 MESSAGE_MAX = 300  # hub_requests.message
 
 STUCK_DECISION = (
@@ -137,8 +144,9 @@ def finish(session: Session, request_id: int, result: Result) -> bool:
 
 
 def renew(session: Session, request_id: int) -> bool:
-    """Restart the lease of a request still being worked on. A chat turn that had to wait for its
-    conversation begins when the wait ends, and the sweep should not count the wait against it."""
+    """Restart the lease of a request still being worked on; False when the row is no longer
+    `working` (it finished, or the sweep failed it). The worker calls this every minute while it
+    runs the request, and again when a chat turn that had to wait for its conversation begins."""
     res = session.execute(
         update(HubRequest)
         .where(HubRequest.id == request_id, HubRequest.status == "working")
@@ -148,8 +156,11 @@ def renew(session: Session, request_id: int) -> bool:
     return res.rowcount == 1
 
 
-def reclaim_stuck(session: Session, lease_seconds: int = LEASE_SECONDS) -> list[tuple[int, str]]:
-    """Fail requests that have been `working` longer than the lease; returns (id, kind) of each."""
+def reclaim_stuck(session: Session, lease_seconds: float = LEASE_SECONDS) -> list[tuple[int, str]]:
+    """Fail requests whose lease ran out: `working`, and neither taken nor renewed for
+    `lease_seconds`. A worker that is alive keeps renewing the row it runs, so these are the ones
+    a dead or restarted worker left (or a turn that hung past process.RENEW_CAP_SECONDS).
+    Returns (id, kind) of each."""
     taken = func.coalesce(HubRequest.claimed_at, HubRequest.created_at)
     rows = session.execute(
         update(HubRequest)

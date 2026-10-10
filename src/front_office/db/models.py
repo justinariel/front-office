@@ -430,9 +430,10 @@ class HubRequest(Base):
     outcome: Mapped[str | None] = mapped_column(String(32))
     message: Mapped[str | None] = mapped_column(String(300))  # one plain sentence for the hub
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # Not in the hub's contract: when the worker took the row (renewed when a chat turn that had
-    # to wait for its conversation begins), so a row left in `working` by a worker that died can
-    # be told from one that is still being answered.
+    # Not in the hub's contract: when the worker took the row, then when it last renewed it (every
+    # minute while it runs the request, and when a chat turn that had to wait for its conversation
+    # begins), so a row left in `working` by a worker that died can be told from one that is still
+    # being answered.
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         CheckConstraint("kind in ('decision', 'chat')", name="ck_hub_requests_kind"),

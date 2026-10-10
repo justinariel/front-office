@@ -15,7 +15,7 @@ from sqlalchemy import update
 from front_office.agents import gm_chat
 from front_office.db.models import HubRequest
 from front_office.db.session import session_scope
-from front_office.hub import loop, process
+from front_office.hub import inbox, loop, process
 from tests.unit.hub_support import (
     FakeDiscord,
     add_request,
@@ -27,6 +27,7 @@ from tests.unit.hub_support import (
     make_team,
     set_channel,
     settings,
+    warm_pool,
     wipe,
 )
 
@@ -290,6 +291,33 @@ async def test_the_sweep_fails_a_stuck_request_and_tells_ops(world, monkeypatch)
     assert (
         "check whether the card is still open before deciding again" in by_request[str(decision_id)]
     )
+
+
+async def test_the_sweep_leaves_a_request_alone_while_the_worker_is_running_it(world, monkeypatch):
+    """The lease is renewed while a turn runs, so one that outlasts it is not failed as stuck. The
+    sweep here runs every 50 ms against a lease of 0.8 s, and the turn lasts well over that."""
+    told: list[str] = []
+    monkeypatch.setattr(process, "post_ops", lambda text, **k: told.append(text))
+    monkeypatch.setattr(loop, "RECLAIM_SECONDS", 0.05)
+    monkeypatch.setattr(process, "LEASE_RENEW_SECONDS", 0.05)
+    monkeypatch.setattr(
+        process, "reclaim_stuck", lambda s: inbox.reclaim_stuck(s, lease_seconds=0.8)
+    )
+    world.chats.gate = threading.Event()
+    warm_pool()
+    request_id = add_request(**chat_values("hello", "tt"))
+    consumer = asyncio.create_task(loop.consume("chat", asyncio.Event()))
+    sweeper = asyncio.create_task(loop.sweep())
+    try:
+        await until(lambda: status(request_id) == "working")
+        await asyncio.sleep(1.4)
+        assert status(request_id) == "working" and told == []
+        world.chats.gate.set()
+        await until(lambda: status(request_id) == "done")
+    finally:
+        world.chats.gate.set()
+        await stop(consumer, sweeper)
+    assert get_request(request_id).outcome == "replied" and told == []
 
 
 async def test_the_whole_loop_handles_a_decision_and_a_chat(world):
