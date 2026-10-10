@@ -410,7 +410,8 @@ def test_the_deadline_clock_starts_when_the_turn_holds_its_conversation(world, m
 
 
 def test_the_lease_starts_over_when_the_turn_begins(world, monkeypatch):
-    """A request that waited nine of its ten minutes must not be swept as dead as it starts."""
+    """The turn's start renews the lease too (the keeper does it every minute): a request whose row
+    had aged nine of its ten minutes must not be swept as dead as its turn begins."""
     seen: dict = {}
 
     def waits_then_runs(key, team_slug, text, owner_id, images=None, *, on_acquired=None, **kw):
