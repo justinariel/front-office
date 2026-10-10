@@ -9,13 +9,14 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from front_office.chat import surface
 from front_office.db.models import Approval, Execution, Job, Proposal
 from front_office.db.session import get_setting, session_scope
-from front_office.execution.decisions import handle_decision
+from front_office.execution import decisions
+from front_office.execution.decisions import CARD_NOT_UPDATED, handle_decision
 from front_office.hub import process
 from tests.unit.hub_support import (
     OWNER,
@@ -277,24 +278,136 @@ def test_without_an_owner_id_the_decision_is_refused_with_a_clear_message(world,
     assert proposal(world.card).status == "open" and count(Approval) == 0
 
 
-def test_a_discord_failure_leaves_the_card_open_and_says_to_look_before_retrying(
-    world, monkeypatch
-):
-    """handle_decision edits the card inside the decision's transaction (as for a tap), so an
-    error talking to Discord rolls the decision back. Nothing is recorded; the owner can retry."""
+def _committed(card: int) -> tuple[int, int, int]:
+    """(approvals, executions, execute jobs) as another connection sees them."""
+    with session_scope() as s:
+        return (
+            s.query(Approval).filter(Approval.proposal_id == card).count(),
+            s.query(Execution).count(),
+            s.query(Job).filter(Job.kind == "execute").count(),
+        )
 
-    def broken(*a, **k):
+
+def _discord_is_down(monkeypatch) -> None:
+    def down(*a, **k):
         raise httpx.ConnectError("no route to discord")
 
-    monkeypatch.setattr(surface, "_request", broken)
+    monkeypatch.setattr(surface, "_request", down)
+
+
+# ---- the card follows the decision, never the other way round ---------------------
+
+
+@pytest.mark.parametrize(
+    "verdict,outcome,executing",
+    [("approve", "approved", 1), ("reject", "rejected", 0)],
+)
+def test_with_discord_down_the_hub_still_decides_and_says_the_card_was_not_updated(
+    world, monkeypatch, verdict, outcome, executing
+):
+    _discord_is_down(monkeypatch)
+    row = decide_from_hub(world.card, world.version, verdict)
+    assert (row.status, row.outcome) == ("done", outcome)
+    assert row.message.endswith(CARD_NOT_UPDATED) and "Discord" in row.message
+    assert proposal(world.card).status == outcome
+    assert _committed(world.card) == (1, executing, executing), "the decision stands"
+
+
+def test_a_card_edit_that_lands_but_times_out_still_leaves_the_approval_committed_and_executing(
+    world, monkeypatch
+):
+    """Discord applied the edit, then the answer never came. The card says "Approved. Executing
+    now." with its buttons gone, so the approval it announces had better be there (D56)."""
+    applied = []
+
+    def discord(token, method, path, **kw):
+        if method == "PATCH":
+            applied.append(kw["json"])  # Discord applied it...
+            raise httpx.ReadTimeout("no response in 15s")  # ...but we never heard
+        return SimpleNamespace(status_code=200, text="", json=lambda: {"id": "1"})
+
+    monkeypatch.setattr(surface, "_request", discord)
+    row = decide_from_hub(world.card, world.version, "approve")
+
+    assert applied[0]["components"] == [] and "Approved. Executing now." in applied[0]["content"]
+    assert (row.status, row.outcome) == ("done", "approved")
+    assert "could not be updated" in row.message, "the hub is told the card is unconfirmed"
+    assert proposal(world.card).status == "approved"
+    assert _committed(world.card) == (1, 1, 1), "approved and executing, as the card says"
+    with session_scope() as s:
+        assert s.execute(select(Execution)).scalar_one().state == "queued"
+
+
+def test_a_card_discord_refuses_to_edit_does_not_undo_the_decision(world):
+    world.discord.fail = lambda call, n: call.method == "PATCH"  # 500: gone, forbidden, anything
+    row = decide_from_hub(world.card, world.version, "approve")
+    assert (row.status, row.outcome) == ("done", "approved") and row.message.endswith(
+        CARD_NOT_UPDATED
+    )
+    assert _committed(world.card) == (1, 1, 1)
+
+
+def test_a_tap_keeps_its_decision_when_the_card_edit_fails_too(world, monkeypatch):
+    _discord_is_down(monkeypatch)
+    tap = handle_decision("approve", world.card, world.version, OWNER, CARD_MESSAGE)
+    assert tap.status == "approved" and tap.card_updated is False
+    assert tap.message == "Approved. Executing (shadow)." + CARD_NOT_UPDATED
+    assert _committed(world.card) == (1, 1, 1)
+    # and a second tap on the card that still shows its buttons is told the truth
+    again = handle_decision("approve", world.card, world.version, OWNER, CARD_MESSAGE)
+    assert again.status == "already_decided" and again.card_updated is None
+    assert _committed(world.card) == (1, 1, 1)
+
+
+def test_a_good_edit_leaves_the_message_alone(world):
+    row = decide_from_hub(world.card, world.version, "approve")
+    assert row.message == "Approved. Executing (shadow)." and "Discord" not in row.message
+    refused = decide_from_hub(world.card, world.version, "approve")  # nothing to edit
+    assert refused.message == "Already approved."
+
+
+def test_the_card_is_edited_after_the_commit_and_holds_no_transaction_or_lock(world, monkeypatch):
+    seen: dict = {}
+
+    def edit(channel_id, message_id, content, **k):
+        with session_scope() as s:  # another connection: it sees only what is committed
+            seen["approvals"] = s.query(Approval).count()
+            # NOWAIT raises if the decision's transaction still holds the proposal row
+            s.execute(
+                text("select id from proposals where id = :id for update nowait"),
+                {"id": world.card},
+            )
+            seen["row free"] = True
+        return True
+
+    monkeypatch.setattr(decisions, "update_card", edit)
+    decide_from_hub(world.card, world.version, "approve")
+    assert seen == {"approvals": 1, "row free": True}
+
+
+def test_a_late_approval_edit_does_not_hide_what_the_executor_already_showed(world):
+    """The execute job can run the moment the decision commits. If it has finished and edited
+    the card, "Approved. Executing now." must not land on top of its status."""
+    with session_scope() as s:
+        s.get(Proposal, world.card).status = "executed"
+    edited = decisions._edit_card(world.card, "approved", CHANNEL, CARD_MESSAGE, "Approved.")
+    assert edited is True and world.discord.edits == []
+    with session_scope() as s:
+        s.get(Proposal, world.card).status = "approved"
+    assert decisions._edit_card(world.card, "approved", CHANNEL, CARD_MESSAGE, "Approved.")
+    assert len(world.discord.edits) == 1
+
+
+def test_a_database_failure_is_reported_without_sending_him_to_discord(world, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(decisions, "decide", broken)
     row = decide_from_hub(world.card, world.version, "approve")
     assert (row.status, row.outcome) == ("failed", "error")
-    assert "ConnectError" in row.message and "card" in row.message
-    assert proposal(world.card).status == "open"
-    assert (count(Approval), count(Execution), count(Job)) == (0, 0, 0)
-
-    world.discord.install(monkeypatch)  # Discord is back
-    assert decide_from_hub(world.card, world.version, "approve").outcome == "approved"
+    assert "RuntimeError" in row.message and "may not have been recorded" in row.message
+    assert "still open" in row.message and "Discord" not in row.message
+    assert "database went away" not in row.message
 
 
 def test_the_key_is_registered_with_the_log_redactor(world):

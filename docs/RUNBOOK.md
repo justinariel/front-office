@@ -127,10 +127,10 @@ When a request fails, the hub shows the outcome and message; `fo hub-requests` s
 | `disabled` | `HUB_REQUEST_KEY` is not set on the worker, or is blank | Set it on Render and redeploy the worker |
 | `bad_signature` | The hub and the worker hold different keys, or the request was altered | Compare the two values (a stray space or newline is enough) and set them again |
 | `stale` | The worker got to the request more than 5 minutes after it was signed, or it is dated more than a minute ahead | Send it again. If it repeats, check that the worker is up (`fo status`) and the hub's clock |
-| `approved`, `rejected` | Done, exactly as a Discord tap | Nothing |
+| `approved`, `rejected` | Done, exactly as a Discord tap. If the message ends "The Discord card could not be updated", the decision is recorded (an approval is executing) but the card in Discord may still show its buttons; tapping one answers "already decided" | Nothing |
 | `already_decided`, `superseded`, `expired`, `mismatch` | The card's own answer, the same as a tap would get | Nothing; a newer card may be waiting in Discord |
 | `replied` | The GM answered; the message says if Discord missed the post | If it did, the reply is in the hub but not in the channel |
-| `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a Discord error while editing the card (the decision was **not** recorded, so look at the card and decide again), the GM could not answer (a model error, an empty reply, or no answer in 8 minutes), or the worker stopped before it reported back | Read the message. For a decision that stopped mid-way, look at the card in Discord before deciding again |
+| `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a database error while recording a decision (it may not have been recorded), the GM could not answer (a model error, an empty reply, or no answer in 8 minutes), or the worker stopped before it reported back | Read the message. For a decision that may not have been recorded, check whether the card is still open before deciding again |
 
 Requests wait in `pending` while the worker is down, and fail as `stale` when it returns if they are
 older than 5 minutes. A request the worker lost mid-way (it was restarted) sits in `working` for 10

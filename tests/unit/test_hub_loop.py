@@ -285,7 +285,9 @@ async def test_the_sweep_fails_a_stuck_request_and_tells_ops(world, monkeypatch)
     assert get_request(chat_id).outcome == get_request(decision_id).outcome == "error"
     by_request = {t.split()[2]: t for t in told}
     assert "ask again" in by_request[str(chat_id)]
-    assert "check the card before deciding again" in by_request[str(decision_id)]
+    assert (
+        "check whether the card is still open before deciding again" in by_request[str(decision_id)]
+    )
 
 
 async def test_the_whole_loop_handles_a_decision_and_a_chat(world):

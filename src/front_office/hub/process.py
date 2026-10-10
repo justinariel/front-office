@@ -121,14 +121,15 @@ def run_decision(request: Request) -> Result:
             request.decision, request.proposal_id, request.version, owner, None
         )
     except Exception as e:  # noqa: BLE001
-        # The decision and the card edit share one transaction, so a failure leaves nothing
-        # recorded; but a commit that failed after the edit can't be told apart from here.
+        # Not Discord: the card edit follows the commit and cannot fail the decision. This is the
+        # database, and a commit that died on the way back can't be told from one that never ran.
         log.error("hub decision %s failed: %s at %s", request.id, type(e).__name__, _where(e))
         return refuse(
             "error",
-            f"The decision could not be completed ({type(e).__name__}). "
-            "Look at the card's state before deciding again.",
+            f"The decision could not be completed ({type(e).__name__}) and may not have been "
+            "recorded. Check whether the card is still open before deciding again.",
         )
+    # outcome.message already says so when the Discord card could not be updated
     return Result("done", outcome.status, outcome.message)
 
 
@@ -323,7 +324,11 @@ def reclaim_and_report() -> int:
     with session_scope() as session:
         stuck = reclaim_stuck(session)
     for request_id, kind in stuck:
-        advice = "check the card before deciding again" if kind == "decision" else "ask again"
+        advice = (
+            "check whether the card is still open before deciding again"
+            if kind == "decision"
+            else "ask again"
+        )
         try:
             post_ops(
                 f"Hub request {request_id} ({kind}) was stuck in working and has been failed; "

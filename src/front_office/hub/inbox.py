@@ -24,7 +24,7 @@ MESSAGE_MAX = 300  # hub_requests.message
 
 STUCK_DECISION = (
     "The worker stopped before it reported back, so this request was failed rather than run "
-    "again. Look at the card's state before deciding again."
+    "again. Check whether the card is still open before deciding again."
 )
 STUCK_CHAT = "The worker stopped before the GM answered. Ask again."
 

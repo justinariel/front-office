@@ -188,7 +188,8 @@ def test_a_request_left_working_by_a_dead_worker_is_failed_not_rerun(clean):
 
     decision_row = get_request(stuck_decision)
     assert (decision_row.status, decision_row.outcome) == ("failed", "error")
-    assert "state" in decision_row.message and "again" in decision_row.message
+    assert "still open" in decision_row.message and "again" in decision_row.message
+    assert "Discord" not in decision_row.message
     assert decision_row.finished_at is not None
     assert get_request(stuck_chat).message == inbox.STUCK_CHAT
     assert get_request(live).status == "working" and get_request(waiting).status == "pending"

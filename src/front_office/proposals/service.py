@@ -95,6 +95,9 @@ class DecisionOutcome:
     proposal_id: int | None = None
     execution_id: int | None = None
     message: str = ""
+    # Set by handle_decision once the decision is committed: None when there was no card to edit,
+    # False when the edit failed (the decision stands either way).
+    card_updated: bool | None = None
 
 
 def decide(
