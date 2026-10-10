@@ -28,9 +28,10 @@ from pydantic_ai.messages import (
 from sqlalchemy import text
 
 from front_office.agents import gm_chat
+from front_office.chat.cards import log_channel_post
 from front_office.chat.conversation import ConversationBusy, conversation_turn
 from front_office.db.models import AgentReport, Conversation, ModelCall
-from front_office.db.session import get_engine, session_scope
+from front_office.db.session import get_engine, get_setting, session_scope
 from front_office.hub import process
 from tests.unit.hub_support import (
     OWNER,
@@ -435,6 +436,25 @@ def test_a_hub_turn_behind_a_discord_turn_is_not_timed_out_for_waiting(model, mo
     row = get_request(request_id)
     assert (row.status, row.outcome) == ("done", "replied")
     assert messages(request_id)[-1] == ("gm", "answer 1")
+
+
+def test_hub_chats_through_the_real_chat_leave_the_channel_log_alone(model):
+    """The log has eight slots for cards, notes and game updates; chat belongs in the history."""
+    seeded = [
+        "[card #12] Start Runner Two over Runner One",
+        "Achane: torn ACL, out for the season. Move to IR.",
+    ]
+    for entry in seeded:
+        log_channel_post(TEAM, entry, role="gm")
+    model.state["delay"] = 0.05
+    for i in range(5):
+        request_id = add_request(**chat_values(f"question {i}", "tt"))
+        _run(process.process_next, "chat").join(30)
+        assert get_request(request_id).outcome == "replied"
+    with session_scope() as s:
+        assert [e["text"] for e in get_setting(s, f"channel_log:{TEAM}")] == seeded
+    asked, answered = _history(str(TEAM))
+    assert len(asked) == len(answered) == 5, "the exchange lives in the shared history"
 
 
 def test_different_conversations_still_run_side_by_side(model):

@@ -15,6 +15,7 @@ from sqlalchemy import update
 
 from front_office.agents import gm_chat
 from front_office.chat import surface
+from front_office.chat.cards import log_channel_post
 from front_office.chat.conversation import ConversationBusy
 from front_office.chat.discord_bot import FrontOfficeBot
 from front_office.db.models import HubRequest, Setting
@@ -193,22 +194,33 @@ def test_the_general_chat_is_mirrored_in_front_office(world):
     assert {c.path for c in world.discord.posts} == {f"/channels/{GENERAL_CHANNEL}/messages"}
 
 
-def test_his_message_is_posted_before_the_gm_starts_and_logged_after_the_turn(world):
+def test_his_message_is_posted_before_the_gm_starts(world):
     def during(call):
         assert [p.json["content"] for p in world.discord.posts] == [PREFIX + call.text]
-        assert channel_log(TEAM_CHANNEL) == [], "else this turn's header would repeat his message"
 
     world.gm.during = during
     chat_from_hub("Who should I start at flex?", "tt")
     assert len(world.gm.calls) == 1
 
 
-def test_both_posts_are_logged_for_the_gm_as_the_channel_shows_them(world):
-    chat_from_hub("Who should I start at flex?", "tt")
-    assert channel_log(TEAM_CHANNEL) == [
-        ("owner", PREFIX + "Who should I start at flex?"),
-        ("gm", "Start Runner Two at flex."),
-    ]
+def test_hub_chats_leave_the_channel_log_for_the_cards_and_notes_it_exists_for(world):
+    """Review 2026-10-10: two entries per exchange evicted every card, note and game update from
+    the log's eight slots within four chats. The exchange is in the conversation history."""
+    log_channel_post(TEAM_CHANNEL, "[card #12] Start Runner Two over Runner One", role="gm")
+    log_channel_post(TEAM_CHANNEL, "Achane: torn ACL, out for the season. Move to IR.", role="gm")
+    before = channel_log(TEAM_CHANNEL)
+    assert len(before) == 2
+
+    for i in range(5):
+        assert chat_from_hub(f"question {i}", "tt").outcome == "replied"
+
+    assert channel_log(TEAM_CHANNEL) == before
+    header = gm_chat._channel_context(
+        gm_chat.Deps(owner_id=OWNER, team_slug="tt", conversation_key=str(TEAM_CHANNEL))
+    )
+    assert "card #12" in header and "torn ACL" in header
+    chat_from_hub("and in general?")  # nor does the general chat write to its channel's log
+    assert channel_log(GENERAL_CHANNEL) == []
 
 
 def test_a_long_reply_is_split_like_the_bots_own_and_stored_whole(world):
@@ -259,7 +271,6 @@ def test_if_discord_refuses_every_post_the_reply_is_still_stored(world):
     assert (row.status, row.outcome) == ("done", "replied")
     assert row.message == "Replied, but neither your message nor the reply posted to Discord."
     assert messages(request_id)[-1] == ("gm", "Start Runner Two at flex.")
-    assert channel_log(TEAM_CHANNEL) == [], "the log matches what Discord shows"
 
 
 def test_if_only_the_reply_fails_to_post_that_is_said_and_only_his_message_is_logged(world):
@@ -267,7 +278,6 @@ def test_if_only_the_reply_fails_to_post_that_is_said_and_only_his_message_is_lo
     row = chat_from_hub("Who starts?", "tt")
     assert (row.status, row.outcome) == ("done", "replied")
     assert row.message == "Replied, but the reply did not post to Discord."
-    assert channel_log(TEAM_CHANNEL) == [("owner", PREFIX + "Who starts?")]
 
 
 def test_if_only_his_message_fails_to_post_that_is_said_too(world):
@@ -275,7 +285,6 @@ def test_if_only_his_message_fails_to_post_that_is_said_too(world):
     row = chat_from_hub("Who starts?", "tt")
     assert row.outcome == "replied"
     assert row.message == "Replied, but your message did not post to Discord."
-    assert channel_log(TEAM_CHANNEL) == [("gm", "Start Runner Two at flex.")]
 
 
 def test_a_discord_network_error_is_a_note_not_a_failure(world, monkeypatch):
@@ -329,7 +338,6 @@ def test_a_failed_turn_is_never_silent_in_discord_or_ops(world):
     assert mirrored == PREFIX + "Who starts?"
     assert "couldn't answer the hub message above (RuntimeError)" in notice
     assert world.ops == ["GM chat from the hub in #team-tt: RuntimeError."]
-    assert channel_log(TEAM_CHANNEL) == [], "an answer that never came is not context"
 
 
 def test_a_turn_that_runs_past_the_deadline_is_cancelled_and_failed(world, monkeypatch):

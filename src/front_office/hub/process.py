@@ -19,7 +19,7 @@ from pydantic_ai import CancellationToken
 from pydantic_ai.exceptions import ModelHTTPError, RunCancelled, UnexpectedModelBehavior
 
 from front_office.agents import gm_chat
-from front_office.chat.cards import log_channel_post, post_ops
+from front_office.chat.cards import post_ops
 from front_office.chat.conversation import (
     ChatTarget,
     ChatTargetError,
@@ -240,12 +240,9 @@ def run_chat(request: Request) -> Result:
             timer.cancel()
 
     reply_posted = mirror.post(reply, "gm")
-    # What Discord shows is what the GM reads as channel context. Logged after the turn, so the
-    # owner's message is not also in the header of the turn that answers it.
-    if owner_posted:
-        log_channel_post(target.channel_id, owner_text, role="owner")
-    if reply_posted:
-        log_channel_post(target.channel_id, reply, role="gm")
+    # Not written to the channel log. It keeps eight posts for what the GM cannot otherwise see
+    # (cards, notes, game updates); the exchange is already in the shared conversation history,
+    # a Discord turn logs no chat there, and four hub chats would push every card out of it.
     log.info(
         "hub chat %s: %d chars in, %d out; posted to Discord: message %s, reply %s",
         request.id,
