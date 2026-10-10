@@ -5,6 +5,9 @@ or a chat message for the GM) and reads the outcome back; hub_messages holds the
 each chat exchange. The columns are a contract with the hub's SQL functions (D56). claimed_at is
 the worker's own: when it took a row, so a row stuck in `working` can be told from a live one.
 
+Downgrading drops both tables, which the hub's views (schema `hub`) read: run `drop schema hub
+cascade;` first and the hub's setup SQL again after upgrading (RUNBOOK section 8).
+
 Revision ID: ac9ac785b9ef
 Revises: 817b8583528b
 Create Date: 2026-10-10 00:10:29.082407

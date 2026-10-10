@@ -133,7 +133,24 @@ When a request fails, the hub shows the outcome and message; `fo hub-requests` s
 | `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a database error while recording a decision (it may not have been recorded), the GM could not answer (a model error, an empty reply, no answer in 8 minutes, or the chat was still busy with an earlier message after 8 minutes), or the worker stopped before it reported back | Read the message. For a decision that may not have been recorded, check whether the card is still open before deciding again |
 
 Requests wait in `pending` while the worker is down, and fail as `stale` when it returns if they have
-waited more than 5 minutes (a chat: 10), counted from when the hub filed them. A request the worker lost mid-way (it was restarted) sits in `working` for 10
-minutes and is then failed with a message and a note in `#ops`; it is never run a second time.
-Failed chats also post a line in the team's channel and a note in `#ops`. Nothing in the logs carries
-the key, a signature, or a message.
+waited more than 5 minutes (a chat: 10), counted from when the hub filed them. A request the worker
+lost mid-way (it was restarted) sits in `working` for 10 minutes and is then failed with a message
+and a note in `#ops`; it is never run a second time. Failed chats also post a line in the team's
+channel and a note in `#ops`. Nothing in the logs carries the key, a signature, or a message.
+
+**Rolling the migration back.** The hub's views `hub.requests` and `hub.gm_thread` read
+`hub_requests` and `hub_messages`, so `uv run alembic downgrade` past the hub-requests migration
+stops with "cannot drop table hub_messages because other objects depend on it" while the `hub`
+schema exists. Before downgrading, connect as the database owner and run:
+
+```sql
+drop schema hub cascade;
+```
+
+This removes only what lives in `hub` (the views and the request functions): no Front Office table,
+and neither the `pure80_hub` role nor its password. Until the next step the hub cannot read Front
+Office or send it anything. After upgrading again, run the hub's `front-office-setup.sql` once more;
+it rebuilds the schema, the functions and the grants, and is safe to run over whatever is there. The
+downgrade itself deletes the hub's request log and its side of the chat history (Discord still has
+every exchange). Any migration that drops or changes a column the hub's views read needs the same
+two steps.
