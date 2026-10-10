@@ -126,17 +126,21 @@ When a request fails, the hub shows the outcome and message; `fo hub-requests` s
 | --- | --- | --- |
 | `disabled` | `HUB_REQUEST_KEY` is not set on the worker, or is blank | Set it on Render and redeploy the worker |
 | `bad_signature` | The hub and the worker hold different keys, or the request was altered | Compare the two values (a stray space or newline is enough) and set them again |
-| `stale` | The request was signed more than 5 minutes before it was filed, or is dated more than a minute ahead of the database's clock, or it waited for the worker longer than 5 minutes (a chat: 10) | Send it again. If it repeats, check that the worker is up (`fo status`) and the hub's clock |
+| `stale` | The request was signed more than 5 minutes before it was filed, or is dated more than a minute ahead of the database's clock, or it waited for the worker longer than 5 minutes (a chat: 40) | Send it again. If it repeats, check that the worker is up (`fo status`) and the hub's clock |
 | `approved`, `rejected` | Done, exactly as a Discord tap. If the message ends "The Discord card could not be updated", the decision is recorded (an approval is executing) but the card in Discord may still show its buttons; tapping one answers "already decided" | Nothing |
 | `already_decided`, `superseded`, `expired`, `mismatch` | The card's own answer, the same as a tap would get | Nothing; a newer card may be waiting in Discord |
 | `replied` | The GM answered; the message says if Discord missed the post | If it did, the reply is in the hub but not in the channel |
-| `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a database error while recording a decision (it may not have been recorded), the GM could not answer (a model error, an empty reply, no answer in 8 minutes, or the chat was still busy with an earlier message after 8 minutes), or the worker stopped before it reported back | Read the message. For a decision that may not have been recorded, check whether the card is still open before deciding again |
+| `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a database error while recording a decision (it may not have been recorded), the GM could not answer (a model error, an empty reply, no answer in 15 minutes, or the chat was still busy with an earlier message after 10 minutes), or the worker stopped before it reported back | Read the message. For a decision that may not have been recorded, check whether the card is still open before deciding again |
 
 Requests wait in `pending` while the worker is down, and fail as `stale` when it returns if they have
-waited more than 5 minutes (a chat: 10), counted from when the hub filed them. A request the worker
-lost mid-way (it was restarted) sits in `working` for 10 minutes and is then failed with a message
-and a note in `#ops`; it is never run a second time. Failed chats also post a line in the team's
-channel and a note in `#ops`. Nothing in the logs carries the key, a signature, or a message.
+waited more than 5 minutes (a chat: 40), counted from when the hub filed them. A request the worker
+lost mid-way (it died or was restarted) sits in `working` until 10 minutes after the worker last
+renewed it, which it does every minute while it runs a request, and is then failed with a message
+and a note in `#ops`; it is never run a second time. The worker renews a decision for at most 10
+minutes and a chat for at most 35 (10 waiting for its conversation, 15 to answer, and 10 for the
+consult in flight when the 15 run out), so a turn that hangs with the worker still up is failed the
+same way. Failed chats also post a line in the team's channel and a note in `#ops`. Nothing in the
+logs carries the key, a signature, or a message.
 
 **Rolling the migration back.** The hub's views `hub.requests` and `hub.gm_thread` read
 `hub_requests` and `hub_messages`, so `uv run alembic downgrade` past the hub-requests migration
