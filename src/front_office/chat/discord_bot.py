@@ -6,6 +6,7 @@ import asyncio
 import functools
 import logging
 import math
+import weakref
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -14,8 +15,10 @@ import discord
 from pydantic_ai import CancellationToken  # imported here: a first-message import blocks the loop
 from sqlalchemy import select
 
+from front_office.chat.conversation import ConversationBusy
 from front_office.chat.engage import Incoming, should_engage
 from front_office.chat.personas import STANDARD_CHANNELS, team_channel
+from front_office.chat.surface import chunk_text as _chunks  # one splitter for both surfaces
 from front_office.db.models import Team
 from front_office.db.session import session_scope, set_setting
 from front_office.secrets_store import Vault, put_secret
@@ -30,12 +33,21 @@ WEBHOOK_NAME = "Front Office"
 CHAT_THREADS = 4
 CHAT_POOL = ThreadPoolExecutor(max_workers=CHAT_THREADS, thread_name_prefix="gm-chat")
 OPS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bot-ops")
-# The claim and owner commands (!kill, !reset) never queue behind a GM turn.
+# The claim and owner commands (!kill, !reset) never queue behind a GM turn (!reset waits a few
+# seconds for one that is finishing, then declines).
 CONTROL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-control")
 
 CLAIM_TIMEOUT = 20  # seconds; the claim is one INSERT
 ACK_AFTER = 120  # seconds before an interim note; the SEEN reaction already shows receipt
 CHAT_DEADLINE = 10 * 60  # seconds before the turn is cancelled with a visible error
+# A message waits this long for the one before it in its chat (no turn runs longer than the
+# deadline), outside any slot, thread or clock. Its own deadline starts when its turn does.
+QUEUE_WAIT = 10 * 60
+WAITING_NOTE = "Waiting for the GM to finish your earlier message."
+GAVE_UP_WAITING = (
+    "I gave up waiting for the GM to finish your earlier message. That's a fault on my side "
+    "and it's flagged in #ops; ask again."
+)
 GATEWAY_BEAT_SECONDS = 30
 GATEWAY_OK_KEY = "discord:gateway_ok_at"
 # The watchdog checks owner messages only from when this worker began marking them, and finds
@@ -126,6 +138,17 @@ class FrontOfficeBot(discord.Client):
         self._ready_count = 0
         self._background: set[asyncio.Future] = set()
         self._turn_slots = asyncio.Semaphore(CHAT_THREADS)
+        # One turn at a time per conversation, decided here before a message takes a slot. (The
+        # database lock in chat() still orders turns from the hub and from other processes.)
+        self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+
+    def _conversation_lock(self, key: str) -> asyncio.Lock:
+        lock = self._conversation_locks.get(key)
+        if lock is None:
+            lock = self._conversation_locks[key] = asyncio.Lock()
+        return lock
 
     async def setup_hook(self) -> None:
         self.add_dynamic_items(DecisionButton)
@@ -235,23 +258,55 @@ class FrontOfficeBot(discord.Client):
             )
             self._react(message, ANSWERED)
             return
+        key = str(message.channel.id)
+        lock = self._conversation_lock(key)
+        told = lock.locked()
+        if told:
+            # His earlier message in this chat is still being answered. This one waits here,
+            # holding no slot and no thread, and its clock has not started.
+            await self._say(message.channel, WAITING_NOTE)
+        try:
+            await asyncio.wait_for(lock.acquire(), QUEUE_WAIT)
+        except TimeoutError:
+            await self._gave_up_waiting(message)
+            return
+        try:
+            await self._take_turn(message, key, team_slug, text, images, told)
+        finally:
+            lock.release()
+
+    async def _take_turn(
+        self,
+        message: discord.Message,
+        key: str,
+        team_slug: str | None,
+        text: str,
+        images: list[str],
+        told: bool,
+    ) -> None:
+        """One GM turn, in a chat whose earlier turns are done here. It holds a slot and a thread
+        while it runs; the chat's lock stays held until the reply is out, so replies keep order."""
+        loop = asyncio.get_running_loop()
         if self._turn_slots.locked():
             await self._say(
                 message.channel, "Queued behind answers already in progress; I'll get to this."
             )
         await self._turn_slots.acquire()  # the deadline below starts when a thread is free
         cancel = CancellationToken()
+        waiting, acquired = loop.create_future(), loop.create_future()
         try:
             fut = loop.run_in_executor(
                 CHAT_POOL,
                 functools.partial(
                     self.chat_fn,
-                    str(message.channel.id),
+                    key,
                     team_slug,
                     text,
                     message.author.id,
                     images,
                     cancel=cancel,
+                    on_wait=_signal(loop, waiting),
+                    on_acquired=_signal(loop, acquired),
                 ),
             )
         except BaseException:
@@ -259,14 +314,7 @@ class FrontOfficeBot(discord.Client):
             raise
         fut.add_done_callback(lambda _: self._turn_slots.release())
         async with _SafeTyping(message.channel):
-            done, _ = await asyncio.wait({fut}, timeout=ACK_AFTER)
-            if not done:
-                await self._say(
-                    message.channel,
-                    "Still on it: checking the roster and the people I consult. "
-                    "I'll post here when I have it.",
-                )
-                done, _ = await asyncio.wait({fut}, timeout=max(0.0, CHAT_DEADLINE - ACK_AFTER))
+            done = await self._await_turn(message, fut, waiting, acquired, told)
         if not done:
             cancel.cancel()
             fut.add_done_callback(_log_late_turn)
@@ -281,6 +329,9 @@ class FrontOfficeBot(discord.Client):
             return
         try:
             reply = fut.result()
+        except ConversationBusy:
+            await self._gave_up_waiting(message)
+            return
         except Exception as e:  # noqa: BLE001
             log.exception("gm chat failed")
             reply = (
@@ -293,6 +344,53 @@ class FrontOfficeBot(discord.Client):
             return
         ok = await self._send_reply(message, reply)
         self._react(message, ANSWERED if ok else FAILED)
+
+    async def _await_turn(
+        self,
+        message: discord.Message,
+        fut: asyncio.Future,
+        waiting: asyncio.Future,
+        acquired: asyncio.Future,
+        told: bool,
+    ) -> bool:
+        """Wait for the turn: True when it finished, False when it ran past its deadline.
+
+        The clock (the interim note after ACK_AFTER, the cancel after CHAT_DEADLINE) runs while the
+        turn works. When the turn says the conversation is busy, because an earlier message of his
+        from the hub or another process is still being answered, the clock stops and he is told;
+        it starts over when the turn gets the conversation. How long it may wait is chat()'s call
+        (ten minutes), after which the turn fails with ConversationBusy.
+        """
+        loop = asyncio.get_running_loop()
+        started, still_on_it = loop.time(), False
+        while not fut.done():
+            if waiting.done() and not acquired.done():
+                if not told:
+                    told = True
+                    await self._say(message.channel, WAITING_NOTE)
+                await asyncio.wait({fut, acquired}, return_when=asyncio.FIRST_COMPLETED)
+                started, still_on_it = loop.time(), False
+                continue
+            limit = (CHAT_DEADLINE if still_on_it else ACK_AFTER) - (loop.time() - started)
+            if limit <= 0:
+                if still_on_it:
+                    return False
+                still_on_it = True
+                await self._say(
+                    message.channel,
+                    "Still on it: checking the roster and the people I consult. "
+                    "I'll post here when I have it.",
+                )
+                continue
+            watching = {fut} if waiting.done() else {fut, waiting}
+            await asyncio.wait(watching, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+        return True
+
+    async def _gave_up_waiting(self, message: discord.Message) -> None:
+        log.error("gm chat in %s: gave up waiting for an earlier turn", where_of(message))
+        await self._say(message.channel, GAVE_UP_WAITING)
+        self._react(message, FAILED)
+        self._ops(f"GM chat in #{where_of(message)} gave up waiting for an earlier turn.")
 
     async def _send_reply(self, message: discord.Message, reply: str) -> bool:
         """Post every chunk; on any failure say so in the channel. True when all posted."""
@@ -408,10 +506,21 @@ class FrontOfficeBot(discord.Client):
         images: list[str] | None = None,
         *,
         cancel=None,
+        on_wait=None,
+        on_acquired=None,
     ) -> str:
         from front_office.agents.gm_chat import chat
 
-        return chat(key, team_slug, text, owner_id, images, cancel=cancel)
+        return chat(
+            key,
+            team_slug,
+            text,
+            owner_id,
+            images,
+            cancel=cancel,
+            on_wait=on_wait,
+            on_acquired=on_acquired,
+        )
 
 
 class _SafeTyping:
@@ -440,6 +549,16 @@ class _SafeTyping:
 
 def where_of(message) -> str:
     return getattr(message.channel, "name", "?")
+
+
+def _signal(loop: asyncio.AbstractEventLoop, fut: asyncio.Future):
+    """A callback the chat thread can call to tell the event loop that something happened."""
+
+    def resolve() -> None:
+        if not fut.done():
+            fut.set_result(True)
+
+    return lambda: loop.call_soon_threadsafe(resolve)
 
 
 def _log_late_turn(fut) -> None:
@@ -558,39 +677,3 @@ async def rotate_webhook(bot: FrontOfficeBot, channel_id: int, vault: Vault, nam
     with session_scope() as session:
         put_secret(session, vault, f"discord:webhook:{name}", hook.url)
     return hook.url
-
-
-def _chunks(text: str, limit: int = 1900) -> list[str]:
-    """Split a reply into Discord messages: none blank, none over `limit` (Discord: 2000).
-
-    Paragraphs pack together; a paragraph over the limit splits at its last line break, then
-    its last space, then hard at the limit. Blank input gives [] so the caller can say so.
-    """
-    out: list[str] = []
-    cur = ""
-    for para in (text or "").split("\n\n"):
-        for piece in _split_long(para, limit):
-            cand = f"{cur}\n\n{piece}" if cur else piece
-            if len(cand) > limit:
-                out.append(cur)
-                cur = piece
-            else:
-                cur = cand
-    out.append(cur)
-    return [c for c in out if c.strip()]
-
-
-def _split_long(para: str, limit: int) -> list[str]:
-    pieces: list[str] = []
-    while len(para) > limit:
-        cut = para.rfind("\n", 0, limit + 1)
-        if cut <= 0:
-            cut = para.rfind(" ", 0, limit + 1)
-        if cut <= 0:
-            pieces.append(para[:limit])
-            para = para[limit:]
-        else:
-            pieces.append(para[:cut])
-            para = para[cut + 1 :]
-    pieces.append(para)
-    return pieces

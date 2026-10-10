@@ -6,13 +6,38 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
+from front_office.chat.conversation import ConversationBusy, conversation_turn
 from front_office.db.models import Conversation, Execution, Heartbeat, Proposal, Team
 from front_office.db.session import all_settings, session_scope, set_setting
 from front_office.jobs.queue import NORMAL, enqueue
 
 CATEGORIES = ("lineup", "add_drop", "waiver")
+# !reset waits this long for a turn that is finishing, then declines (it never waits out a turn).
+RESET_WAIT_SECONDS = 5
 
 HELP = "Commands: !status, !kill on|off, !mode <category> <shadow|live>, !propose, !reset"
+
+
+def _reset(channel_id: int | None) -> str:
+    """Clear a chat's memory, but never under a running turn: it rewrites the stored history when
+    it finishes, which would put back everything cleared. So it takes the chat's lock, as a turn
+    does (from Discord or the hub), and says so if a turn still holds it a few seconds later."""
+    if channel_id is None:
+        return "reset works only from a Discord channel"
+    key = str(channel_id)
+    try:
+        with conversation_turn(key, wait_seconds=RESET_WAIT_SECONDS):
+            with session_scope() as session:
+                conv = session.get(Conversation, key)
+                if conv is None:
+                    return "no chat memory stored for this channel"
+                session.delete(conv)
+                return "chat memory for this channel cleared; the GM starts fresh"
+    except ConversationBusy:
+        return (
+            "The GM is in the middle of an answer in this channel, and it would write its "
+            "memory back over a reset. Try !reset again once it has posted."
+        )
 
 
 def owner_command(text: str, channel_id: int | None = None) -> str:
@@ -20,15 +45,9 @@ def owner_command(text: str, channel_id: int | None = None) -> str:
     if not parts:
         return HELP
     cmd, args = parts[0].lower(), parts[1:]
+    if cmd == "reset":
+        return _reset(channel_id)
     with session_scope() as session:
-        if cmd == "reset":
-            if channel_id is None:
-                return "reset works only from a Discord channel"
-            conv = session.get(Conversation, str(channel_id))
-            if conv is None:
-                return "no chat memory stored for this channel"
-            session.delete(conv)
-            return "chat memory for this channel cleared; the GM starts fresh"
         if cmd == "status":
             s = all_settings(session)
             hb = (

@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from front_office.db.models import EspnAccount, Execution, Job, Proposal, Team
+from front_office.db.models import Approval, EspnAccount, Execution, Job, Proposal, Team
 from front_office.db.session import set_setting
 from front_office.proposals.binding import terms_hash
 from front_office.proposals.service import create_or_supersede, decide
@@ -179,6 +179,42 @@ def test_non_owner_refused(db, team):
         message_id=1,
     )
     assert out.status == "not_owner" and db.query(Execution).count() == 0
+
+
+@pytest.mark.parametrize(
+    "verb", ["REJECT", "Reject", "APPROVE", "Approve", " approve", "reject ", "approved", "yes", ""]
+)
+def test_any_verb_but_exactly_approve_or_reject_is_refused_and_writes_nothing(db, team, verb):
+    """Review 2026-10-10: everything that was not spelled "reject" used to be an approval, so
+    "REJECT" created an execution. decide() is the last line, whoever calls it."""
+    p, _ = _create(db, team)
+    out = decide(
+        db,
+        proposal_id=p.id,
+        version=1,
+        decision=verb,
+        user_id=OWNER,
+        owner_id=OWNER,
+        message_id=1,
+    )
+    assert out.status == "mismatch" and "approve or reject" in out.message
+    assert db.get(Proposal, p.id).status == "open", "the card is still there to decide"
+    assert (db.query(Execution).count(), db.query(Job).count()) == (0, 0)
+    assert db.query(Approval).count() == 0
+
+
+def test_a_non_owner_is_still_told_so_before_the_verb_is_judged(db, team):
+    p, _ = _create(db, team)
+    out = decide(
+        db,
+        proposal_id=p.id,
+        version=1,
+        decision="REJECT",
+        user_id=42,
+        owner_id=OWNER,
+        message_id=1,
+    )
+    assert out.status == "not_owner"
 
 
 def test_terms_hash_mismatch_refused(db, team):

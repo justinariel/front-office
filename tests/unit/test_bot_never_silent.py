@@ -17,7 +17,9 @@ import discord
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from front_office.agents import gm_chat
 from front_office.chat import discord_bot
+from front_office.chat.conversation import ConversationBusy
 from front_office.chat.discord_bot import ANSWERED, FAILED, SEEN, FrontOfficeBot, _chunks
 from front_office.settings import Settings
 
@@ -31,8 +33,8 @@ def _http_error(status: int, code: int, text: str) -> discord.HTTPException:
 
 
 class Channel:
-    def __init__(self, name="team-locker-room-guy", fail_typing=False, fail_sends=0):
-        self.id, self.name = 555, name
+    def __init__(self, name="team-locker-room-guy", fail_typing=False, fail_sends=0, id=555):
+        self.id, self.name = id, name  # one id is one conversation: turns in it run in order
         self.sent: list[str] = []
         self.fail_typing, self.fail_sends = fail_typing, fail_sends
 
@@ -344,7 +346,7 @@ async def test_commands_never_wait_behind_busy_gm_turns(bot, monkeypatch):
     monkeypatch.setattr(commands, "owner_command", lambda content, cid: f"ran {content}")
     turns = []
     for i in range(discord_bot.CHAT_THREADS):
-        msg, _ = _message(Channel(name=f"team-t{i}"))
+        msg, _ = _message(Channel(name=f"team-t{i}", id=600 + i))
         msg.id = 100 + i
         turns.append(asyncio.create_task(bot.on_message(msg)))
     await asyncio.sleep(0.2)
@@ -378,7 +380,7 @@ async def test_a_turn_past_the_thread_limit_queues_visibly_then_answers(bot, mon
     _chat(monkeypatch, chat)
     busy = []
     for i in range(discord_bot.CHAT_THREADS):
-        msg, _ = _message(Channel(name=f"team-t{i}"), content=f"q{i}")
+        msg, _ = _message(Channel(name=f"team-t{i}", id=600 + i), content=f"q{i}")
         busy.append(asyncio.create_task(bot.on_message(msg)))
     await asyncio.sleep(0.2)
     ch = Channel()
@@ -422,3 +424,232 @@ async def test_a_cli_session_neither_answers_nor_announces(monkeypatch):
     await b.on_message(msg)
     await _settle()
     assert not posts and not claims and not ch.sent and not reactions
+
+
+# ---- one turn at a time per chat; the clock starts when the turn does ---------------------------
+
+
+class TimedChannel(Channel):
+    """A channel that remembers when each message was posted."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.at: list[tuple[float, str]] = []
+
+    async def send(self, content: str):
+        await super().send(content)
+        self.at.append((time.monotonic(), content))
+
+    def when(self, prefix: str) -> float:
+        return next(t for t, c in self.at if c.startswith(prefix))
+
+
+async def test_a_message_queued_behind_a_hub_turn_waits_without_spending_its_deadline(
+    engine, bot, monkeypatch
+):
+    """Review 2026-10-10: a Discord turn behind a hub turn spent its own ten minutes waiting on
+    the lock, posted a false "Still on it", and was cancelled without ever running the model.
+    Scaled 1:300: ACK_AFTER 120 s, CHAT_DEADLINE 600 s, a hub turn of up to 480 s."""
+    monkeypatch.setattr(discord_bot, "ACK_AFTER", 0.4)
+    monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 2)
+    ran: list[str] = []
+
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+        ran.append(text)
+        if text.startswith("hub:"):
+            time.sleep(3.0)  # longer than the Discord turn's whole 2 s budget
+        return f"answer to {text}"
+
+    monkeypatch.setattr(gm_chat, "_run_turn", fake_turn)
+    hub = threading.Thread(
+        target=gm_chat.chat, args=("555", "locker-room-guy", "hub: should I drop him?", OWNER)
+    )
+    hub.start()
+    time.sleep(0.3)  # the hub turn holds conversation 555, the team channel's
+
+    channel = Channel()
+    msg, reactions = _message(channel, "and who replaces him?")
+    await bot.on_message(msg)
+    hub.join(10)
+    await _settle()
+
+    assert channel.sent == [discord_bot.WAITING_NOTE, "answer to and who replaces him?"]
+    assert reactions == [SEEN, ANSWERED] and not bot.ops_posts
+    assert ran == ["hub: should I drop him?", "and who replaces him?"]
+
+
+async def test_after_the_wait_the_turn_gets_the_full_clock_for_its_own_work(
+    engine, bot, monkeypatch
+):
+    monkeypatch.setattr(discord_bot, "ACK_AFTER", 0.4)
+    monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 2)
+    began: list[float] = []
+
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+        if text.startswith("hub:"):
+            time.sleep(1.2)
+            return "hub done"
+        began.append(time.monotonic())
+        time.sleep(0.9)  # over ACK_AFTER, well under the deadline
+        return "discord done"
+
+    monkeypatch.setattr(gm_chat, "_run_turn", fake_turn)
+    hub = threading.Thread(target=gm_chat.chat, args=("555", "locker-room-guy", "hub: q", OWNER))
+    hub.start()
+    time.sleep(0.3)
+    channel = TimedChannel()
+    msg, reactions = _message(channel, "and then?")
+    await bot.on_message(msg)
+    hub.join(10)
+    await _settle()
+
+    assert [c.split(":")[0] for _, c in channel.at] == [
+        discord_bot.WAITING_NOTE.split(":")[0],
+        "Still on it",
+        "discord done",
+    ]
+    # the interim note came ACK_AFTER after the turn began, not ACK_AFTER after the message
+    assert channel.when("Still on it") >= began[0] + 0.3
+    assert reactions == [SEEN, ANSWERED] and not bot.ops_posts
+
+
+async def test_a_turn_that_hangs_after_waiting_is_still_cancelled_at_its_own_deadline(
+    engine, bot, monkeypatch
+):
+    monkeypatch.setattr(discord_bot, "ACK_AFTER", 0.3)
+    monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 1.0)
+    began: list[float] = []
+
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+        if text.startswith("hub:"):
+            time.sleep(0.8)
+            return "hub done"
+        began.append(time.monotonic())
+        while not cancel.cancelled:
+            time.sleep(0.01)
+        return "too late"
+
+    monkeypatch.setattr(gm_chat, "_run_turn", fake_turn)
+    hub = threading.Thread(target=gm_chat.chat, args=("555", "locker-room-guy", "hub: q", OWNER))
+    hub.start()
+    time.sleep(0.2)
+    channel = TimedChannel()
+    msg, reactions = _message(channel, "and then?")
+    await bot.on_message(msg)
+    hub.join(10)
+    await _settle()
+
+    assert channel.when("I gave up after") >= began[0] + 0.9, "a full deadline, from its own start"
+    assert reactions[-1] == FAILED and bot.ops_posts and "deadline" in bot.ops_posts[0]
+
+
+async def test_a_turn_that_reports_waiting_has_no_clock_until_it_begins(bot, monkeypatch):
+    monkeypatch.setattr(discord_bot, "ACK_AFTER", 0.3)
+    monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 0.8)
+
+    def chat(key, slug, text, owner, images=None, *, on_wait=None, on_acquired=None, **k):
+        on_wait()
+        time.sleep(1.2)  # longer than the whole deadline
+        on_acquired()
+        time.sleep(0.1)
+        return "ok"
+
+    _chat(monkeypatch, chat)
+    ch = Channel()
+    msg, reactions = _message(ch)
+    await bot.on_message(msg)
+    await _settle()
+    assert ch.sent == [discord_bot.WAITING_NOTE, "ok"] and reactions == [SEEN, ANSWERED]
+
+
+async def test_the_waiting_note_is_said_once_even_if_the_turn_waits_twice(bot, monkeypatch):
+    """Behind an earlier message in this process, then behind a hub turn: one note."""
+    release = threading.Event()
+
+    def chat(key, slug, text, owner, images=None, *, on_wait=None, on_acquired=None, **k):
+        if text == "first":
+            release.wait(5)
+        else:
+            on_wait()
+            on_acquired()
+        return f"answer to {text}"
+
+    _chat(monkeypatch, chat)
+    ch = Channel(id=720)
+    first, _ = _message(ch, content="first")
+    second, _ = _message(ch, content="second")
+    held = asyncio.create_task(bot.on_message(first))
+    await asyncio.sleep(0.1)
+    queued = asyncio.create_task(bot.on_message(second))
+    await asyncio.sleep(0.1)
+    release.set()
+    await asyncio.gather(held, queued)
+    assert ch.sent == [discord_bot.WAITING_NOTE, "answer to first", "answer to second"]
+
+
+async def test_messages_queued_in_one_chat_hold_no_slot_so_other_chats_are_not_starved(
+    bot, monkeypatch
+):
+    release = threading.Event()
+    started: list[str] = []
+
+    def chat(key, slug, text, owner, images=None, **k):
+        started.append(text)
+        if text.startswith("a"):
+            release.wait(5)
+        return f"answer to {text}"
+
+    _chat(monkeypatch, chat)
+    chat_a, chat_b = Channel(id=701), Channel(name="team-b", id=702)
+    queued = []
+    for i in range(discord_bot.CHAT_THREADS + 1):  # more messages than slots, all in one chat
+        msg, _ = _message(chat_a, content=f"a{i}")
+        queued.append(asyncio.create_task(bot.on_message(msg)))
+        await asyncio.sleep(0.05)  # they arrive one after another, as an owner's do
+    await asyncio.sleep(0.15)
+
+    msg_b, reactions_b = _message(chat_b, content="b")
+    await asyncio.wait_for(bot.on_message(msg_b), 2)  # not stuck behind chat A's queue
+    await _settle()
+    assert chat_b.sent == ["answer to b"] and reactions_b == [SEEN, ANSWERED]
+    assert started == ["a0", "b"], "one turn at a time in chat A"
+    assert chat_a.sent.count(discord_bot.WAITING_NOTE) == discord_bot.CHAT_THREADS
+    assert not any("Queued behind" in c for c in chat_a.sent), "no message was short of a slot"
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*queued), 5)
+    assert started[2:] == ["a1", "a2", "a3", "a4"], "first come, first served"
+    assert [c for c in chat_a.sent if c.startswith("answer")] == [
+        f"answer to a{i}" for i in range(discord_bot.CHAT_THREADS + 1)
+    ]
+
+
+async def test_a_message_gives_up_waiting_for_the_one_before_it_in_its_chat(bot, monkeypatch):
+    monkeypatch.setattr(discord_bot, "QUEUE_WAIT", 0.3)
+    release = threading.Event()
+    _chat(monkeypatch, lambda *a, **k: release.wait(5) and "late answer")
+    ch = Channel(id=703)
+    first, _ = _message(ch, content="first")
+    second, reactions = _message(ch, content="second")
+    held = asyncio.create_task(bot.on_message(first))
+    await asyncio.sleep(0.1)
+    await asyncio.wait_for(bot.on_message(second), 2)
+    await _settle()
+    assert ch.sent == [discord_bot.WAITING_NOTE, discord_bot.GAVE_UP_WAITING]
+    assert reactions == [SEEN, FAILED] and bot.ops_posts and "gave up waiting" in bot.ops_posts[0]
+    release.set()
+    await held
+    assert ch.sent[-1] == "late answer", "the earlier message is unaffected"
+
+
+async def test_a_turn_the_lock_gave_up_on_says_so_instead_of_blaming_the_model(bot, monkeypatch):
+    def busy(*a, **k):
+        raise ConversationBusy("an earlier turn on this chat did not finish in time")
+
+    _chat(monkeypatch, busy)
+    ch = Channel()
+    msg, reactions = _message(ch)
+    await bot.on_message(msg)
+    await _settle()
+    assert ch.sent == [discord_bot.GAVE_UP_WAITING] and reactions == [SEEN, FAILED]
+    assert bot.ops_posts and "gave up waiting" in bot.ops_posts[0]

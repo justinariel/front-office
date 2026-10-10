@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -17,7 +19,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -398,3 +402,71 @@ class WatchdogAlert(Base):
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+# ---- the owner's hub (D56) --------------------------------------------------
+
+
+class HubRequest(Base):
+    """A signed request from the owner's hub: approve or reject a card, or a chat message.
+
+    The hub inserts it (through SQL functions it owns) and never writes decisions or history
+    itself; the worker verifies the signature and runs it through the existing code paths.
+    """
+
+    __tablename__ = "hub_requests"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    nonce: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True)  # the hub's replay guard
+    kind: Mapped[str] = mapped_column(String(16))  # decision | chat
+    proposal_id: Mapped[int | None] = mapped_column(ForeignKey("proposals.id"))
+    version: Mapped[int | None] = mapped_column(Integer)
+    decision: Mapped[str | None] = mapped_column(String(10))  # approve | reject
+    team_slug: Mapped[str | None] = mapped_column(String(64))  # chat; null = the general one
+    body: Mapped[str | None] = mapped_column(Text)  # chat: the owner's message, <= 2000 chars
+    requested_ms: Mapped[int] = mapped_column(BigInteger)  # epoch ms, part of the signed payload
+    signature: Mapped[str] = mapped_column(String(64))  # lowercase hex HMAC-SHA256
+    created_at: Mapped[datetime] = _now()
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    outcome: Mapped[str | None] = mapped_column(String(32))
+    message: Mapped[str | None] = mapped_column(String(300))  # one plain sentence for the hub
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Not in the hub's contract: when the worker took the row (renewed when a chat turn that had
+    # to wait for its conversation begins), so a row left in `working` by a worker that died can
+    # be told from one that is still being answered.
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("kind in ('decision', 'chat')", name="ck_hub_requests_kind"),
+        CheckConstraint(
+            "decision is null or decision in ('approve', 'reject')", name="ck_hub_requests_decision"
+        ),
+        CheckConstraint(
+            "status in ('pending', 'working', 'done', 'failed')", name="ck_hub_requests_status"
+        ),
+        CheckConstraint("char_length(body) <= 2000", name="ck_hub_requests_body_length"),
+        CheckConstraint(
+            "(kind = 'decision' and proposal_id is not null and version is not null"
+            " and decision is not null and body is null)"
+            " or (kind = 'chat' and body is not null and proposal_id is null"
+            " and version is null and decision is null)",
+            name="ck_hub_requests_shape",
+        ),
+        Index(
+            "ix_hub_requests_open",
+            "status",
+            "created_at",
+            postgresql_where=text("status in ('pending', 'working')"),
+        ),
+    )
+
+
+class HubMessage(Base):
+    """One side of a hub chat exchange: the owner's message (inserted by the hub with its
+    request) and the GM's reply (inserted by the worker). Only exchanges that started in the hub."""
+
+    __tablename__ = "hub_messages"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("hub_requests.id"))
+    role: Mapped[str] = mapped_column(String(8))  # owner | gm
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    __table_args__ = (CheckConstraint("role in ('owner', 'gm')", name="ck_hub_messages_role"),)
