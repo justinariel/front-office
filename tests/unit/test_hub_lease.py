@@ -336,3 +336,14 @@ def test_the_lease_is_still_kept_while_the_outcome_is_recorded(world, monkeypatc
 
     assert kept == [True], "recording is inside the keeper's block"
     assert get_request(request_id).status == "done"
+
+
+def test_the_caps_budgets_and_queue_limits_fit_together():
+    chat_cap = process.RENEW_CAP_SECONDS["chat"]
+    assert process.RENEW_CAP_SECONDS["decision"] == 10 * 60
+    # its wait for the conversation, its deadline, and ten minutes for the tool still in flight
+    assert chat_cap == process.CHAT_WAIT_SECONDS + process.CHAT_DEADLINE_SECONDS + 10 * 60
+    # a chat queued behind another that ran to its cap is not stale when its turn comes
+    assert process.MAX_QUEUE_MS["chat"] >= chat_cap * 1000
+    # several renewals in a row can be missed and the lease still stands
+    assert process.LEASE_RENEW_SECONDS * 5 <= inbox.LEASE_SECONDS

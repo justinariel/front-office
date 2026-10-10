@@ -16,8 +16,8 @@ from sqlalchemy import update
 from front_office.agents import gm_chat
 from front_office.chat import surface
 from front_office.chat.cards import log_channel_post
-from front_office.chat.conversation import ConversationBusy
-from front_office.chat.discord_bot import FrontOfficeBot
+from front_office.chat.conversation import LOCK_WAIT_SECONDS, ConversationBusy
+from front_office.chat.discord_bot import QUEUE_WAIT, FrontOfficeBot
 from front_office.db.models import HubRequest, Setting
 from front_office.db.session import get_setting, session_scope
 from front_office.hub import inbox, process, signing
@@ -276,13 +276,26 @@ def test_a_chat_that_queued_behind_a_long_turn_is_not_stale_for_having_waited(wo
     assert [c.text for c in world.gm.calls] == ["Is he fine?"]
 
 
-def test_a_chat_that_waited_longer_than_the_gms_own_deadline_is_refused_as_stale(world):
-    values = chat_values("Is he fine?", "tt", requested_ms=ms_ago(11))
-    request_id = add_request(**values, created_at=minutes_ago(11))
+@pytest.mark.parametrize("minutes", [20, 36, 39])
+def test_a_chat_may_queue_behind_another_hub_chat_for_as_long_as_that_one_may_run(world, minutes):
+    """The chat ahead of it can run for its wait, its deadline and the tool in flight when the
+    deadline fires (35 minutes), and the one behind it must not go stale meanwhile."""
+    values = chat_values("Is he fine?", "tt", requested_ms=ms_ago(minutes))
+    request_id = add_request(**values, created_at=minutes_ago(minutes))
+    assert process.process_next("chat") is True
+    row = get_request(request_id)
+    assert (row.status, row.outcome) == ("done", "replied")
+    assert [c.text for c in world.gm.calls] == ["Is he fine?"]
+
+
+def test_a_chat_that_waited_longer_than_a_chat_can_run_is_refused_as_stale(world):
+    assert process.MAX_QUEUE_MS == {"decision": 5 * 60 * 1000, "chat": 40 * 60 * 1000}
+    values = chat_values("Is he fine?", "tt", requested_ms=ms_ago(41))
+    request_id = add_request(**values, created_at=minutes_ago(41))
     assert process.process_next("chat") is True
     row = get_request(request_id)
     assert (row.status, row.outcome) == ("failed", "stale")
-    assert "waited more than 10 minutes for the worker" in row.message
+    assert "waited more than 40 minutes for the worker" in row.message
     assert world.gm.calls == [] and world.discord.calls == []
 
 
@@ -389,8 +402,8 @@ def test_a_turn_that_runs_past_the_deadline_is_cancelled_and_failed(world, monke
 
 
 def test_the_deadline_clock_starts_when_the_turn_holds_its_conversation(world, monkeypatch):
-    """Review 2026-10-10: the eight minutes were counted from the claim, so time spent waiting
-    behind a Discord turn was time the GM never got."""
+    """Review 2026-10-10: the deadline was counted from the claim, so time spent waiting behind
+    a Discord turn was time the GM never got."""
     monkeypatch.setattr(process, "CHAT_DEADLINE_SECONDS", 0.4)
     seen: dict = {}
 
@@ -434,12 +447,33 @@ def test_the_lease_starts_over_when_the_turn_begins(world, monkeypatch):
     assert seen["lease age"] < 30
 
 
-def test_a_chat_may_wait_for_its_conversation_but_not_longer_than_its_lease(world):
+def test_a_chat_waits_for_its_conversation_as_long_as_the_bots_queue_and_the_lock_do(world):
     chat_from_hub("Who starts?", "tt")
     (call,) = world.gm.calls
-    assert call.wait_seconds == process.CHAT_WAIT_SECONDS
-    assert process.CHAT_WAIT_SECONDS < inbox.LEASE_SECONDS
-    assert process.CHAT_DEADLINE_SECONDS < inbox.LEASE_SECONDS
+    assert call.wait_seconds == process.CHAT_WAIT_SECONDS == 10 * 60
+    assert process.CHAT_WAIT_SECONDS == QUEUE_WAIT == LOCK_WAIT_SECONDS
+
+
+def test_the_failure_for_a_turn_stopped_at_its_deadline_names_the_minutes_it_was_given(
+    world, monkeypatch
+):
+    sentence = "The GM had not answered after {} minutes, so the turn was stopped. Ask again."
+    world.gm.error = RunCancelled("deadline")
+    row = chat_from_hub("Who starts?", "tt")
+    assert (row.status, row.outcome) == ("failed", "error")
+    assert row.message == sentence.format(15)
+
+    monkeypatch.setattr(process, "CHAT_DEADLINE_SECONDS", 7 * 60)  # it follows the constant
+    assert chat_from_hub("Who starts?", "tt").message == sentence.format(7)
+
+
+def test_the_busy_failure_does_not_promise_a_minute(world):
+    """The turn ahead can be a hub chat with most of a fifteen-minute deadline still to run."""
+    world.gm.error = ConversationBusy("an earlier turn did not finish")
+    row = chat_from_hub("Who starts?", "tt")
+    assert row.message == (
+        "The GM was still busy with an earlier message in this chat. Ask again in a few minutes."
+    )
 
 
 def test_a_turn_that_finishes_in_time_leaves_its_deadline_timer_behind_harmless(world):

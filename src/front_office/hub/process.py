@@ -54,19 +54,21 @@ log = logging.getLogger(__name__)
 # against `created_at`, the database's clock when the row was filed: a signature is no standing
 # order, so one filed more than MAX_AGE_MS after it was made is refused, and so is one dated more
 # than MAX_AHEAD_MS ahead of the database (clock skew). Then the time in the queue, `created_at`
-# to the claim, is capped by kind: a decision is an instruction to act now, while a chat may
-# wait behind a long turn for about as long as the GM's own deadline.
+# to the claim, is capped by kind: a decision is an instruction to act now, while a chat is taken
+# in turn and may wait behind another hub chat for as long as that one may run (its renewal cap
+# below), with minutes to spare.
 MAX_AGE_MS = 5 * 60 * 1000
 MAX_AHEAD_MS = 60 * 1000
-MAX_QUEUE_MS = {"decision": 5 * 60 * 1000, "chat": 10 * 60 * 1000}
+MAX_QUEUE_MS = {"decision": 5 * 60 * 1000, "chat": 40 * 60 * 1000}
 MAX_BODY = 2000  # characters in a chat message
 # A chat turn gets CHAT_DEADLINE_SECONDS once it holds its conversation, and may wait
-# CHAT_WAIT_SECONDS for it behind a turn that began earlier (a Discord message can run ten
-# minutes). The deadline is soft: the token cancels the run only once the GM's tool in flight
-# returns, and one consult can take minutes. Neither has to fit inside the lease, which follows
-# the worker (below).
-CHAT_DEADLINE_SECONDS = 8 * 60
-CHAT_WAIT_SECONDS = 8 * 60
+# CHAT_WAIT_SECONDS for it behind a turn that began earlier: the bot's QUEUE_WAIT and the
+# conversation lock's LOCK_WAIT_SECONDS, the same ten minutes. The hub can wait longer than
+# Discord, and a question that needs the staff has to be able to finish. The deadline is soft: the
+# token cancels the run only once the GM's tool in flight returns, and one consult can take
+# minutes. Neither has to fit inside the lease, which follows the worker (below).
+CHAT_DEADLINE_SECONDS = 15 * 60
+CHAT_WAIT_SECONDS = 10 * 60
 # The lease says the worker is alive, not how long a request takes: while this worker runs one,
 # `keep_lease` renews its row every LEASE_RENEW_SECONDS, and the sweep fails only a row that has
 # gone inbox.LEASE_SECONDS without a renewal. Renewal stops at a cap per kind, so a turn that
@@ -220,7 +222,11 @@ def _chat_failure(e: BaseException, cancelled: bool) -> str:
             "turn was stopped. Ask again."
         )
     if isinstance(e, ConversationBusy):
-        return "The GM was still busy with an earlier message in this chat. Ask again in a minute."
+        # The earlier turn can be a hub chat that still has most of its deadline to run.
+        return (
+            "The GM was still busy with an earlier message in this chat. "
+            "Ask again in a few minutes."
+        )
     if isinstance(e, UnexpectedModelBehavior):
         return "The GM could not produce a usable reply. Ask again."
     if isinstance(e, ModelHTTPError):

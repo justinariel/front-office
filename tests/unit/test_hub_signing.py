@@ -248,9 +248,10 @@ def test_a_signature_may_be_dated_a_minute_ahead_of_the_database_not_more():
     assert "ahead of the database's clock" in ahead.message
 
 
-@pytest.mark.parametrize("make,minutes", [(decision_request, 5), (chat_request, 10)])
+@pytest.mark.parametrize("make,minutes", [(decision_request, 5), (chat_request, 40)])
 def test_a_filed_request_may_wait_for_the_worker_up_to_its_kinds_limit(make, minutes):
-    """A decision is an instruction to act now; a chat may queue behind a long turn."""
+    """A decision is an instruction to act now; a chat is taken in turn and may queue behind
+    another hub chat for as long as that one is allowed to run."""
     limit = minutes * MINUTE
     assert process.verify(make(claimed_at=at(MS + limit)), KEY) is None
     late = process.verify(make(claimed_at=at(MS + limit + 1)), KEY)
@@ -285,7 +286,7 @@ def test_refusals_fit_the_column_and_never_carry_the_key_or_a_signature():
         (KEY, _signed_at(MS - 10 * MINUTE)),
         (KEY, _signed_at(MS + 10 * MINUTE)),
         (KEY, decision_request(claimed_at=at(MS + 10 * MINUTE))),
-        (KEY, chat_request(claimed_at=at(MS + 30 * MINUTE))),
+        (KEY, chat_request(claimed_at=at(MS + 50 * MINUTE))),
     ]:
         refusal = process.verify(request, key)
         assert len(refusal.message) <= 300

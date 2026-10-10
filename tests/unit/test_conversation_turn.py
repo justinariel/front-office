@@ -412,7 +412,7 @@ def test_two_messages_typed_in_discord_at_once_are_both_remembered(model):
 
 
 def test_a_hub_turn_behind_a_discord_turn_is_not_timed_out_for_waiting(model, monkeypatch):
-    """Review 2026-10-10: the hub's eight-minute timer ran while its turn queued for the lock."""
+    """Review 2026-10-10: the hub's deadline timer ran while its turn queued for the lock."""
     monkeypatch.setattr(process, "CHAT_DEADLINE_SECONDS", 0.5)
     model.state["delay"] = 0.1
     holding, release = threading.Event(), threading.Event()
