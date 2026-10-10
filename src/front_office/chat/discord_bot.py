@@ -33,7 +33,8 @@ WEBHOOK_NAME = "Front Office"
 CHAT_THREADS = 4
 CHAT_POOL = ThreadPoolExecutor(max_workers=CHAT_THREADS, thread_name_prefix="gm-chat")
 OPS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bot-ops")
-# The claim and owner commands (!kill, !reset) never queue behind a GM turn.
+# The claim and owner commands (!kill, !reset) never queue behind a GM turn (!reset waits a few
+# seconds for one that is finishing, then declines).
 CONTROL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-control")
 
 CLAIM_TIMEOUT = 20  # seconds; the claim is one INSERT

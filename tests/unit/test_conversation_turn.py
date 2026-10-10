@@ -32,6 +32,7 @@ from front_office.chat.cards import log_channel_post
 from front_office.chat.conversation import ConversationBusy, conversation_turn
 from front_office.db.models import AgentReport, Conversation, ModelCall
 from front_office.db.session import get_engine, get_setting, session_scope
+from front_office.execution import commands
 from front_office.hub import process
 from tests.unit.hub_support import (
     OWNER,
@@ -484,3 +485,70 @@ def test_a_turn_that_fails_does_not_block_the_next_one(model):
     assert len(failures) == 1 and len(answers) == 1 and answers[0].startswith("answer")
     asked, _ = _history(str(GENERAL))
     assert len(asked) == 1, "the cancelled turn left no trace in the memory"
+
+
+# ---- !reset ---------------------------------------------------------------------------------
+
+
+def _wait_for_model_call(model: ModelCalls, n: int) -> None:
+    """Wait until the n-th request is at the mocked model: that turn holds its conversation."""
+    deadline = time.monotonic() + 10
+    while len(model.calls) < n and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(model.calls) >= n, "the turn never reached the model"
+
+
+def test_reset_will_not_clear_a_chat_under_a_running_turn(model, monkeypatch):
+    """Review 2026-10-10: a turn rewrites the stored history when it ends, so a !reset typed
+    during one cleared the memory and the turn put it all back. It is refused instead."""
+    monkeypatch.setattr(commands, "RESET_WAIT_SECONDS", 0.5)
+    model.state["delay"] = 0.05
+    _run(gm_chat.chat, str(TEAM), "tt", "old topic", OWNER).join(30)  # memory: one exchange
+    model.state["delay"] = 1.5
+    request_id = add_request(**chat_values("new question", "tt"))
+    hub = _run(process.process_next, "chat")  # the hub's turn: holds the chat, waits on the model
+    _wait_for_model_call(model, 2)
+
+    reply = commands.owner_command("!reset", TEAM)
+    hub.join(30)
+
+    assert "middle of an answer" in reply and "cleared" not in reply
+    assert get_request(request_id).outcome == "replied"
+    asked, _ = _history(str(TEAM))
+    assert [a.split("\n\n")[-1] for a in asked] == ["old topic", "new question"]
+
+
+def test_reset_waits_out_a_turn_that_is_nearly_done_then_clears_everything(model, monkeypatch):
+    monkeypatch.setattr(commands, "RESET_WAIT_SECONDS", 20)
+    model.state["delay"] = 0.8
+    request_id = add_request(**chat_values("a question", "tt"))
+    hub = _run(process.process_next, "chat")
+    _wait_for_model_call(model, 1)
+
+    reply = commands.owner_command("!reset", TEAM)
+    hub.join(30)
+
+    assert "cleared" in reply
+    assert get_request(request_id).outcome == "replied"
+    with session_scope() as s:
+        assert s.get(Conversation, str(TEAM)) is None, "the finished turn's exchange went too"
+
+
+def test_reset_is_not_held_up_by_a_turn_in_another_chat(model, monkeypatch):
+    monkeypatch.setattr(commands, "RESET_WAIT_SECONDS", 0.3)
+    model.state["delay"] = 0.05
+    _run(gm_chat.chat, str(TEAM), "tt", "something to forget", OWNER).join(30)
+    holding, release = threading.Event(), threading.Event()
+
+    def other_chats_turn():
+        with conversation_turn(str(GENERAL)):
+            holding.set()
+            release.wait(10)
+
+    t = _run(other_chats_turn)
+    holding.wait(5)
+    try:
+        assert "cleared" in commands.owner_command("!reset", TEAM)
+    finally:
+        release.set()
+        t.join(10)
