@@ -30,7 +30,7 @@ from front_office.agents.base import (
     web_search,
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
-from front_office.chat.conversation import conversation_turn
+from front_office.chat.conversation import LOCK_WAIT_SECONDS, conversation_turn
 from front_office.db.models import (
     Conversation,
     EspnAccount,
@@ -753,14 +753,21 @@ def chat(
     images: list[str] | None = None,
     *,
     cancel=None,
+    on_wait=None,
+    on_acquired=None,
+    wait_seconds: float = LOCK_WAIT_SECONDS,
 ) -> str:
     """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline.
 
     Turns on one conversation run one at a time, whichever surface they come from (Discord or
     the owner's hub): the stored history is read before the model runs and rewritten after, so
-    two overlapping turns would drop one of them.
+    two overlapping turns would drop one of them. A turn that has to wait for the one before it
+    says so (`on_wait`) and says when it begins (`on_acquired`), so its caller can start the turn's
+    deadline then and not while it queues.
     """
-    with conversation_turn(key, cancel=cancel):
+    with conversation_turn(
+        key, cancel=cancel, wait_seconds=wait_seconds, on_wait=on_wait, on_acquired=on_acquired
+    ):
         return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel)
 
 

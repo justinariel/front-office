@@ -116,6 +116,18 @@ def finish(session: Session, request_id: int, result: Result) -> bool:
     return True
 
 
+def renew(session: Session, request_id: int) -> bool:
+    """Restart the lease of a request still being worked on. A chat turn that had to wait for its
+    conversation begins when the wait ends, and the sweep should not count the wait against it."""
+    res = session.execute(
+        update(HubRequest)
+        .where(HubRequest.id == request_id, HubRequest.status == "working")
+        .values(claimed_at=func.now())
+    )
+    session.flush()
+    return res.rowcount == 1
+
+
 def reclaim_stuck(session: Session, lease_seconds: int = LEASE_SECONDS) -> list[tuple[int, str]]:
     """Fail requests that have been `working` longer than the lease; returns (id, kind) of each."""
     taken = func.coalesce(HubRequest.claimed_at, HubRequest.created_at)

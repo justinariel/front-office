@@ -181,6 +181,73 @@ def test_the_lock_does_not_pile_up_connections(clean):
     assert pool.checkedout() == before
 
 
+def test_a_free_conversation_is_this_turns_at_once_and_nobody_waited(clean):
+    told: list[str] = []
+    with conversation_turn(
+        "c-free", on_wait=lambda: told.append("wait"), on_acquired=lambda: told.append("mine")
+    ):
+        told.append("body")
+    assert told == ["mine", "body"]
+
+
+def test_a_busy_conversation_says_so_once_then_says_when_it_is_this_turns(clean):
+    holding, release = threading.Event(), threading.Event()
+    told: list[str] = []
+
+    def hold():
+        with conversation_turn("c-busy-1"):
+            holding.set()
+            release.wait(10)
+
+    t = _run(hold)
+    holding.wait(5)
+    threading.Timer(1.2, release.set).start()  # several polls go by before it frees up
+    with conversation_turn(
+        "c-busy-1", on_wait=lambda: told.append("wait"), on_acquired=lambda: told.append("mine")
+    ):
+        told.append("body")
+    t.join(10)
+    assert told == ["wait", "mine", "body"]
+
+
+def test_a_turn_that_gives_up_waiting_never_says_it_began(clean):
+    holding, release = threading.Event(), threading.Event()
+    told: list[str] = []
+
+    def hold():
+        with conversation_turn("c-busy-2"):
+            holding.set()
+            release.wait(10)
+
+    t = _run(hold)
+    holding.wait(5)
+    try:
+        with pytest.raises(ConversationBusy):
+            with conversation_turn(
+                "c-busy-2",
+                wait_seconds=0.6,
+                on_wait=lambda: told.append("wait"),
+                on_acquired=lambda: told.append("mine"),
+            ):
+                pytest.fail("the lock was held by another turn")
+    finally:
+        release.set()
+        t.join(10)
+    assert told == ["wait"]
+
+
+def test_a_callback_that_fails_does_not_cost_the_turn_or_its_lock(clean):
+    def broken():
+        raise RuntimeError("the caller has a bug")
+
+    ran = []
+    with conversation_turn("c-cb", on_acquired=broken):
+        ran.append(True)
+    assert ran == [True]
+    with conversation_turn("c-cb", wait_seconds=0.3):  # released: this would raise otherwise
+        pass
+
+
 def test_the_lock_connection_goes_back_to_the_pool_in_its_normal_mode(clean):
     """The lock polls in autocommit mode; whoever gets that connection next must not."""
     for i in range(3):
@@ -340,6 +407,34 @@ def test_two_messages_typed_in_discord_at_once_are_both_remembered(model):
     asked, answered = _history(str(TEAM))
     assert len(asked) == len(answered) == 2
     assert {q.split("\n\n")[-1] for q in asked} == {"first thing", "second thing"}
+
+
+def test_a_hub_turn_behind_a_discord_turn_is_not_timed_out_for_waiting(model, monkeypatch):
+    """Review 2026-10-10: the hub's eight-minute timer ran while its turn queued for the lock."""
+    monkeypatch.setattr(process, "CHAT_DEADLINE_SECONDS", 0.5)
+    model.state["delay"] = 0.1
+    holding, release = threading.Event(), threading.Event()
+
+    def discord_turn():
+        with conversation_turn(str(GENERAL)):  # a Discord message being answered
+            holding.set()
+            release.wait(10)
+
+    held = _run(discord_turn)
+    holding.wait(5)
+    request_id = add_request(**chat_values("Is he fine?"))  # the general conversation
+    hub = _run(process.process_next, "chat")
+    try:
+        time.sleep(1.0)  # twice the hub's whole deadline, spent waiting
+        assert get_request(request_id).status == "working"
+    finally:
+        release.set()  # a failure here must not leave the conversation held for the next test
+        hub.join(30)
+        held.join(10)
+
+    row = get_request(request_id)
+    assert (row.status, row.outcome) == ("done", "replied")
+    assert messages(request_id)[-1] == ("gm", "answer 1")
 
 
 def test_different_conversations_still_run_side_by_side(model):

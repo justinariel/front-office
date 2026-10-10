@@ -5,19 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from pydantic_ai.exceptions import ModelHTTPError, RunCancelled, UnexpectedModelBehavior
+from sqlalchemy import update
 
 from front_office.agents import gm_chat
 from front_office.chat import surface
 from front_office.chat.conversation import ConversationBusy
 from front_office.chat.discord_bot import FrontOfficeBot
-from front_office.db.models import Setting
+from front_office.db.models import HubRequest, Setting
 from front_office.db.session import get_setting, session_scope
-from front_office.hub import process, signing
+from front_office.hub import inbox, process, signing
 from front_office.hub.inbox import Request
 from front_office.settings import Settings
 from tests.unit.hub_support import (
@@ -49,11 +51,31 @@ class FakeGM:
         self.error: BaseException | None = None
         self.during = None  # called with the call record while the turn runs
 
-    def __call__(self, key, team_slug, text, owner_id, images=None, *, cancel=None):
+    def __call__(
+        self,
+        key,
+        team_slug,
+        text,
+        owner_id,
+        images=None,
+        *,
+        cancel=None,
+        on_wait=None,
+        on_acquired=None,
+        wait_seconds=None,
+    ):
         call = SimpleNamespace(
-            key=key, team_slug=team_slug, text=text, owner_id=owner_id, images=images, cancel=cancel
+            key=key,
+            team_slug=team_slug,
+            text=text,
+            owner_id=owner_id,
+            images=images,
+            cancel=cancel,
+            wait_seconds=wait_seconds,
         )
         self.calls.append(call)
+        if on_acquired:  # as chat() does once the conversation is this turn's
+            on_acquired()
         if self.during:
             self.during(call)
         if self.error:
@@ -323,6 +345,59 @@ def test_a_turn_that_runs_past_the_deadline_is_cancelled_and_failed(world, monke
     row = chat_from_hub("Who starts?", "tt")
     assert (row.status, row.outcome) == ("failed", "error") and "stopped" in row.message
     assert world.gm.calls[0].cancel.cancelled
+
+
+def test_the_deadline_clock_starts_when_the_turn_holds_its_conversation(world, monkeypatch):
+    """Review 2026-10-10: the eight minutes were counted from the claim, so time spent waiting
+    behind a Discord turn was time the GM never got."""
+    monkeypatch.setattr(process, "CHAT_DEADLINE_SECONDS", 0.4)
+    seen: dict = {}
+
+    def waits_then_runs(
+        key, team_slug, text, owner_id, images=None, *, cancel=None, on_acquired=None, **kw
+    ):
+        time.sleep(0.8)  # queued behind an earlier turn, twice as long as the whole deadline
+        on_acquired()
+        seen["cancelled after the wait"] = cancel.cancelled
+        time.sleep(0.05)
+        return "Start Runner Two."
+
+    monkeypatch.setattr(gm_chat, "chat", waits_then_runs)
+    row = chat_from_hub("Who starts?", "tt")
+    assert seen == {"cancelled after the wait": False}
+    assert (row.status, row.outcome) == ("done", "replied")
+
+
+def test_the_lease_starts_over_when_the_turn_begins(world, monkeypatch):
+    """A request that waited nine of its ten minutes must not be swept as dead as it starts."""
+    seen: dict = {}
+
+    def waits_then_runs(key, team_slug, text, owner_id, images=None, *, on_acquired=None, **kw):
+        nine_minutes_ago = datetime.now(UTC) - timedelta(minutes=9)
+        with session_scope() as s:
+            s.execute(
+                update(HubRequest)
+                .where(HubRequest.status == "working")
+                .values(claimed_at=nine_minutes_ago)
+            )
+        on_acquired()
+        with session_scope() as s:
+            row = s.query(HubRequest).filter(HubRequest.status == "working").one()
+            seen["lease age"] = (datetime.now(UTC) - row.claimed_at).total_seconds()
+            assert not inbox.reclaim_stuck(s)
+        return "reply"
+
+    monkeypatch.setattr(gm_chat, "chat", waits_then_runs)
+    assert chat_from_hub("Who starts?", "tt").outcome == "replied"
+    assert seen["lease age"] < 30
+
+
+def test_a_chat_may_wait_for_its_conversation_but_not_longer_than_its_lease(world):
+    chat_from_hub("Who starts?", "tt")
+    (call,) = world.gm.calls
+    assert call.wait_seconds == process.CHAT_WAIT_SECONDS
+    assert process.CHAT_WAIT_SECONDS < inbox.LEASE_SECONDS
+    assert process.CHAT_DEADLINE_SECONDS < inbox.LEASE_SECONDS
 
 
 def test_a_turn_that_finishes_in_time_leaves_its_deadline_timer_behind_harmless(world):

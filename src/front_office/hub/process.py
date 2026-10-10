@@ -37,6 +37,7 @@ from front_office.hub.inbox import (
     finish,
     reclaim_stuck,
     refuse,
+    renew,
 )
 from front_office.redaction import register_secret
 from front_office.settings import get_settings
@@ -46,9 +47,11 @@ log = logging.getLogger(__name__)
 MAX_AGE_MS = 5 * 60 * 1000  # a request older than this is not run
 MAX_AHEAD_MS = 60 * 1000  # nor one dated further ahead than this (clock skew)
 MAX_BODY = 2000  # characters in a chat message
-# Under the 10-minute lease in inbox.py, and under the bot's own 10-minute turn deadline: a live
-# turn never loses its row to the stuck-request sweep.
+# A chat turn gets this long once it holds its conversation, and may wait this long for it behind
+# a turn that began earlier (a Discord message can run ten minutes). Each is under the 10-minute
+# lease, which restarts when the wait ends, so a live request never loses its row to the sweep.
 CHAT_DEADLINE_SECONDS = 8 * 60
+CHAT_WAIT_SECONDS = 8 * 60
 FINISH_TRIES = 3
 OWNER_PREFIX = "\N{MOBILE PHONE} Justin (from the hub): "
 
@@ -206,19 +209,35 @@ def run_chat(request: Request) -> Result:
     owner_posted = mirror.post(owner_text, "_")
 
     cancel = CancellationToken()
-    timer = threading.Timer(CHAT_DEADLINE_SECONDS, cancel.cancel)
-    timer.daemon = True
-    timer.start()
+    timers: list[threading.Timer] = []
+
+    def turn_began() -> None:
+        """The conversation is this turn's: its eight minutes start now, and so does the lease.
+        (Waiting behind a Discord turn is not time the GM spent on him.)"""
+        timer = threading.Timer(CHAT_DEADLINE_SECONDS, cancel.cancel)
+        timer.daemon = True
+        timer.start()
+        timers.append(timer)
+        _renew_lease(request.id)
+
     try:
         reply = gm_chat.chat(
-            target.key, target.team_slug, body, settings.discord_owner_id, None, cancel=cancel
+            target.key,
+            target.team_slug,
+            body,
+            settings.discord_owner_id,
+            None,
+            cancel=cancel,
+            on_acquired=turn_began,
+            wait_seconds=CHAT_WAIT_SECONDS,
         )
     except Exception as e:  # noqa: BLE001
         log.error("hub chat %s failed: %s at %s", request.id, type(e).__name__, _where(e))
         _report_chat_failure(mirror, target, type(e).__name__)
         return refuse("error", _chat_failure(e, cancel.cancelled))
     finally:
-        timer.cancel()
+        for timer in timers:
+            timer.cancel()
 
     reply_posted = mirror.post(reply, "gm")
     # What Discord shows is what the GM reads as channel context. Logged after the turn, so the
@@ -238,6 +257,14 @@ def run_chat(request: Request) -> Result:
     return Result(
         "done", "replied", _replied(bool(mirror.token), owner_posted, reply_posted), reply
     )
+
+
+def _renew_lease(request_id: int) -> None:
+    try:
+        with session_scope() as session:
+            renew(session, request_id)
+    except Exception as e:  # noqa: BLE001 - the turn goes on; at worst the sweep is early
+        log.warning("hub request %s: could not renew its lease: %s", request_id, type(e).__name__)
 
 
 def _report_chat_failure(mirror: _Mirror, target: ChatTarget, reason: str) -> None:

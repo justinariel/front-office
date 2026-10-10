@@ -42,7 +42,9 @@ def world(engine, monkeypatch):
     set_channel("front-office", 444)
     chats = SimpleNamespace(calls=[], gate=None)
 
-    def fake_chat(key, team_slug, text, owner_id, images=None, *, cancel=None):
+    def fake_chat(key, team_slug, text, owner_id, images=None, *, on_acquired=None, **kw):
+        if on_acquired:  # as chat() does once the conversation is this turn's
+            on_acquired()
         chats.calls.append({"text": text, "start": time.monotonic()})
         if chats.gate:
             chats.gate.wait(10)
@@ -245,7 +247,7 @@ async def test_a_failure_in_one_pass_does_not_stop_the_consumer(world, monkeypat
 
 
 async def test_a_request_that_blows_up_ends_as_an_error_and_the_next_one_runs(world, monkeypatch):
-    def broken(key, team_slug, text, owner_id, images=None, *, cancel=None):
+    def broken(key, team_slug, text, owner_id, images=None, **kw):
         if text == "boom":
             raise RuntimeError("model down")
         return "fine"

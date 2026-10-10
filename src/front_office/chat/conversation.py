@@ -70,9 +70,24 @@ _TRY_LOCK = text("select pg_try_advisory_lock(hashtext(:space), hashtext(:key))"
 _UNLOCK = text("select pg_advisory_unlock(hashtext(:space), hashtext(:key))")
 
 
+def _tell(callback) -> None:
+    """Tell the caller where its turn stands. Its bug must not cost the turn its lock."""
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception as e:  # noqa: BLE001
+        log.warning("a conversation callback failed: %s", type(e).__name__)
+
+
 @contextmanager
 def conversation_turn(
-    key: str, *, cancel=None, wait_seconds: float = LOCK_WAIT_SECONDS
+    key: str,
+    *,
+    cancel=None,
+    wait_seconds: float = LOCK_WAIT_SECONDS,
+    on_wait=None,
+    on_acquired=None,
 ) -> Iterator[None]:
     """Hold one conversation for the length of a GM turn; other turns on it wait their turn.
 
@@ -82,16 +97,24 @@ def conversation_turn(
     60-second lock_timeout while a turn can run for ten minutes, and so a cancelled turn (a
     pydantic_ai CancellationToken) stops waiting at once. Different conversations never wait on
     each other.
+
+    The caller's clock should start when the turn does, not while it waits for the one before it:
+    `on_wait()` is called once if the conversation is busy, and `on_acquired()` as soon as it is
+    this turn's, at once when it was free. Both run in this thread.
     """
     conn = get_engine().connect().execution_options(isolation_level="AUTOCOMMIT")
     params = {"space": LOCK_SPACE, "key": key}
     acquired = False
     try:
         t0 = time.monotonic()
+        told = False
         while True:
             acquired = conn.execute(_TRY_LOCK, params).scalar()
             if acquired:
                 break
+            if not told:
+                told = True
+                _tell(on_wait)
             if cancel is not None and cancel.cancelled:
                 raise RunCancelled("cancelled while waiting for an earlier turn on this chat")
             if time.monotonic() - t0 >= wait_seconds:
@@ -100,6 +123,7 @@ def conversation_turn(
         waited = time.monotonic() - t0
         if waited >= 1:
             log.info("conversation %s was busy; waited %.0fs for its turn", key, waited)
+        _tell(on_acquired)
         yield
     finally:
         if acquired:
