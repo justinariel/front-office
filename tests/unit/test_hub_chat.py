@@ -255,6 +255,16 @@ def test_a_request_that_does_not_verify_is_not_mirrored_and_never_reaches_the_gm
     assert world.gm.calls == [] and world.discord.calls == []
 
 
+def test_a_multi_byte_message_survives_the_table_and_still_verifies(world):
+    """Signed over its UTF-8 bytes by the hub, stored, read back, and mirrored intact."""
+    body = "Start Montoya \u2014 caf\u00e9 \U0001f3c8?\nSecond line"
+    row = chat_from_hub(body, "tt")
+    assert (row.status, row.outcome) == ("done", "replied")
+    assert [c.text for c in world.gm.calls] == [body]
+    assert messages(row.id)[0] == ("owner", body)
+    assert world.discord.posts[0].json["content"] == PREFIX + body
+
+
 def test_a_chat_that_queued_behind_a_long_turn_is_not_stale_for_having_waited(world):
     """Review 2026-10-10: the worker judged the age when it reached the row, so a message filed
     behind a turn that ran for six minutes was refused as stale though the hub did nothing wrong."""

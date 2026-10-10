@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
 import uuid
@@ -30,6 +31,21 @@ C_NONCE = uuid.UUID("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
 C_BODY = "Who should I start at flex?"
 C_BODY_SHA256 = "a82d770230eed66f31166fc9c57e91a934897f79005a103c21b64e58059f70cb"
 C_SIGNATURE = "03a373aeeef02f2a67fb2484f34df8f51a8ca8aa514c0b4927b9712bdf2d2429"
+
+# The hub's "cross-checked against OpenSSL" vectors (signing.test.ts), computed outside both code
+# bases: the largest card id, another key, and a multi-byte body for a team.
+R_NONCE = uuid.UUID("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+R_MS = 1760054400001
+R_OTHER_KEY = "another-key-of-16+chars"
+R_SIGNATURE = "98c5537a983505b7a41961575ad4295322e3e44d460826f99ca0aaac1c000860"
+R_OTHER_SIGNATURE = "e82aee0604decf90c781ab999f96c994552763ea2f41dcbaec107a591d9827ab"
+
+M_NONCE = uuid.UUID("11111111-2222-4333-8444-555555555555")
+M_MS = 1760054460123
+M_TEAM = "harbor-city-hammers"
+M_BODY = "Start Montoya \u2014 caf\u00e9 \U0001f3c8?\nSecond line"  # dash, accent, emoji, newline
+M_BODY_SHA256 = "6ff6cc1d090b1322dd833c89bbba3b33c032a7cb37ddbc00ea587c69052b0110"
+M_SIGNATURE = "e4bf776a44982692cd849301808e9fe7eae6f8cfb5fc39853c80e3c0513eafa1"
 
 
 def decision_request(**override) -> Request:
@@ -83,6 +99,34 @@ def test_chat_vector():
     message = signing.chat_message(C_NONCE, MS, None, C_BODY)
     assert message == f"v1|chat|{C_NONCE}|{MS}||{C_BODY_SHA256}"
     assert signing.sign(KEY, message) == C_SIGNATURE
+
+
+def test_reject_at_the_largest_card_id_vector():
+    message = signing.decision_message(R_NONCE, R_MS, 2147483647, 1, "reject")
+    assert message == f"v1|decision|{R_NONCE}|{R_MS}|2147483647|1|reject"
+    assert signing.sign(KEY, message) == R_SIGNATURE
+    assert signing.sign(R_OTHER_KEY, message) == R_OTHER_SIGNATURE
+    assert signing.matches(R_OTHER_KEY, message, R_OTHER_SIGNATURE)
+
+
+def test_a_multi_byte_multi_line_chat_for_a_team_vector():
+    """The body is hashed as UTF-8, whatever the locale, and the slug sits in the message. The
+    hub's own test holds this same signature, so neither side can change its encoding alone."""
+    assert hashlib.sha256(M_BODY.encode("utf-8")).hexdigest() == M_BODY_SHA256
+    message = signing.chat_message(M_NONCE, M_MS, M_TEAM, M_BODY)
+    assert message == f"v1|chat|{M_NONCE}|{M_MS}|{M_TEAM}|{M_BODY_SHA256}"
+    assert signing.sign(KEY, message) == M_SIGNATURE
+    request = chat_request(
+        nonce=M_NONCE,
+        requested_ms=M_MS,
+        team_slug=M_TEAM,
+        body=M_BODY,
+        signature=M_SIGNATURE,
+        created_at=at(M_MS),
+        claimed_at=at(M_MS),
+    )
+    assert process.verify(request, KEY) is None
+    assert process.verify(dataclasses.replace(request, body=M_BODY + " "), KEY) is not None
 
 
 def test_chat_with_a_team_puts_the_slug_between_the_timestamp_and_the_body_hash():
