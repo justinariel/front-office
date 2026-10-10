@@ -6,6 +6,8 @@ Companion document: [DESIGN.md](DESIGN.md) holds the technical design, the decis
 
 **Decisions confirmed by Justin on 2026-09-12**, in conversation, and treated as settled requirements: every team is redraft; multiple teams across multiple ESPN accounts are in scope; Discord is the chat surface; there is no web hub in v1; trades are advisory only; spend is quality-first with weekly reporting; automated ESPN writes are accepted at low volume; standing rules stay off until proven.
 
+**Amended 2026-10-10 (D56):** Justin's own hub, a separate app, may approve or reject a card and chat with the GM through signed requests that the worker runs (FR16). Front Office still has no web tier of its own.
+
 ---
 
 ## 1. Summary
@@ -14,7 +16,7 @@ Front Office is a personal AI organization that runs Justin's ESPN redraft fanta
 
 Justin is the owner. He approves every move. Later in the season, after a rule has proven itself in shadow mode on real events, he can approve a narrow written standing rule so a confirmed-out starter gets swapped even when he cannot respond before kickoff.
 
-The home of the front office is a private Discord server. Postgres holds the permanent record. There is no web app in v1.
+The home of the front office is a private Discord server. Postgres holds the permanent record. There is no web app of its own in v1; Justin's separate hub can act through signed requests (FR16).
 
 ## 2. Goals
 
@@ -31,7 +33,7 @@ Where goals 2 and 3 would cost goal 1, goal 1 wins and the document says so.
 - Keeper and dynasty valuation. Every team is redraft.
 - Trade execution. The Personnel Director drafts offers; Justin sends them in the ESPN app.
 - Draft automation, future-pick transactions, voice meetings.
-- A web dashboard or any change to pure80.com. The training app stays exactly as it is.
+- A web dashboard or any change to pure80.com. The training app stays exactly as it is. (Justin's hub is a separate app; it acts on Front Office only through the request interface in FR16.)
 - Email or SMS backup channels. Discord push notifications are the channel.
 - A general skills or MCP administration layer.
 - Rest-of-season player valuation, until a projection source with a verified remaining-season horizon exists (see DESIGN.md section 7).
@@ -79,7 +81,7 @@ From two hours before a game with a rostered player, the system checks that play
 Tuesday, four hours before the league's deadline, the Personnel Director posts ranked waiver claims: the add, the drop, the bid or priority use, the projected weekly value, the season outlook with its evidence, and the risk. The Reviewer's independent ranking and critique are attached when a claim spends more than a set share of FAAB or drops a widely rostered player. Justin approves some, rejects others, or discusses in the thread. Approved claims are submitted. Wednesday morning the system reads the results, reports which claims won, and reconciles the roster.
 
 ### S5. Ask the GM
-Justin mentions the GM in any channel. The GM answers in a thread, pulling projections, matchup, and news through tools and asking the Head Coach or Scout when needed. The answer cites its sources and timestamps. Conversation work never delays an approval or a kickoff-window job.
+Justin mentions the GM in any channel. The GM answers in a thread, pulling projections, matchup, and news through tools and asking the Head Coach or Scout when needed. The answer cites its sources and timestamps. Conversation work never delays an approval or a kickoff-window job. He can also type to the GM from his hub: that is the same conversation as the Discord channel it belongs to (the team's channel, or `#front-office`), and the exchange is posted there too, so Discord stays the complete record.
 
 ### S6. Weekly review
 Tuesday morning the system posts, per team: the decision-time comparison of the staff's choice against the unchanged lineup and the bare optimizer, the realized comparison of the same three, proposals made versus approved versus executed, projection error by source, alerts Justin marked useful or not, execution success, and model spend for the week.
@@ -99,7 +101,7 @@ A starting running back on an NFL team is ruled out for weeks. Neither he nor hi
 | FR3 | Store ESPN's league-scoped projected points per player per scoring period, bound to the league, the scoring period, a hash of the league's scoring settings, and the snapshot they came from. Store stat components when ESPN provides them. Distinguish a missing projection from zero. Never convert a scalar total between scoring systems. Never overwrite a projection used in a decision. |
 | FR4 | Compute the optimal legal lineup: flex eligibility, locked starters pinned, locked bench players excluded, bye weeks, IR restrictions, and slot counts read from live settings. Break near-ties in favor of the assignment that preserves the most legal pivots given kickoff order. State explicitly when no playable replacement exists. Deterministic and unit-tested. |
 | FR5 | Every proposal is a versioned, immutable record with team, week, exact action items, reasoning, projected gain, risks, sources with published and fetched timestamps, expiry, and the agent report or code path it came from. Any change to terms creates a new version and voids prior approvals. |
-| FR6 | Approve, Reject, and Discuss buttons on every proposal in Discord. Exactly one authorization can exist per proposal version. Approval is bound to Justin's Discord user ID and to a hash of the proposal terms and version, and is written in the same transaction as its execution record and job. Duplicate taps report the existing state. A rejection is recorded and overrides any standing rule for the same event. |
+| FR6 | Approve, Reject, and Discuss buttons on every proposal in Discord. Exactly one authorization can exist per proposal version. Approval is bound to Justin's Discord user ID and to a hash of the proposal terms and version, and is written in the same transaction as its execution record and job. Duplicate taps report the existing state. A rejection is recorded and overrides any standing rule for the same event. The same approve or reject can arrive from the owner's hub as a signed request (FR16), through the same handler. |
 | FR7 | Execute lineup changes, free-agent add/drop as one transaction, and waiver claim submit and cancel through the same API the ESPN web client uses. Per ESPN account: one execution at a time, the account lock taken before the state recheck and held through readback, never more than one write per ten seconds. Submission intent is persisted before any request is sent. Readback compares the resulting state to the expected state before success is reported. |
 | FR8 | An execution whose outcome is unknown after sending enters an uncertain state. It blocks every proposal touching the same players or slots on that team, and it is never retried automatically. Reconciliation must establish whether ESPN applied the move before any further submission. A retry requires a separate retry authorization from Justin that references the reconciled execution, not the original proposal approval. |
 | FR9 | Standing rules are owner-approved policy versions with their own terms hash. The only v1 rule is the confirmed-out starter swap. An execution authorized by a rule records the policy version instead of a proposal approval. A rule can be enabled per team only after the enablement criterion in DESIGN.md section 11.6 is met, including a minimum number of qualifying shadow firings and a passing replay suite. Rules never add, drop, or move IR. |
@@ -107,14 +109,15 @@ A starting running back on an NFL team is ruled out for weeks. Neither he nor hi
 | FR11 | Jobs carry a priority and a deadline. Urgent work (approvals, kickoff-window checks, executions, reconciliation) is never queued behind conversation or research work. Every job has an expiring lease, a heartbeat, and a reclaim policy that differs for research jobs and execution jobs. |
 | FR12 | An independent watchdog, separate from the worker, alerts when the worker's heartbeat is stale, when Postgres is unreachable, when an urgent job has not progressed past its deadline, or when an execution has been in the sent state too long without verification. |
 | FR13 | Weekly review and weekly spend report as in S6, with the decision-time information set frozen and realized outcomes attached separately. Every model call is recorded with role, provider, model, tokens, cache reads and writes, cost, and latency. |
-| FR14 | The GM answers questions in Discord threads with tool access to roster, projections, matchups, news, and the specialist agents, under a per-conversation time and token cap. |
+| FR14 | The GM answers questions in Discord threads with tool access to roster, projections, matchups, news, and the specialist agents, under a per-conversation time and token cap. The owner's hub talks to the same conversation (FR16). |
 | FR15 | Every record is keyed by team. Each team binds to exactly one ESPN account. A proposal never spans teams. A player status change fans out to every team that rosters or watches that player. Cookie health, rate limits, locks, and caps are per account. |
+| FR16 | The owner's hub, a separate app, can approve or reject an open card and chat with the GM by inserting signed requests that the worker validates and runs through the same code as the Discord buttons and the Discord chat. A request is signed with a key only the worker and the hub hold, is no more than five minutes old, and runs at most once; when the key is not set on the worker every request is refused and says so. A decision follows every FR6 guard and its card is edited in place; a card decided on either surface answers already decided on the other, with one execution. A chat message joins the GM conversation of the Discord channel it belongs to, is posted there with the GM's reply so that Discord remains the complete record, and never runs at the same time as another turn on that conversation. The hub never writes a decision, a conversation, or an execution itself, and cannot authorize a retry, confirm a reconciliation, approve a policy, or change a switch. |
 
 ## 8. Non-functional requirements
 
 - **Reliability.** The worker can be restarted, or briefly overlap with a second instance during a deploy, without losing or duplicating work. Postgres is the only source of truth. Jobs are at-least-once with idempotency keys; ESPN writes are at-most-once with human-authorized retry.
 - **Timeliness.** Two numbers, measured separately. *Source delay* is how long ESPN takes to reflect an official status change; it is measured and reported, not promised. *Detection-to-alert* is ours: inside a kickoff window, a detected status change reaches `#alerts` as a deterministic proposal within sixty seconds at the 95th percentile.
-- **Security.** ESPN cookies for every account are encrypted at rest with a key that exists only in Render's environment, entered through the worker's shell, decrypted only in worker memory, and never present in prompts, logs, or Discord. Only Justin's Discord user can approve, reject, or authorize a retry.
+- **Security.** ESPN cookies for every account are encrypted at rest with a key that exists only in Render's environment, entered through the worker's shell, decrypted only in worker memory, and never present in prompts, logs, or Discord. Only Justin's Discord user can approve, reject, or authorize a retry. The one other route is a hub request signed with the key the worker and the hub share (FR16); it can approve or reject a card and talk to the GM, nothing more.
 - **Vendors.** United States companies only, per Justin: Anthropic, OpenAI, Discord, Render, GitHub.
 - **Cost.** Quality first. Spend is reported weekly so it stays visible. The design estimate is in DESIGN.md section 6.
 - **Observability.** Structured logs, every agent run stored with inputs and outputs, an `#ops` channel for health, cookie expiry, unresolved identities, uncertain executions, and spend.
@@ -154,6 +157,9 @@ A move category goes live only when every test marked for it passes. Tests marke
 | AT-26 | Same role called twice in one run | Cache-read tokens present on the second call; documented expectation of zero across days | auto | none |
 | AT-27 | One approved lineup change on one team | Sent once, read back, verified, with the recorded request and response stored | live | lineup |
 | AT-28 | Free-agent add/drop and waiver claim followed by cancel | Each category captured, replayed once, read back, verified | live | personnel, waiver |
+| AT-29 | A hub request is forged, signed with another key, older than five minutes, dated more than a minute ahead, or sent while the worker has no key | Refused as `bad_signature`, `stale` or `disabled` with a plain message; nothing decided, nothing sent to the GM or posted to Discord | auto | hub |
+| AT-30 | The owner approves or rejects from the hub a card already decided in Discord, or the reverse | `already_decided`; one approval and one execution; the card edited once, exactly as a tap edits it | auto | hub |
+| AT-31 | The owner chats from the hub while a Discord turn runs on the same conversation | The turns run one after the other, both exchanges are in the GM's memory, and the hub exchange is posted in the channel in order; a Discord failure still stores the reply for the hub | auto | hub |
 
 ## 10. Milestones
 
@@ -195,3 +201,4 @@ None of these block M0.
 4. Time zone confirmed: US Pacific (San Mateo).
 5. Nothing to write for playbooks: the GM drafts the team sections and you approve them in Discord. Add an owner note any time.
 6. Persona names for the roles, or keep the plain titles.
+7. For the hub: a key from `openssl rand -hex 32`, set on the worker as `HUB_REQUEST_KEY` and in Vercel as `FO_HUB_REQUEST_KEY` (RUNBOOK section 8). Until it is set, hub requests are refused.

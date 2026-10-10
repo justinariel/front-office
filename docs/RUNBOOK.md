@@ -65,7 +65,8 @@ uv run fo sync        # take snapshots now
 1. New > Blueprint > pick the repo. Render reads `render.yaml` and creates the worker, the Postgres, and the cron.
 2. Set the `sync: false` environment variables in the dashboard: `FO_SECRET_KEY` (a new key from `fo keygen`,
    different from local), `FO_DISCORD_BOT_TOKEN`, `FO_DISCORD_GUILD_ID`, `FO_DISCORD_OWNER_ID`, the two model
-   API keys, and on the cron the same `FO_SECRET_KEY` as the worker.
+   API keys, `HUB_REQUEST_KEY` if the owner's hub is in use (section 8), and on the cron the same
+   `FO_SECRET_KEY` as the worker.
 3. After the first deploy, open the worker's Shell tab and enter the cookies for each account:
    ```bash
    uv run fo secrets set-espn --account main
@@ -89,3 +90,50 @@ uv run fo execute-mode lineup live   # per category: lineup | add_drop | waiver;
   If the worker is down, Render's dashboard shows why; the deep link in any alert is the manual path.
 - Stalled execution jobs (`fo status` shows `stalled`): reconciliation is required before anything is resent.
   In M0 there are no executions; from M1 the retry card in Discord is the only path.
+- A request from the hub failed or hangs in `pending`: section 8 says what each outcome means.
+  `uv run fo hub-requests` lists the latest ones with their outcomes.
+
+## 8. The owner's hub (Pure80)
+
+The hub can approve or reject an open card and chat with the GM. It does not write decisions itself:
+it inserts a signed request and the worker runs it (DESIGN D56). The worker and the hub must hold the
+same key.
+
+1. Generate the key once, in a private shell, and do not paste it into chat, a file in the repo, or a
+   commit:
+   ```bash
+   openssl rand -hex 32
+   ```
+2. Render: add `HUB_REQUEST_KEY` to the worker's environment (`render.yaml` lists it as `sync: false`,
+   so a blueprint sync leaves the value alone). Vercel: set the same value as `FO_HUB_REQUEST_KEY`
+   (Sensitive). The key is used exactly as written, so paste it with no space or newline at either end.
+   Redeploy both.
+3. First time only, in this order: let the worker deploy (its start command applies the migration that
+   creates `hub_requests` and `hub_messages`), then run the hub's `front-office-setup.sql`, which
+   creates the functions that insert into them. Requests sent before the worker has the key are
+   refused as `disabled`; send them again once it has it.
+4. Check that the worker has the key. The last line of the status output says so:
+   ```bash
+   uv run fo status        # ... hub requests: {"done": 12}; HUB_REQUEST_KEY set
+   uv run fo hub-requests  # the latest requests, how each ended, and the message the hub shows
+   ```
+5. To rotate, set the new value on Render, then on Vercel, redeploying each. A request signed with the
+   old key in between fails as `bad_signature` and is simply sent again.
+
+When a request fails, the hub shows the outcome and message; `fo hub-requests` shows the same.
+
+| Outcome | What it means | What to do |
+| --- | --- | --- |
+| `disabled` | `HUB_REQUEST_KEY` is not set on the worker, or is blank | Set it on Render and redeploy the worker |
+| `bad_signature` | The hub and the worker hold different keys, or the request was altered | Compare the two values (a stray space or newline is enough) and set them again |
+| `stale` | The worker got to the request more than 5 minutes after it was signed, or it is dated more than a minute ahead | Send it again. If it repeats, check that the worker is up (`fo status`) and the hub's clock |
+| `approved`, `rejected` | Done, exactly as a Discord tap | Nothing |
+| `already_decided`, `superseded`, `expired`, `mismatch` | The card's own answer, the same as a tap would get | Nothing; a newer card may be waiting in Discord |
+| `replied` | The GM answered; the message says if Discord missed the post | If it did, the reply is in the hub but not in the channel |
+| `error` | Anything else; the message says what: `FO_DISCORD_OWNER_ID` not set, no Discord channel for that team (`fo discord setup`), a Discord error while editing the card (the decision was **not** recorded, so look at the card and decide again), the GM could not answer (a model error, an empty reply, or no answer in 8 minutes), or the worker stopped before it reported back | Read the message. For a decision that stopped mid-way, look at the card in Discord before deciding again |
+
+Requests wait in `pending` while the worker is down, and fail as `stale` when it returns if they are
+older than 5 minutes. A request the worker lost mid-way (it was restarted) sits in `working` for 10
+minutes and is then failed with a message and a note in `#ops`; it is never run a second time.
+Failed chats also post a line in the team's channel and a note in `#ops`. Nothing in the logs carries
+the key, a signature, or a message.

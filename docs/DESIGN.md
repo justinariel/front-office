@@ -27,7 +27,7 @@ An independent review of v1 on 2026-09-12 found that several reliability guarant
 
 ## 1. Architecture at a glance
 
-One Python worker process, one Postgres database, one Discord bot, one watchdog cron, two model providers. No web tier in v1.
+One Python worker process, one Postgres database, one Discord bot, one watchdog cron, two model providers. No web tier in v1. The owner's separate hub (Pure80, on Vercel) reads Front Office through views and sends signed requests that the worker runs (D56); it never writes a decision itself.
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,9 @@ flowchart LR
         PR[Proposal service and<br/>approval binding]
         EX[Executor: lock, recheck, intent,<br/>send, readback, reconcile]
         BOT[Discord bot]
+        HR[Hub request loop<br/>verify, decide, chat]
     end
+    HUB[Pure80 hub on Vercel<br/>reads views, signs requests]
     WD[Render cron watchdog]
     DB[(Postgres<br/>source of truth)]
     D[Discord server]
@@ -61,6 +63,11 @@ flowchart LR
     AG --> PR --> DB
     PR --> BOT <--> D
     D -- Approve --> BOT --> PR --> EX
+    HUB -- signed request rows --> DB
+    DB --> HR
+    HR --> PR
+    HR --> AG
+    HR -. mirror .-> D
     EX --> E
     EX --> DB
     S --> SY
@@ -84,7 +91,7 @@ The flow for any move: sync state, compute or detect something worth doing, let 
 | Source control and CI | GitHub private repo `justinariel/front-office`, GitHub Actions | $0 |
 | Model APIs | Anthropic and OpenAI, usage billed | see section 6 |
 
-The worker runs its asyncio tasks in one process: the Discord gateway client and two job lanes, one for kickoff-critical jobs (status checks, the T-20 policy check, executions, reconciliation) and one for everything else (D53). Render restarts the process on crash. Render deploys overlap the old and new instance briefly, so two workers can exist for a short time; the lease and fencing design in section 11 assumes that. Splitting into two workers is a one-line change in `render.yaml` if the gateway and job loop ever interfere.
+The worker runs its asyncio tasks in one process: the Discord gateway client and two job lanes, one for kickoff-critical jobs (status checks, the T-20 policy check, executions, reconciliation) and one for everything else (D53), plus a hub request loop with threads of its own (D56). Render restarts the process on crash. Render deploys overlap the old and new instance briefly, so two workers can exist for a short time; the lease and fencing design in section 11 assumes that. Splitting into two workers is a one-line change in `render.yaml` if the gateway and job loop ever interfere.
 
 There is no Redis, no Celery, no FastAPI, no Vercel, and no Playwright in v1. See D8, D9, D10.
 
@@ -108,7 +115,8 @@ front-office/
     agents/      base.py  gm.py  scout.py  head_coach.py  personnel.py  reviewer.py  tools.py
     proposals/   models.py  service.py  binding.py
     execution/   executor.py  handlers.py  ownership.py  reconcile.py  retry.py  policy.py  guards.py
-    chat/        surface.py  discord_bot.py  cards.py  personas.py
+    chat/        surface.py  discord_bot.py  cards.py  personas.py  conversation.py
+    hub/         signing.py  inbox.py  process.py  loop.py
     jobs/        scheduler.py  queue.py  leases.py  handlers.py
     reports/     briefing.py  weekly_review.py  spend.py
     db/          models.py  session.py
@@ -150,6 +158,8 @@ Postgres tables, all keyed by `team_id` where the record is team-specific. Times
 | `heartbeats` | Worker liveness | worker_id, last_beat_at, version |
 | `model_calls` | Every provider call | report_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, latency_ms |
 | `settings` | Global switches | execution_mode per category (shadow or live), kill_switch, daily_write_cap, weekly_write_cap |
+| `hub_requests` | Signed requests from the owner's hub and how each ended (D56) | nonce (unique), kind (decision or chat), proposal_id, version, decision, team_slug, body, requested_ms, signature, status (pending, working, done, failed), outcome, message, claimed_at, finished_at |
+| `hub_messages` | The hub's side of each chat exchange that began there | request_id, role (owner or gm), body |
 
 Rules that keep this honest:
 
@@ -300,6 +310,9 @@ Jobs carry a priority: **urgent** (approval handling, executions, reconciliation
 | Spend report | Monday 9:00am | background |
 | Cookie and source health | Daily 6:00am, posts to `#ops` on any failure | normal |
 | Worker heartbeat | Every 30 seconds | in-process, not a job |
+| Hub requests | On a `hub_requests` notification, polled every 3 seconds as the fallback | in-process loop with its own threads, not a job (D56) |
+
+Hub requests are not jobs. The hub's SQL functions can insert into `hub_requests` but not into `jobs`, and the table already has what the queue gives a job: a `SKIP LOCKED` claim, a lease, and terminal states. Neither lane suits them: the kickoff lane carries no network or model waits (D53), and the other lane runs one job at a time behind Personnel and Scout runs that last minutes, so an approval would wait behind a model call and a hub chat would answer slower than the same message in Discord. A decision and a chat message each get a serial consumer on a thread pool of their own, like owner chat in Discord (D54). An approval still reaches the executor the usual way: `decide()` writes the urgent `execute` job in the same transaction.
 
 ## 10. Evaluation and learning
 
@@ -315,6 +328,8 @@ Model A/B protocol, from M4: for a role, run the default and the alternative on 
 
 ### 11.1 Approval binding, one authorization per version, atomic insert
 `terms_hash` is the SHA-256 of the canonical JSON of team, week, ordered action items (player IDs, slots, bid), proposal version, and expiry. The Discord button carries `proposal_id:version`. On tap, the bot checks the tapper's Discord user ID against the owner, loads the proposal, recomputes the hash, and refuses if the version is superseded, expired, or the hash differs. It then inserts, in one transaction, the approval row, the execution row in state `queued` with `authorization_kind = exact_move`, and the urgent job. The unique constraint on (proposal_id, version) makes a concurrent second tap fail its insert; the bot catches that and reports the existing state (AT-1). A Reject tap writes an approval row with `decision = reject`, which also consumes the version's single authorization and is what standing rules check (section 11.8).
+
+**From the hub.** The owner's hub can send the same decision as a signed request (D56). The worker verifies it, then calls the handler a button tap calls, as the owner and with no message id, so every guard above applies unchanged: owner, version, expiry, terms hash, the atomic insert, and the in-place card edit (status line, buttons cleared, logged for the GM). A card decided on one surface answers `already_decided` on the other, and the unique authorization still allows one execution. The request's outcome is the `decide()` status and its message. The hub's database login can insert requests but cannot make one the worker will run: each carries an HMAC-SHA256 over its canonical fields made with `HUB_REQUEST_KEY`, and is refused when the key is not set (`disabled`), the signature does not match (`bad_signature`), or the timestamp is more than five minutes old or one minute ahead (`stale`).
 
 ### 11.2 Execution state machine and lock order
 States: `queued → claimed → locked → rechecked → intent_persisted → sent → verified`, with `failed(reason)`, `uncertain`, `not_applied`, and `reconciled` as the other terminal or waiting states.
@@ -354,6 +369,8 @@ Every alert carries a deep link to the ESPN roster page so Justin can act by han
 ### 11.6 Cookies and secrets
 `fo secrets set espn --account <name>` runs on the worker through Render's shell for the service, so the Fernet key in the worker's environment is available to it. The command prompts without echo, encrypts, and stores the ciphertext in `espn_accounts`. Nothing about the cookies passes through chat, a local file, or a commit. The worker decrypts in memory at use. A logging filter redacts anything that looks like either cookie, and AT-23 asserts none appear in stored agent inputs. A daily read per account checks validity and posts to `#ops` on failure, with re-entry instructions. `cookie_first_seen_at` lets the weekly report state observed cookie lifetime instead of assuming it.
 
+`HUB_REQUEST_KEY` (D56) is an environment variable on the worker, not a vault entry, shared with the hub as its `FO_HUB_REQUEST_KEY`. The worker registers it with the log redactor, never logs a signature or a message body, and refuses every hub request while it is unset.
+
 ### 11.7 Modes, switches, caps, and priorities
 `execution_mode` is per action category and starts as `shadow`: every execution runs through lock, recheck, and intent, records what it would have sent, and stops. Justin flips a category to `live` after that category passes its gate. `kill_switch` stops all execution immediately, while approvals continue to be recorded so nothing is lost; it is toggled with `fo kill on|off` or a Discord command. Daily and weekly write caps are enforced per account in the executor, not in the agents (AT-20). Urgent jobs preempt normal and background jobs at the queue (section 9).
 
@@ -377,7 +394,9 @@ One private server. Channels: `#front-office` for GM conversation and anything c
 
 Each proposal is one message with an embed and three buttons: Approve & Execute, Reject, Discuss. Discuss opens a thread where the GM answers. The message is edited in place as state changes: approved, locked, sent, verified with readback, uncertain with what is known, not applied with a retry card, failed with reason. Button custom IDs are `approve:<proposal_id>:<version>` and are re-registered on startup so buttons survive restarts. Retry cards and manual-reconciliation cards carry the execution ID and the reconciliation hash. Policy cards carry the policy version ID.
 
-Roles post through per-channel webhooks with their own display name and avatar. The watchdog has its own webhook in `#ops`. Only Justin's Discord user ID can approve, reject, authorize a retry, confirm a reconciliation, or approve a policy; anyone else tapping a button gets a polite refusal.
+Roles post through per-channel webhooks with their own display name and avatar. The watchdog has its own webhook in `#ops`. Only Justin's Discord user ID can approve, reject, authorize a retry, confirm a reconciliation, or approve a policy; anyone else tapping a button gets a polite refusal. The one other route is a hub request signed with `HUB_REQUEST_KEY` (D56), which the worker runs as the owner and which can approve or reject a card and talk to the GM, nothing else.
+
+**Chat from the hub.** The GM's memory is a `conversations` row keyed by the id of the Discord channel (or thread) the owner talks in; the bot passes the slug of a `#team-<slug>` channel and none in `#front-office`. A hub message uses the same pair: a team's `discord_channel_id` and slug, or `#front-office` and no team, so the GM remembers both surfaces. The worker posts the owner's message in that channel first ("📱 Justin (from the hub): …", split under Discord's limit), then the GM's reply with the GM persona, split as the bot splits it, and logs both to the channel log the GM reads. The hub keeps only the exchanges that began in it (`hub_messages`); Discord has all of them. If Discord refuses a post, the reply is still stored for the hub and the request's message says so; if the GM cannot answer, the channel gets a line saying so and `#ops` a note, as in D54. Turns on one conversation never overlap, whichever surface they come from: `chat()` takes a per-conversation Postgres advisory lock, so a turn that is waiting simply starts when the earlier one ends.
 
 The chat layer sits behind a small `ChatSurface` interface (post, edit, thread reply, register buttons) so Slack could replace Discord by implementing one module.
 
@@ -476,6 +495,8 @@ Each entry: what we decided, what else we considered, why, and when to revisit. 
 **D42. Playbooks are decided by the staff, not approved by the owner.** On 2026-09-12 the owner answered the first playbook card with "If you think so, do the assessment and answer." Playbook sections are the GM's call, revised with evidence; the owner's decisions are moves only. Cards exist for moves. Supersedes the approval step in D40.
 
 **D43. One card, one decision; all Discord posting through the bot API.** The owner's first two corrections: cards were too long, then bundled several decisions. Every card asks one yes-or-no. Webhook posts from Render hit Discord's edge rate limit (Cloudflare 429), so every post, thread, and delete goes through the bot's authenticated API; webhooks remain only as a local fallback.
+
+**D56. The owner's hub can approve, reject, and talk to the GM through signed requests (2026-10-10).** Justin's hub (Pure80, a separate Next.js app on Vercel, the read-only page D10 left open) already reads Front Office through a read-only login and `hub.*` views. He wanted two actions from it: approve or reject an open card as the Discord buttons do, and chat with the GM as one conversation with Discord. The hub never writes decisions or conversation history. It inserts a row into `hub_requests` (through SQL functions its own setup script owns), the worker validates and runs it through the existing code paths, and the outcome is recorded on the row for the hub to read back. (a) **Signed.** Each request carries a lowercase-hex HMAC-SHA256 over a canonical string (`v1|decision|nonce|ms|card|version|verdict`, or `v1|chat|nonce|ms|team|sha256(body)`), keyed by `HUB_REQUEST_KEY`, a secret shared by the worker on Render and the hub on Vercel (as `FO_HUB_REQUEST_KEY`). The hub's database login can therefore insert requests but cannot make one the worker will run: a leaked connection string is not a leaked approval. The worker checks, in order, that the key is set (else every request fails as `disabled`), the signature with `hmac.compare_digest` (`bad_signature`), and the age, at most five minutes old and one minute ahead (`stale`). The variable is `HUB_REQUEST_KEY`, without the `FO_` prefix the other variables carry; the prefixed spelling is accepted too. The nonce is unique by constraint, and a row is taken once by a `SKIP LOCKED` claim, so one request runs at most once. (b) **Decisions use the button's path.** `handle_decision` runs with the owner's id from settings and no message id, so the owner, version, expiry and terms-hash guards, the atomic approval, execution and urgent job, and the in-place card edit are the same code, not a copy. A card decided on either surface comes back `already_decided` on the other, with one execution. The recorded outcome is the `decide()` status and its message, and a refusal like `superseded` is a finished request, not a failed one. The card edit shares the decision's transaction, as for a tap, so if Discord cannot be reached the decision is not recorded and the request fails as `error` with a message to look at the card before deciding again; nothing is retried by the worker. (c) **One conversation, mirrored.** The hub's chat uses the key and channel the bot would: a team's channel and slug, or `#front-office` and no team. The worker posts his message (marked as his and from the hub) and then the reply in that channel, logs both for the GM's channel context after the turn, and stores the reply for the hub. Discord failures are noted in the request's message and never lose the reply. (d) **Turns never overlap.** `chat()` read the stored history, ran the model for up to ten minutes, and rewrote the row, with nothing to stop two turns doing that together: the later write dropped the earlier exchange, or failed on a duplicate key when the conversation was new. This was already possible with two messages in a channel; the hub made it likely. Every turn now holds a per-conversation advisory lock on a dedicated connection (polled with `pg_try_advisory_lock`, so a cancelled turn stops waiting at once and the engine's 60-second `lock_timeout` does not apply; the server drops it with the connection if the worker dies). Different conversations still run side by side. (e) **A loop of its own, not the job queue.** The hub cannot write `jobs`, so queue entries would mirror rows that already carry a status, a lease and terminal states, leaving two state machines for one request; and neither lane fits (section 9). The loop LISTENs on `hub_requests` (the hub's function notifies) with a three-second poll as the fallback, runs decisions and chats on separate serial consumers so an approval never waits behind a model call, and takes chats one at a time in order. A request left in `working` past ten minutes (a worker that died) is failed with a message and never rerun, because a decision must not be applied on a guess; the table gains one column beyond the hub's contract, `claimed_at`, to tell such a row from a live one. A chat turn is cancelled after eight minutes, inside that lease. Considered: an urgent job per decision and a normal job per chat (above); the Discord bot's thread pool (a hub chat would take one of its four turn slots); the hub writing `approvals` itself (the worker stays the only writer of decisions, history and executions); an HTTP endpoint on the worker (a public surface on a process with no web tier). Revisit if the hub needs more than approve, reject and chat (each new action is a new signed kind), if the three-second poll ever shows in practice, or when `hub_requests` grows enough to prune.
 
 **D55. A season-ending injury is not a protected drop (2026-10-09).** The GM's note on De'Von Achane's torn ACL said to move him to IR and not drop him, applying the doctrine's "never drop a top-tier starter" and "drops are irreversible" to a player who cannot play again this season. In a redraft league such a player has no rest-of-season value, and IR is a single slot a later injury may need. DOCTRINE (waivers) and the GM prompt (which GM notes read without the doctrine) now say a player out for the season, including a suspension past week 17, is outside the drop protections: IR only when nothing better will need the slot, otherwise drop.
 

@@ -30,6 +30,7 @@ from front_office.agents.base import (
     web_search,
 )
 from front_office.agents.context import PRO_TEAMS, roster_context
+from front_office.chat.conversation import conversation_turn
 from front_office.db.models import (
     Conversation,
     EspnAccount,
@@ -753,7 +754,25 @@ def chat(
     *,
     cancel=None,
 ) -> str:
-    """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline."""
+    """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline.
+
+    Turns on one conversation run one at a time, whichever surface they come from (Discord or
+    the owner's hub): the stored history is read before the model runs and rewritten after, so
+    two overlapping turns would drop one of them.
+    """
+    with conversation_turn(key, cancel=cancel):
+        return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel)
+
+
+def _run_turn(
+    key: str,
+    team_slug: str | None,
+    text: str,
+    owner_id: int,
+    images: list[str] | None,
+    *,
+    cancel,
+) -> str:
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
         conv = s.get(Conversation, key)

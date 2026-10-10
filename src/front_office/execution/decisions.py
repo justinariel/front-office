@@ -14,7 +14,7 @@ log = logging.getLogger(__name__)
 
 
 def handle_decision(
-    action: str, proposal_id: int, version: int, user_id: int, message_id: int
+    action: str, proposal_id: int, version: int, user_id: int, message_id: int | None
 ) -> DecisionOutcome:
     settings = get_settings()
     with session_scope() as session:

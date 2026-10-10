@@ -11,12 +11,20 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from front_office import __version__
 from front_office.config import load_teams_config
-from front_office.db.models import EspnAccount, Heartbeat, Job, LeagueSnapshot, Team
+from front_office.db.models import (
+    EspnAccount,
+    Heartbeat,
+    HubRequest,
+    Job,
+    LeagueSnapshot,
+    Team,
+)
 from front_office.db.session import all_settings, get_setting, session_scope, set_setting
 from front_office.espn.reads import CookieError, EspnReadClient, LeagueNotFound
 from front_office.espn.snapshot import ppr_value, summarize
@@ -358,6 +366,13 @@ def status() -> None:
         for job in session.execute(select(Job)).scalars():
             counts[job.status] = counts.get(job.status, 0) + 1
         console.print(f"jobs: {json.dumps(counts)}")
+        hub = dict(
+            session.execute(select(HubRequest.status, func.count()).group_by(HubRequest.status))
+            .tuples()
+            .all()
+        )
+        key_state = "set" if get_settings().hub_request_key else "NOT SET (hub requests refused)"
+        console.print(f"hub requests: {json.dumps(hub)}; HUB_REQUEST_KEY {key_state}")
 
 
 # ---- discord ---------------------------------------------------------------
@@ -557,6 +572,24 @@ def executions(limit: int = 10) -> None:
             console.print(
                 f"#{ex.id} team {ex.team_id} {ex.authorization_kind}:{ex.authorization_ref} "
                 f"{ex.state} ({ex.mode}) {ex.reconciliation or ''}"
+            )
+
+
+@app.command("hub-requests")
+def hub_requests(limit: int = 10) -> None:
+    """Recent requests from the owner's hub and how each ended. Never prints a body or signature."""
+    with session_scope() as session:
+        for r in session.execute(
+            select(HubRequest).order_by(HubRequest.id.desc()).limit(limit)
+        ).scalars():
+            done = r.finished_at.isoformat(timespec="seconds") if r.finished_at else "-"
+            if r.proposal_id:
+                what = f"card {r.proposal_id} v{r.version} {r.decision}"
+            else:
+                what = f"chat {escape(r.team_slug or 'general')}"
+            console.print(
+                f"#{r.id} {r.created_at.isoformat(timespec='seconds')} {what}: "
+                f"{r.status}/{r.outcome or '-'} (finished {done}) {escape(r.message or '')}"
             )
 
 

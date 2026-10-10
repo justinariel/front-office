@@ -4,7 +4,7 @@ import os
 import socket
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,7 +18,9 @@ def normalize_db_url(url: str) -> str:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="FO_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_prefix="FO_", extra="ignore", populate_by_name=True
+    )
 
     database_url: str = "postgresql+psycopg://localhost/front_office"
     secret_key: str | None = None
@@ -28,6 +30,12 @@ class Settings(BaseSettings):
     discord_webhook_ops: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
+    # The key the owner's hub signs its requests with (D56). Named HUB_REQUEST_KEY on Render, with
+    # no FO_ prefix, so the FO_ spelling the other variables use is accepted too. Unset: the
+    # worker refuses every hub request instead of guessing.
+    hub_request_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("HUB_REQUEST_KEY", "FO_HUB_REQUEST_KEY")
+    )
     timezone: str = "America/Los_Angeles"
     season: int = 2026
     espn_reads_base: str = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl"
@@ -49,6 +57,7 @@ class Settings(BaseSettings):
         "discord_webhook_ops",
         "anthropic_api_key",
         "openai_api_key",
+        "hub_request_key",
         mode="before",
     )
     @classmethod
