@@ -39,6 +39,7 @@ from front_office.hub.inbox import (
     refuse,
     renew,
 )
+from front_office.proposals.service import DECISIONS
 from front_office.redaction import register_secret
 from front_office.settings import get_settings
 
@@ -97,6 +98,10 @@ def verify(request: Request, key: str | None, now_ms: int) -> Result | None:
             "The signature did not match, so the request was not run. Check that the hub and "
             "the worker have the same HUB_REQUEST_KEY.",
         )
+    if request.kind == "decision" and request.decision not in DECISIONS:
+        # The table's check keeps this out today; the worker does not lean on it, because
+        # decide() would otherwise approve anything that is not spelled "reject".
+        return refuse("error", "The worker runs a decision only as exactly approve or reject.")
     age = now_ms - request.requested_ms
     if age > MAX_AGE_MS:
         return refuse(

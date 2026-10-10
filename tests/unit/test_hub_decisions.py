@@ -17,8 +17,10 @@ from front_office.db.models import Approval, Execution, Job, Proposal
 from front_office.db.session import get_setting, session_scope
 from front_office.execution import decisions
 from front_office.execution.decisions import CARD_NOT_UPDATED, handle_decision
-from front_office.hub import process
+from front_office.hub import process, signing
+from front_office.hub.inbox import Request
 from tests.unit.hub_support import (
+    KEY,
     OWNER,
     FakeDiscord,
     add_request,
@@ -257,6 +259,32 @@ def test_a_request_that_does_not_verify_decides_nothing(world, values, outcome):
     row = decide_from_hub(world.card, world.version, "approve", **values)
     assert (row.status, row.outcome) == ("failed", outcome)
     assert row.finished_at is not None and row.message
+    assert proposal(world.card).status == "open"
+    assert (count(Approval), count(Execution), count(Job)) == (0, 0, 0)
+    assert world.discord.calls == []
+
+
+@pytest.mark.parametrize("verb", ["REJECT", "Approve", "maybe", ""])
+def test_a_signed_verb_that_is_not_exactly_approve_or_reject_decides_nothing(world, verb):
+    """Review 2026-10-10: only the table's CHECK kept "REJECT" out of the executor. The worker
+    must not lean on it, so a row that got in some other way (and is properly signed) is refused."""
+    nonce, ms = uuid.uuid4(), now_ms()
+    message = signing.decision_message(nonce, ms, world.card, world.version, verb)
+    request = Request(
+        id=1,
+        nonce=nonce,
+        kind="decision",
+        proposal_id=world.card,
+        version=world.version,
+        decision=verb,
+        team_slug=None,
+        body=None,
+        requested_ms=ms,
+        signature=signing.sign(KEY, message),
+    )
+    result = process.run(request, key=KEY)
+    assert (result.status, result.outcome) == ("failed", "error")
+    assert "exactly approve or reject" in result.message
     assert proposal(world.card).status == "open"
     assert (count(Approval), count(Execution), count(Job)) == (0, 0, 0)
     assert world.discord.calls == []

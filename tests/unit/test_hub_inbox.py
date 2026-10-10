@@ -283,8 +283,9 @@ def test_a_decision_must_name_a_real_card(clean):
         add_request(**decision_values(987654, 1, "approve"))
 
 
-def test_a_decision_value_is_approve_or_reject(clean):
+@pytest.mark.parametrize("verb", ["maybe", "REJECT", "Approve", ""])
+def test_a_decision_value_is_approve_or_reject(clean, verb):
     team_id = make_team()
     card, version = make_card(team_id)
     with pytest.raises(IntegrityError):
-        add_request(**decision_values(card, version, "maybe"))
+        add_request(**decision_values(card, version, verb))

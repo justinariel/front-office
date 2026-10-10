@@ -154,6 +154,17 @@ def test_a_wrong_key_or_signature_is_bad_signature():
     assert process.verify(decision_request(signature=D_SIGNATURE.upper()), KEY, MS) is not None
 
 
+@pytest.mark.parametrize("verb", ["REJECT", "Approve", "approved", "maybe", ""])
+def test_a_decision_other_than_exactly_approve_or_reject_is_refused_once_it_is_authentic(verb):
+    message = signing.decision_message(D_NONCE, MS, 42, 3, verb)
+    genuine = decision_request(decision=verb, signature=signing.sign(KEY, message))
+    refusal = process.verify(genuine, KEY, MS)
+    assert (refusal.status, refusal.outcome) == ("failed", "error")
+    assert "exactly approve or reject" in refusal.message
+    forged = decision_request(decision=verb, signature="0" * 64)
+    assert process.verify(forged, KEY, MS).outcome == "bad_signature", "authenticity comes first"
+
+
 def test_the_signature_is_checked_before_the_age():
     old_and_forged = decision_request(signature="0" * 64, requested_ms=MS - 3_600_000)
     assert process.verify(old_and_forged, KEY, MS).outcome == "bad_signature"
