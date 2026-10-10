@@ -62,6 +62,16 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def minutes_ago(minutes: float) -> datetime:
+    """A moment on the database's clock (the tests and the database share a machine)."""
+    return datetime.now(UTC) - timedelta(minutes=minutes)
+
+
+def ms_ago(minutes: float) -> int:
+    """The hub's timestamp for a request it signed this long ago."""
+    return now_ms() - round(minutes * 60 * 1000)
+
+
 def settings(**override) -> Settings:
     base = {"hub_request_key": KEY, "discord_owner_id": OWNER, "discord_bot_token": TOKEN}
     return Settings(_env_file=None, **{**base, **override})

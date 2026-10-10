@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -30,6 +30,8 @@ from tests.unit.hub_support import (
     install_settings,
     make_card,
     make_team,
+    minutes_ago,
+    ms_ago,
     now_ms,
     settings,
     wipe,
@@ -248,8 +250,8 @@ def test_a_tap_and_a_hub_request_racing_decide_once(world):
     [
         ({"signature": "0" * 64}, "bad_signature"),
         ({"key": "someone-elses-key"}, "bad_signature"),
-        ({"age_ms": 6 * 60 * 1000}, "stale"),  # signed six minutes ago
-        ({"age_ms": -2 * 60 * 1000}, "stale"),  # signed two minutes in the future
+        ({"age_ms": 6 * 60 * 1000}, "stale"),  # signed six minutes before it was filed
+        ({"age_ms": -2 * 60 * 1000}, "stale"),  # dated two minutes after the database's clock
     ],
 )
 def test_a_request_that_does_not_verify_decides_nothing(world, values, outcome):
@@ -264,11 +266,31 @@ def test_a_request_that_does_not_verify_decides_nothing(world, values, outcome):
     assert world.discord.calls == []
 
 
+def test_a_decision_filed_a_few_minutes_ago_still_runs(world):
+    values = decision_values(world.card, world.version, "approve", requested_ms=ms_ago(4))
+    request_id = add_request(**values, created_at=minutes_ago(4))
+    assert process.process_next("decision") is True
+    assert (get_request(request_id).status, get_request(request_id).outcome) == ("done", "approved")
+
+
+def test_a_decision_that_waited_over_five_minutes_for_the_worker_decides_nothing(world):
+    """Signed as it was filed, so only the wait makes it old (the worker was down or stuck)."""
+    values = decision_values(world.card, world.version, "approve", requested_ms=ms_ago(6))
+    request_id = add_request(**values, created_at=minutes_ago(6))
+    assert process.process_next("decision") is True
+    row = get_request(request_id)
+    assert (row.status, row.outcome) == ("failed", "stale")
+    assert "waited more than 5 minutes for the worker" in row.message
+    assert proposal(world.card).status == "open"
+    assert (count(Approval), count(Execution), count(Job)) == (0, 0, 0)
+    assert world.discord.calls == []
+
+
 @pytest.mark.parametrize("verb", ["REJECT", "Approve", "maybe", ""])
 def test_a_signed_verb_that_is_not_exactly_approve_or_reject_decides_nothing(world, verb):
     """Review 2026-10-10: only the table's CHECK kept "REJECT" out of the executor. The worker
     must not lean on it, so a row that got in some other way (and is properly signed) is refused."""
-    nonce, ms = uuid.uuid4(), now_ms()
+    nonce, ms, now = uuid.uuid4(), now_ms(), datetime.now(UTC)
     message = signing.decision_message(nonce, ms, world.card, world.version, verb)
     request = Request(
         id=1,
@@ -281,6 +303,8 @@ def test_a_signed_verb_that_is_not_exactly_approve_or_reject_decides_nothing(wor
         body=None,
         requested_ms=ms,
         signature=signing.sign(KEY, message),
+        created_at=now,
+        claimed_at=now,
     )
     result = process.run(request, key=KEY)
     assert (result.status, result.outcome) == ("failed", "error")

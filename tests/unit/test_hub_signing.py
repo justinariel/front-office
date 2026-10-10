@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -14,6 +15,12 @@ from front_office.settings import Settings
 
 KEY = "k3y-for-tests-only"
 MS = 1760054400000
+
+
+def at(ms: int) -> datetime:
+    """The database's clock at this epoch millisecond (exact, which a float timestamp is not)."""
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms)
+
 
 D_NONCE = uuid.UUID("6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f")
 D_CANONICAL = "v1|decision|6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f|1760054400000|42|3|approve"
@@ -37,6 +44,8 @@ def decision_request(**override) -> Request:
         "body": None,
         "requested_ms": MS,
         "signature": D_SIGNATURE,
+        "created_at": at(MS),  # filed the moment it was signed...
+        "claimed_at": at(MS),  # ...and taken the moment it was filed
     }
     return Request(**{**base, **override})
 
@@ -53,6 +62,8 @@ def chat_request(**override) -> Request:
         "body": C_BODY,
         "requested_ms": MS,
         "signature": C_SIGNATURE,
+        "created_at": at(MS),
+        "claimed_at": at(MS),
     }
     return Request(**{**base, **override})
 
@@ -116,8 +127,8 @@ def test_a_non_ascii_signature_is_a_mismatch_not_an_error():
     ],
 )
 def test_every_signed_decision_field_is_covered(field, value):
-    assert process.verify(decision_request(**{field: value}), KEY, MS) is not None
-    assert process.verify(decision_request(), KEY, MS) is None
+    assert process.verify(decision_request(**{field: value}), KEY) is not None
+    assert process.verify(decision_request(), KEY) is None
 
 
 @pytest.mark.parametrize(
@@ -130,9 +141,9 @@ def test_every_signed_decision_field_is_covered(field, value):
     ],
 )
 def test_every_signed_chat_field_is_covered(field, value):
-    refusal = process.verify(chat_request(**{field: value}), KEY, MS)
+    refusal = process.verify(chat_request(**{field: value}), KEY)
     assert refusal is not None and refusal.outcome == "bad_signature"
-    assert process.verify(chat_request(), KEY, MS) is None
+    assert process.verify(chat_request(), KEY) is None
 
 
 # ---- verification: key, then signature, then age ---------------------------------------------
@@ -141,58 +152,98 @@ def test_every_signed_chat_field_is_covered(field, value):
 @pytest.mark.parametrize("key", [None, ""])
 def test_no_key_refuses_everything_as_disabled(key):
     for request in (decision_request(), chat_request(), decision_request(signature="0" * 64)):
-        refusal = process.verify(request, key, MS)
+        refusal = process.verify(request, key)
         assert (refusal.status, refusal.outcome) == ("failed", "disabled")
         assert "HUB_REQUEST_KEY" in refusal.message and "off" in refusal.message
 
 
 def test_a_wrong_key_or_signature_is_bad_signature():
-    assert process.verify(decision_request(), "another-key", MS).outcome == "bad_signature"
-    assert process.verify(decision_request(signature="0" * 64), KEY, MS).outcome == "bad_signature"
-    assert process.verify(decision_request(signature=""), KEY, MS).outcome == "bad_signature"
+    assert process.verify(decision_request(), "another-key").outcome == "bad_signature"
+    assert process.verify(decision_request(signature="0" * 64), KEY).outcome == "bad_signature"
+    assert process.verify(decision_request(signature=""), KEY).outcome == "bad_signature"
     # case matters: the contract says lowercase hex
-    assert process.verify(decision_request(signature=D_SIGNATURE.upper()), KEY, MS) is not None
+    assert process.verify(decision_request(signature=D_SIGNATURE.upper()), KEY) is not None
 
 
 @pytest.mark.parametrize("verb", ["REJECT", "Approve", "approved", "maybe", ""])
 def test_a_decision_other_than_exactly_approve_or_reject_is_refused_once_it_is_authentic(verb):
     message = signing.decision_message(D_NONCE, MS, 42, 3, verb)
     genuine = decision_request(decision=verb, signature=signing.sign(KEY, message))
-    refusal = process.verify(genuine, KEY, MS)
+    refusal = process.verify(genuine, KEY)
     assert (refusal.status, refusal.outcome) == ("failed", "error")
     assert "exactly approve or reject" in refusal.message
     forged = decision_request(decision=verb, signature="0" * 64)
-    assert process.verify(forged, KEY, MS).outcome == "bad_signature", "authenticity comes first"
+    assert process.verify(forged, KEY).outcome == "bad_signature", "authenticity comes first"
 
 
 def test_the_signature_is_checked_before_the_age():
     old_and_forged = decision_request(signature="0" * 64, requested_ms=MS - 3_600_000)
-    assert process.verify(old_and_forged, KEY, MS).outcome == "bad_signature"
+    assert process.verify(old_and_forged, KEY).outcome == "bad_signature"
 
 
-def _signed_at(requested_ms: int) -> Request:
+def _signed_at(requested_ms: int, **override) -> Request:
     message = signing.decision_message(D_NONCE, requested_ms, 42, 3, "approve")
-    return decision_request(requested_ms=requested_ms, signature=signing.sign(KEY, message))
+    signature = signing.sign(KEY, message)
+    return decision_request(requested_ms=requested_ms, signature=signature, **override)
 
 
-def test_age_window_is_five_minutes_back_and_one_minute_ahead():
-    five_minutes, minute = 5 * 60 * 1000, 60 * 1000
-    assert process.verify(_signed_at(MS - five_minutes), KEY, MS) is None
-    old = process.verify(_signed_at(MS - five_minutes - 1), KEY, MS)
-    assert (old.status, old.outcome) == ("failed", "stale") and "5 minutes" in old.message
-    assert process.verify(_signed_at(MS + minute), KEY, MS) is None
-    ahead = process.verify(_signed_at(MS + minute + 1), KEY, MS)
-    assert (ahead.status, ahead.outcome) == ("failed", "stale") and "ahead" in ahead.message
+MINUTE = 60 * 1000
+
+
+def test_a_signature_may_be_made_five_minutes_before_the_row_was_filed_not_more():
+    assert process.verify(_signed_at(MS - 5 * MINUTE), KEY) is None
+    old = process.verify(_signed_at(MS - 5 * MINUTE - 1), KEY)
+    assert (old.status, old.outcome) == ("failed", "stale")
+    assert "signed more than 5 minutes before it was filed" in old.message
+
+
+def test_a_signature_may_be_dated_a_minute_ahead_of_the_database_not_more():
+    assert process.verify(_signed_at(MS + MINUTE), KEY) is None
+    ahead = process.verify(_signed_at(MS + MINUTE + 1), KEY)
+    assert (ahead.status, ahead.outcome) == ("failed", "stale")
+    assert "ahead of the database's clock" in ahead.message
+
+
+@pytest.mark.parametrize("make,minutes", [(decision_request, 5), (chat_request, 10)])
+def test_a_filed_request_may_wait_for_the_worker_up_to_its_kinds_limit(make, minutes):
+    """A decision is an instruction to act now; a chat may queue behind a long turn."""
+    limit = minutes * MINUTE
+    assert process.verify(make(claimed_at=at(MS + limit)), KEY) is None
+    late = process.verify(make(claimed_at=at(MS + limit + 1)), KEY)
+    assert (late.status, late.outcome) == ("failed", "stale")
+    assert f"waited more than {minutes} minutes for the worker" in late.message
+
+
+def test_freshness_is_read_from_the_rows_own_timestamps_not_the_workers_clock():
+    """Review 2026-10-10: the age was taken when the worker reached the row, so a chat that
+    queued behind a turn for six minutes was refused as stale though the hub had done nothing
+    wrong. These rows are a year old by the worker's clock and fresh by their own."""
+    assert process.verify(decision_request(), KEY) is None
+    assert process.verify(chat_request(), KEY) is None
+    chat_that_waited = chat_request(claimed_at=at(MS + 7 * MINUTE))
+    assert process.verify(chat_that_waited, KEY) is None
+    decision_that_waited = decision_request(claimed_at=at(MS + 7 * MINUTE))
+    assert process.verify(decision_that_waited, KEY).outcome == "stale", "a decision may not"
+
+
+def test_the_two_windows_are_independent():
+    """Signing to filing is the replay and skew guard; filing to claiming is the queue's."""
+    signed_four_minutes_early = _signed_at(MS - 4 * MINUTE, claimed_at=at(MS + 4 * MINUTE))
+    assert process.verify(signed_four_minutes_early, KEY) is None
+    assert process.verify(_signed_at(MS - 6 * MINUTE), KEY).outcome == "stale"
+    assert process.verify(_signed_at(MS, claimed_at=at(MS + 6 * MINUTE)), KEY).outcome == "stale"
 
 
 def test_refusals_fit_the_column_and_never_carry_the_key_or_a_signature():
     for key, request in [
         (None, decision_request()),
         (KEY, decision_request(signature="0" * 64)),
-        (KEY, _signed_at(MS - 10 * 60 * 1000)),
-        (KEY, _signed_at(MS + 10 * 60 * 1000)),
+        (KEY, _signed_at(MS - 10 * MINUTE)),
+        (KEY, _signed_at(MS + 10 * MINUTE)),
+        (KEY, decision_request(claimed_at=at(MS + 10 * MINUTE))),
+        (KEY, chat_request(claimed_at=at(MS + 30 * MINUTE))),
     ]:
-        refusal = process.verify(request, key, MS)
+        refusal = process.verify(request, key)
         assert len(refusal.message) <= 300
         assert KEY not in refusal.message and request.signature not in refusal.message
 

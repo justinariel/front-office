@@ -45,8 +45,16 @@ from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
 
-MAX_AGE_MS = 5 * 60 * 1000  # a request older than this is not run
-MAX_AHEAD_MS = 60 * 1000  # nor one dated further ahead than this (clock skew)
+# Freshness is judged on the row's own timestamps, never on when the worker happens to reach it
+# (a chat can queue behind a turn that runs for minutes). The hub's `requested_ms` is checked
+# against `created_at`, the database's clock when the row was filed: a signature is no standing
+# order, so one filed more than MAX_AGE_MS after it was made is refused, and so is one dated more
+# than MAX_AHEAD_MS ahead of the database (clock skew). Then the time in the queue, `created_at`
+# to the claim, is capped by kind: a decision is an instruction to act now, while a chat may
+# wait behind a long turn for about as long as the GM's own deadline.
+MAX_AGE_MS = 5 * 60 * 1000
+MAX_AHEAD_MS = 60 * 1000
+MAX_QUEUE_MS = {"decision": 5 * 60 * 1000, "chat": 10 * 60 * 1000}
 MAX_BODY = 2000  # characters in a chat message
 # A chat turn gets this long once it holds its conversation, and may wait this long for it behind
 # a turn that began earlier (a Discord message can run ten minutes). Each is under the 10-minute
@@ -85,9 +93,10 @@ def canonical_string(request: Request) -> str:
     )
 
 
-def verify(request: Request, key: str | None, now_ms: int) -> Result | None:
+def verify(request: Request, key: str | None) -> Result | None:
     """None when the request may run; otherwise how it is refused. Checked in this order: the
-    key is configured, the signature is the hub's, the request is recent."""
+    key is configured, the signature is the hub's, the verb is one the worker runs, the
+    signature was made close to when the row was filed, and the row did not wait too long."""
     if not key:
         return refuse("disabled", "Hub actions are off until HUB_REQUEST_KEY is set on the worker.")
     if request.kind not in ("decision", "chat"):
@@ -102,17 +111,24 @@ def verify(request: Request, key: str | None, now_ms: int) -> Result | None:
         # The table's check keeps this out today; the worker does not lean on it, because
         # decide() would otherwise approve anything that is not spelled "reject".
         return refuse("error", "The worker runs a decision only as exactly approve or reject.")
-    age = now_ms - request.requested_ms
-    if age > MAX_AGE_MS:
+    signed_before_filing = request.filed_ms - request.requested_ms
+    if signed_before_filing > MAX_AGE_MS:
         return refuse(
             "stale",
-            "The request was more than 5 minutes old when the worker got to it. Send it again.",
+            "The request was signed more than 5 minutes before it was filed. Send it again.",
         )
-    if -age > MAX_AHEAD_MS:
+    if -signed_before_filing > MAX_AHEAD_MS:
         return refuse(
             "stale",
-            "The request is dated more than a minute ahead of the worker's clock. "
+            "The request is dated more than a minute ahead of the database's clock. "
             "Check the hub's clock and send it again.",
+        )
+    limit = MAX_QUEUE_MS[request.kind]
+    if request.waited_ms > limit:
+        return refuse(
+            "stale",
+            f"The request waited more than {limit // 60_000} minutes for the worker. "
+            "Send it again.",
         )
     return None
 
@@ -286,9 +302,9 @@ def _report_chat_failure(mirror: _Mirror, target: ChatTarget, reason: str) -> No
 # ---- the cycle -----------------------------------------------------------------------------
 
 
-def run(request: Request, *, key: str | None, now_ms: int | None = None) -> Result:
+def run(request: Request, *, key: str | None) -> Result:
     """Verify, then run. A request always ends in a Result, never in an exception."""
-    refusal = verify(request, key, int(time.time() * 1000) if now_ms is None else now_ms)
+    refusal = verify(request, key)
     if refusal is not None:
         return refusal
     try:

@@ -33,6 +33,8 @@ from tests.unit.hub_support import (
     install_settings,
     make_team,
     messages,
+    minutes_ago,
+    ms_ago,
     now_ms,
     set_channel,
     settings,
@@ -253,6 +255,27 @@ def test_a_request_that_does_not_verify_is_not_mirrored_and_never_reaches_the_gm
     assert world.gm.calls == [] and world.discord.calls == []
 
 
+def test_a_chat_that_queued_behind_a_long_turn_is_not_stale_for_having_waited(world):
+    """Review 2026-10-10: the worker judged the age when it reached the row, so a message filed
+    behind a turn that ran for six minutes was refused as stale though the hub did nothing wrong."""
+    values = chat_values("Is he fine?", "tt", requested_ms=ms_ago(7))
+    request_id = add_request(**values, created_at=minutes_ago(7))
+    assert process.process_next("chat") is True
+    row = get_request(request_id)
+    assert (row.status, row.outcome) == ("done", "replied")
+    assert [c.text for c in world.gm.calls] == ["Is he fine?"]
+
+
+def test_a_chat_that_waited_longer_than_the_gms_own_deadline_is_refused_as_stale(world):
+    values = chat_values("Is he fine?", "tt", requested_ms=ms_ago(11))
+    request_id = add_request(**values, created_at=minutes_ago(11))
+    assert process.process_next("chat") is True
+    row = get_request(request_id)
+    assert (row.status, row.outcome) == ("failed", "stale")
+    assert "waited more than 10 minutes for the worker" in row.message
+    assert world.gm.calls == [] and world.discord.calls == []
+
+
 def test_without_a_key_chat_is_refused_as_disabled_and_nothing_is_posted(world, monkeypatch):
     install_settings(monkeypatch, settings(hub_request_key=None))
     row = chat_from_hub("hello", "tt")
@@ -449,6 +472,7 @@ def _signed(body: str) -> Request:
     """A chat request as the hub would sign it, built in memory (the table refuses some bodies)."""
     values = chat_values("placeholder")
     message = signing.chat_message(values["nonce"], values["requested_ms"], None, body)
+    now = datetime.now(UTC)
     return Request(
         id=99,
         nonce=values["nonce"],
@@ -460,6 +484,8 @@ def _signed(body: str) -> Request:
         body=body,
         requested_ms=values["requested_ms"],
         signature=signing.sign(KEY, message),
+        created_at=now,
+        claimed_at=now,
     )
 
 

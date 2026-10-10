@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
@@ -43,9 +43,23 @@ class Request:
     body: str | None
     requested_ms: int
     signature: str
+    created_at: datetime  # when the hub's function filed it: the database's clock, not the hub's
+    claimed_at: datetime  # when the worker took it: the database's clock again
+
+    @property
+    def filed_ms(self) -> int:
+        return _epoch_ms(self.created_at)
+
+    @property
+    def waited_ms(self) -> int:
+        """How long it sat in the queue. Both ends are the database's clock, so the answer does
+        not depend on the worker's clock or the hub's, nor on how long the worker was busy."""
+        return _epoch_ms(self.claimed_at) - _epoch_ms(self.created_at)
 
     @classmethod
     def from_row(cls, row: HubRequest) -> Request:
+        if row.claimed_at is None:
+            raise ValueError("a request is copied out only once it has been claimed")
         return cls(
             id=row.id,
             nonce=row.nonce,
@@ -57,7 +71,13 @@ class Request:
             body=row.body,
             requested_ms=row.requested_ms,
             signature=row.signature,
+            created_at=row.created_at,
+            claimed_at=row.claimed_at,
         )
+
+
+def _epoch_ms(moment: datetime) -> int:
+    return round(moment.timestamp() * 1000)
 
 
 @dataclass(frozen=True)
