@@ -4,9 +4,9 @@
 days, the jobs retried and gave up without a word, and the owner learned of it from a chat reply
 that said only "ModelHTTPError". A rejected or expired key, a missing permission, an empty balance,
 a hit spend limit or a missing model fails every call until a person acts, so each is reported in
-#ops with the owner tagged, in the provider's own words and with the fix, at most once an hour per
-provider; the first call that works again posts a recovery note. An hourly key check finds a dead
-key even when nothing else is running.
+#ops with the owner tagged, in the provider's own words and with the fix, again after 1, 2, 4 and
+8 hours and then twice a day while it lasts; the first call that works again posts a recovery
+note. An hourly key check finds a dead key even when nothing else is running.
 """
 
 from __future__ import annotations
@@ -25,7 +25,8 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 BLOCKING = frozenset({"auth", "permission", "billing", "limit", "model"})
-ALERT_EVERY = timedelta(hours=1)
+# Tag the owner again after 1, 2, 4, 8 hours, then every 12: loud at first, not all night.
+ALERT_FIRST, ALERT_MAX = timedelta(hours=1), timedelta(hours=12)
 NAMES = {"anthropic": "Anthropic", "openai": "OpenAI"}
 WHAT = {
     "auth": "rejected our API key (expired, revoked, or wrong)",
@@ -166,11 +167,10 @@ def note_failure(exc: BaseException, provider: str | None = None) -> Fault | Non
         with session_scope() as session:
             _locked(session, key)
             prev = get_setting(session, key) or {}
-            last = prev.get("alerted_at")
+            last, count = prev.get("alerted_at"), int(prev.get("alerts") or 0)
+            wait = min(ALERT_FIRST * 2 ** max(0, count - 1), ALERT_MAX)
             due = (
-                not last
-                or prev.get("kind") != f.kind
-                or now - datetime.fromisoformat(last) >= ALERT_EVERY
+                not last or prev.get("kind") != f.kind or now - datetime.fromisoformat(last) >= wait
             )
             set_setting(
                 session,
@@ -181,6 +181,7 @@ def note_failure(exc: BaseException, provider: str | None = None) -> Fault | Non
                     "message": f.message,
                     "since": prev.get("since") or now.isoformat(),
                     "alerted_at": now.isoformat() if due else last,
+                    "alerts": count + 1 if due else count,
                 },
             )
     except Exception as e:  # noqa: BLE001

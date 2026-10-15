@@ -118,18 +118,27 @@ def test_a_dead_key_tags_the_owner_once_an_hour_then_says_when_it_is_back(alerts
     assert alerts[0].startswith("<@7> Anthropic rejected our API key")
     assert "FO_ANTHROPIC_API_KEY" in alerts[0] and "invalid x-api-key" in alerts[0]
 
-    with session_scope() as s:  # an hour later the next failure reminds the owner
-        state = get_setting(s, "provider_fault:anthropic")
-        state["alerted_at"] = (datetime.now(UTC) - timedelta(hours=1, minutes=1)).isoformat()
-        from front_office.db.session import set_setting
+    from front_office.db.session import set_setting
 
-        set_setting(s, "provider_fault:anthropic", state)
+    def age_last_alert(by):
+        with session_scope() as s:
+            state = get_setting(s, "provider_fault:anthropic")
+            state["alerted_at"] = (datetime.now(UTC) - by).isoformat()
+            set_setting(s, "provider_fault:anthropic", state)
+
+    age_last_alert(timedelta(hours=1, minutes=1))  # an hour on: remind the owner
     ph.note_failure(_err(401, EXPIRED))
     assert len(alerts) == 2
+    age_last_alert(timedelta(hours=1, minutes=1))  # the next reminder waits two hours
+    ph.note_failure(_err(401, EXPIRED))
+    assert len(alerts) == 2
+    age_last_alert(timedelta(hours=2, minutes=1))
+    ph.note_failure(_err(401, EXPIRED))
+    assert len(alerts) == 3
 
     ph.note_ok("anthropic")
     ph.note_ok("anthropic")
-    assert len(alerts) == 3 and alerts[2].startswith("Anthropic is answering again")
+    assert len(alerts) == 4 and alerts[3].startswith("Anthropic is answering again")
 
 
 def test_transient_errors_alert_nobody(alerts):

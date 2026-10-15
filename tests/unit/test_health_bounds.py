@@ -312,3 +312,36 @@ def test_jobs_that_keep_failing_tag_the_owner(engine, monkeypatch):
     assert len(failing) == 1 and failing[0].startswith("<@7> watchdog: 4 background jobs")
     assert "gm_notes x2" in failing[0] and "invalid x-api-key" in failing[0]
     assert "Traceback" not in failing[0]
+
+
+def test_failing_jobs_from_an_announced_dead_key_are_not_tagged_twice(engine, monkeypatch):
+    from front_office.db.models import Job
+    from front_office.db.session import session_scope, set_setting
+
+    now = datetime.now(UTC)
+    with session_scope() as s:
+        set_setting(s, "provider_fault:anthropic", {"kind": "auth", "since": now.isoformat()})
+        for i in range(3):
+            s.add(
+                Job(
+                    kind="briefing",
+                    payload={},
+                    idempotency_key=f"announced-{i}",
+                    status="failed",
+                    last_error="ModelHTTPError: status_code: 401",
+                    finished_at=now,
+                )
+            )
+    posts = []
+    monkeypatch.setattr(check, "post", posts.append)
+    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
+    monkeypatch.setenv("FO_DISCORD_OWNER_ID", "7")
+    try:
+        check.main()
+    finally:
+        with session_scope() as s:
+            s.execute(text("delete from jobs where idempotency_key like 'announced-%'"))
+            s.execute(text("delete from settings where key like 'provider_fault:%'"))
+            s.execute(text("delete from watchdog_alerts"))
+    failing = [p for p in posts if "background jobs failed" in p]
+    assert failing and failing[0].startswith("watchdog: 3 background jobs")

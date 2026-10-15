@@ -300,6 +300,15 @@ def first_line(error: str | None) -> str:
     return re.sub(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}", r"\1…", line)[:160]
 
 
+def provider_fault_announced(conn) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select count(*) from settings where key like 'provider_fault:%%' "
+            "and value->>'v' is not null and value->'v' <> 'null'::jsonb"
+        )
+        return bool(cur.fetchone()[0])
+
+
 def owner_tag(conn) -> str:
     owner = os.environ.get("FO_DISCORD_OWNER_ID")
     if not owner:
@@ -427,9 +436,12 @@ def main() -> int:
     with conn:
         conditions = find_conditions(conn)
         tag = owner_tag(conn) if TAG_OWNER & set(conditions) else ""
+        announced = provider_fault_announced(conn)
         for key, text in conditions.items():
             if should_post(conn, key):
-                post(f"{tag if key in TAG_OWNER else ''}watchdog: {text}")
+                # A dead model key fails every job; the worker already tagged the owner for it.
+                tagged = key in TAG_OWNER and not (key == "failing_jobs" and announced)
+                post(f"{tag if tagged else ''}watchdog: {text}")
         for key in clear_resolved(conn, set(conditions)):
             post(f"watchdog: {key} recovered")
     print(f"watchdog ok; conditions: {list(conditions) or 'none'}")
