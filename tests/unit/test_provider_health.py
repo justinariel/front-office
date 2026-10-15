@@ -12,6 +12,8 @@ from pydantic_ai.exceptions import ModelHTTPError
 from sqlalchemy import text
 
 from front_office.agents import provider_health as ph
+from front_office.db.session import get_setting as get_setting_
+from front_office.db.session import session_scope as session_scope_
 
 EXPIRED = {
     "type": "error",
@@ -242,12 +244,37 @@ def test_a_fault_the_key_check_found_is_cleared_by_it(alerts, monkeypatch):
 
 
 def test_a_missing_model_clears_only_when_that_model_answers(alerts):
-    ph.note_failure(_err(404, {"error": {"message": "model: claude-sonnet-9"}}, "claude-sonnet-9"))
-    assert "Every call to claude-sonnet-9 fails" in alerts[0] and "ROLE_MODELS" in alerts[0]
-    ph.note_ok("anthropic", model="claude-opus-5-5")
-    assert _fault()["kind"] == "model"
-    ph.note_ok("anthropic", model="claude-sonnet-9-20261001")
-    assert _fault() is None
+    """claude-sonnet-5 (a fallback) is a prefix of claude-sonnet-5-5 and is not the same model."""
+    gone = {"error": {"type": "not_found_error", "message": "model: claude-sonnet-5"}}
+    ph.note_failure(_err(404, gone, "claude-sonnet-5"))
+    assert "Every call to claude-sonnet-5 fails" in alerts[0]
+    assert "the fallback for personnel" in alerts[0] and "ROLE_FALLBACKS" in alerts[0]
+    assert "GM chat are down" not in alerts[0], "one model, not the whole provider"
+    line = ph.describe(_err(404, gone, "claude-sonnet-5"))
+    assert "Every call to claude-sonnet-5 fails" in line and "Every Anthropic job" not in line
+    for served in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5-20260801"):
+        ph.note_ok("anthropic", model=served)
+        assert _fault()["kind"] == "model", served
+    ph.note_ok("anthropic", model="claude-sonnet-5-20250929")
+    assert _fault() is None and alerts[-1].startswith("Anthropic is answering again")
+
+
+def test_a_missing_model_no_role_uses_any_more_clears_on_the_next_answer(alerts, monkeypatch):
+    """The alert's fix is to point ROLE_MODELS at another model; the old one is never called
+    again, so the fault cannot wait for it to answer."""
+    from front_office.agents import base
+
+    monkeypatch.setitem(base.ROLE_MODELS, "reviewer", "openai:gpt-6.2-sol")
+    ph.note_failure(_err(404, {"error": {"message": "no such model"}}, "gpt-6.2-sol"))
+    with session_scope_() as s:
+        assert get_setting_(s, "provider_fault:openai")["model"] == "gpt-6.2-sol"
+    ph.note_ok("openai", model="gpt-6-luna")
+    with session_scope_() as s:
+        assert get_setting_(s, "provider_fault:openai")["kind"] == "model", "still configured"
+    monkeypatch.setitem(base.ROLE_MODELS, "reviewer", "openai:gpt-6.1-sol")  # the fix, deployed
+    ph.note_ok("openai", model="gpt-6.1-sol")
+    with session_scope_() as s:
+        assert get_setting_(s, "provider_fault:openai") is None
 
 
 def test_a_call_that_began_before_the_last_failure_proves_nothing(alerts):

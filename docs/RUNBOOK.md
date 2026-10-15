@@ -104,7 +104,11 @@ uv run fo execute-mode lineup live   # per category: lineup | add_drop | waiver;
   each start, and posts "is answering again" once a real call works (the key check alone clears only
   a rejected key; credit and limits need a call that goes through).
 - The watchdog's "background jobs failed for good" counts failures other than a provider refusing us
-  and the kickoff polls; `!health` lists all of them.
+  and the kickoff lane's jobs; `!health` lists all of them. "kickoff status checks failed" and "T-20
+  policy check failed" are the kickoff lane: check the lineup in ESPN by hand before kickoff.
+- "does not have the model we asked for" names the model and the roles on it: set a model the account
+  has in `ROLE_MODELS` or `ROLE_FALLBACKS` (`src/front_office/agents/base.py`) and deploy. The fault
+  clears on the next answer once no role uses the old model.
 
 ## 8. The owner's hub (Pure80)
 

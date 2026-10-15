@@ -46,3 +46,20 @@ def test_health_names_a_dead_key_a_stuck_job_and_what_failed(db):
     assert "roster_scan (general" in out and "briefing x1" in out
     assert "Failed for good, last 24h: 3. gm_notes x3 (ModelHTTPError: status_code: 401)" in out
     assert "Traceback" not in out
+
+
+def test_health_shows_one_missing_model_as_that_model_not_the_provider(db):
+    set_setting(
+        db,
+        "provider_fault:openai",
+        {
+            "kind": "model",
+            "status": 404,
+            "message": "no such model",
+            "model": "gpt-6.2-sol",
+            "since": datetime.now(UTC).isoformat(),
+        },
+    )
+    db.flush()
+    out = health(db)
+    assert "OpenAI: gpt-6.2-sol unavailable since" in out and "OpenAI: DOWN" not in out

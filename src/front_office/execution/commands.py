@@ -138,7 +138,7 @@ def _short(text: str | None, n: int = 90) -> str:
 def health(session) -> str:
     """What is working, what is failing and why, in one message (D57): the provider's own words
     for a dead key, what each job lane is doing, and what failed for good today."""
-    from front_office.agents.provider_health import NAMES, WHAT
+    from front_office.agents.provider_health import NAMES, PER_MODEL, WHAT
 
     now = datetime.now(UTC)
     tz = ZoneInfo(get_settings().timezone)
@@ -156,8 +156,10 @@ def health(session) -> str:
         fault = s.get(f"provider_fault:{provider}")
         if fault:
             since = datetime.fromisoformat(fault["since"]).astimezone(tz)
+            model = fault.get("model") if fault.get("kind") in PER_MODEL else None
+            down = f"{model} unavailable" if model else "DOWN"
             lines.append(
-                f"{NAMES[provider]}: DOWN since {since:%b %d %-I:%M %p}. It "
+                f"{NAMES[provider]}: {down} since {since:%b %d %-I:%M %p}. It "
                 f"{WHAT.get(fault['kind'], 'refuses us')} ({fault['status']}: "
                 f"{_short(fault['message'], 120)}). Last answer {_ago(last_ok, now)}."
             )

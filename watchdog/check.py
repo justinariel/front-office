@@ -25,24 +25,58 @@ BACKOFF_BASE = timedelta(minutes=2)
 BACKOFF_MAX = timedelta(minutes=60)
 GATEWAY_MAX_AGE = timedelta(minutes=5)
 # Background jobs that keep failing (D57): a dead model key failed every job for three days and
-# nobody was told. Three final failures in six hours, the latest within the hour, is a pattern,
-# not a blip, and not a burst that has already stopped.
+# nobody was told. Three final failures in six hours is a pattern, not a blip. A new alert needs
+# one within the hour, so a burst that already stopped is not news; an open one stays while the
+# latest is under three hours old, since jobs that run hourly fail about an hour apart and would
+# otherwise post "recovered" and tag the owner afresh every hour.
 FAILED_WINDOW = timedelta(hours=6)
-FAILED_RECENT = timedelta(hours=1)
+FAILED_OPEN = timedelta(hours=1)
+FAILED_KEEP = timedelta(hours=3)
 FAILED_THRESHOLD = 3
-# Kickoff-lane polls run every few minutes and have their own alerts (D53); a miss is not news.
-POLLING_KINDS = frozenset({"status_check", "policy_check"})
+# The kickoff lane's jobs have rules of their own (D53): status checks run every 30 seconds per
+# team, so a few misses mean nothing but a run of them means inactive starters go unseen; the
+# T-20 policy check runs once per card, so a single failure matters.
+STATUS_CHECK_WINDOW = timedelta(minutes=15)
+STATUS_CHECK_THRESHOLD = 5
+POLICY_CHECK_WINDOW = timedelta(hours=1)
+KICKOFF_KINDS = ("status_check", "policy_check")
 # A model provider refusing us: the worker tags the owner for it, with the provider's words and
 # the fix (agents/provider_health.py), and says when it is back; counting the jobs it fails would
-# say the same thing again and keep saying it for hours after the fix.
+# say the same thing again and keep saying it for hours after the fix. These are the worker's own
+# words for a blocking fault (provider_health.classify; a test holds the two lists together), so
+# what is left out here is exactly what the worker alerts on.
+REFUSAL_WORDS = (
+    "credit balance",
+    "insufficient_quota",
+    "billing",
+    "usage limit",
+    "spend limit",
+    "spending limit",
+    "account_deactivated",
+    "account has been deactivated",
+    "account has been disabled",
+    "account is disabled",
+    "organization has been disabled",
+    "organization is disabled",
+    "organization has been deactivated",
+)
 PROVIDER_REFUSAL = re.compile(
     r"^ModelHTTPError: status_code: (401|403|404),"
-    r"|^ModelHTTPError: .*(credit balance|usage limit|spend limit|spending limit|"
-    r"insufficient_quota|billing|deactivated|disabled)",
+    r"|^ModelHTTPError: .*(" + "|".join(re.escape(w) for w in REFUSAL_WORDS) + ")",
     re.IGNORECASE,
 )
 # Conditions the owner must hear about on the phone: tag the owner. The rest stay in #ops.
-TAG_OWNER = frozenset({"heartbeat", "gateway", "failing_jobs", "gm_history", "stuck_sent"})
+TAG_OWNER = frozenset(
+    {
+        "heartbeat",
+        "gateway",
+        "failing_jobs",
+        "status_checks",
+        "policy_check",
+        "gm_history",
+        "stuck_sent",
+    }
+)
 # Within one episode the alert repeats up to hourly; the tag (the phone buzz) comes when it starts,
 # then 1, 2, 4 and 8 hours in, then every 12 hours.
 TAG_AT = (timedelta(hours=1), timedelta(hours=2), timedelta(hours=4), timedelta(hours=8))
@@ -125,24 +159,35 @@ def webhook_url() -> str | None:
     return _HOOK
 
 
-def post(content: str) -> None:
+def post(content: str) -> bool:
+    """Post to #ops through the bot, else the webhook. Whether it got there; never raises."""
     route = bot_route()
     if route:
         token, cid = route
-        r = httpx.post(
-            f"https://discord.com/api/v10/channels/{cid}/messages",
-            headers={"Authorization": f"Bot {token}"},
-            json={"content": f"**Watchdog**\n{content}"[:2000]},
-            timeout=15,
-        )
-        if r.status_code < 300:
-            return
-        print(f"[bot post failed {r.status_code}] falling back to webhook")
+        try:
+            r = httpx.post(
+                f"https://discord.com/api/v10/channels/{cid}/messages",
+                headers={"Authorization": f"Bot {token}"},
+                json={"content": f"**Watchdog**\n{content}"[:2000]},
+                timeout=15,
+            )
+            if r.status_code < 300:
+                return True
+            print(f"[bot post failed {r.status_code}] falling back to webhook")
+        except httpx.HTTPError as e:
+            print(f"[bot post failed] {type(e).__name__}: {e}; falling back to webhook")
     hook = webhook_url()
     if not hook:
         print(f"[no route] {content}")
-        return
-    httpx.post(hook, json={"content": content[:1900], "username": "Watchdog"}, timeout=15)
+        return False
+    try:
+        r = httpx.post(hook, json={"content": content[:1900], "username": "Watchdog"}, timeout=15)
+    except httpx.HTTPError as e:
+        print(f"[webhook post failed] {type(e).__name__}: {e}")
+        return False
+    if r.status_code >= 300:
+        print(f"[webhook post failed {r.status_code}]")
+    return r.status_code < 300
 
 
 def snowflake_time(snowflake: int | str) -> datetime:
@@ -318,16 +363,17 @@ def first_line(error: str | None) -> str:
     return re.sub(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}", r"\1…", line)[:160]
 
 
-def failing_jobs(rows: list[tuple], now: datetime) -> str | None:
-    """rows: (kind, finished_at, last_error) of jobs failed for good in the window, newest
-    first. A pattern of failures the owner has not already been told about, or None."""
+def failing_jobs(rows: list[tuple], now: datetime, ongoing: bool = False) -> str | None:
+    """rows: (kind, finished_at, last_error) of jobs other than the kickoff lane's that failed for
+    good in the window, newest first. A pattern of failures the owner has not already been told
+    about, or None. `ongoing`: the alert is already open."""
     kept = [
         (kind, at, err)
         for kind, at, err in rows
-        if kind not in POLLING_KINDS
-        and not PROVIDER_REFUSAL.search((err or "").strip().split("\n", 1)[0])
+        if not PROVIDER_REFUSAL.search((err or "").strip().split("\n", 1)[0])
     ]
-    if len(kept) < FAILED_THRESHOLD or now - kept[0][1] > FAILED_RECENT:
+    recent = FAILED_KEEP if ongoing else FAILED_OPEN
+    if len(kept) < FAILED_THRESHOLD or now - kept[0][1] > recent:
         return None
     by_kind: dict[str, list] = {}
     for kind, _, err in kept:
@@ -393,14 +439,39 @@ def find_conditions(conn) -> dict[str, str]:
                 f"{stalled} execution job(s) stalled after a lease expired; reconciliation needed"
             )
 
+        cur.execute("select 1 from watchdog_alerts where key = 'failing_jobs'")
+        ongoing = cur.fetchone() is not None
         cur.execute(
-            "select kind, finished_at, last_error from jobs "
-            "where status = 'failed' and finished_at > %s order by finished_at desc limit 500",
-            (now - FAILED_WINDOW,),
+            "select kind, finished_at, last_error from jobs where status = 'failed' "
+            "and finished_at > %s and kind <> all(%s) order by finished_at desc limit 2000",
+            (now - FAILED_WINDOW, list(KICKOFF_KINDS)),
         )
-        failing = failing_jobs(cur.fetchall(), now)
+        failing = failing_jobs(cur.fetchall(), now, ongoing)
         if failing:
             found["failing_jobs"] = failing
+
+        cur.execute(
+            "select count(*), (array_agg(last_error order by finished_at desc))[1] from jobs "
+            "where kind = 'status_check' and status = 'failed' and finished_at > %s",
+            (now - STATUS_CHECK_WINDOW,),
+        )
+        n, err = cur.fetchone()
+        if n >= STATUS_CHECK_THRESHOLD:
+            found["status_checks"] = (
+                f"{n} kickoff status checks failed in the last 15 minutes ({first_line(err)}): "
+                "a starter ruled out near kickoff may not be caught"
+            )
+        cur.execute(
+            "select count(*), (array_agg(last_error order by finished_at desc))[1] from jobs "
+            "where kind = 'policy_check' and status = 'failed' and finished_at > %s",
+            (now - POLICY_CHECK_WINDOW,),
+        )
+        n, err = cur.fetchone()
+        if n:
+            found["policy_check"] = (
+                f"{n} T-20 policy check(s) failed in the last hour ({first_line(err)}): an OUT "
+                "starter may still be in the lineup; check the card in Discord"
+            )
 
         cur.execute(
             "select id, sent_at from executions where state = 'sent' and sent_at < %s",
@@ -422,8 +493,9 @@ def tags_passed(age: timedelta) -> int:
     return 1 + later
 
 
-def post_due(conn, key: str) -> tuple[bool, bool]:
-    """(post now, tag the owner in it): posts back off to hourly, tags to twice a day."""
+def post_due(conn, key: str) -> tuple[bool, bool, tuple | None]:
+    """(post now, tag the owner in it, what to put back if the post fails): posts back off to
+    hourly, tags to twice a day."""
     now = datetime.now(UTC)
     with conn.cursor() as cur:
         cur.execute(
@@ -437,7 +509,7 @@ def post_due(conn, key: str) -> tuple[bool, bool]:
                 "values (%s, %s, %s, 1)",
                 (key, now, now),
             )
-            return True, True
+            return True, True, None
         first_seen, last_posted, count = row
         wait = min(BACKOFF_BASE * (2 ** max(0, count - 1)), BACKOFF_MAX)
         if last_posted is None or now - last_posted >= wait:
@@ -446,8 +518,21 @@ def post_due(conn, key: str) -> tuple[bool, bool]:
                 (now, key),
             )
             before = tags_passed(last_posted - first_seen) if last_posted else 0
-            return True, tags_passed(now - first_seen) > before
-    return False, False
+            return True, tags_passed(now - first_seen) > before, (last_posted, count)
+    return False, False, None
+
+
+def unpost(conn, key: str, before: tuple | None) -> None:
+    """The post did not get through: put the alert back as it was, so the next run (two minutes
+    on) sends it again, with the owner's tag if this one carried it."""
+    with conn.cursor() as cur:
+        if before is None:
+            cur.execute("delete from watchdog_alerts where key = %s", (key,))
+        else:
+            cur.execute(
+                "update watchdog_alerts set last_posted_at = %s, count = %s where key = %s",
+                (*before, key),
+            )
 
 
 def clear_resolved(conn, active: set[str]) -> list[str]:
@@ -474,9 +559,9 @@ def main() -> int:
         conditions = find_conditions(conn)
         tag = owner_tag(conn) if TAG_OWNER & set(conditions) else ""
         for key, text in conditions.items():
-            due, tag_due = post_due(conn, key)
-            if due:
-                post(f"{tag if key in TAG_OWNER and tag_due else ''}watchdog: {text}")
+            due, tag_due, before = post_due(conn, key)
+            if due and not post(f"{tag if key in TAG_OWNER and tag_due else ''}watchdog: {text}"):
+                unpost(conn, key, before)
         for key in clear_resolved(conn, set(conditions)):
             post(f"watchdog: {key} recovered")
     print(f"watchdog ok; conditions: {list(conditions) or 'none'}")

@@ -60,6 +60,10 @@ FIX = {
     ),
 }
 _KEY_LIKE = re.compile(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}")
+# The provider's words for each fault; watchdog/check.py keeps the same list so that what it
+# leaves to these alerts is exactly what they cover (a test holds the two together).
+BILLING_WORDS = ("credit balance", "insufficient_quota", "billing")
+LIMIT_WORDS = ("usage limit", "spend limit", "spending limit")
 _DISABLED = (
     "account_deactivated",
     "account has been deactivated",
@@ -139,9 +143,9 @@ def classify(exc: BaseException, provider: str | None = None) -> Fault | None:
         kind = "permission"
     elif status == 404:
         kind = "model"
-    elif "credit balance" in low or "insufficient_quota" in low or "billing" in low:
+    elif any(w in low for w in BILLING_WORDS):
         kind = "billing"
-    elif "usage limit" in low or "spend limit" in low or "spending limit" in low:
+    elif any(w in low for w in LIMIT_WORDS):
         kind = "limit"
     elif status == 429:
         kind = "rate"
@@ -165,10 +169,13 @@ def describe(exc: BaseException) -> str | None:
             return None
         name = NAMES.get(f.provider, "The model service")
         if f.blocking:
-            every = f"Every {name} job" if f.provider in NAMES else "Every job on it"
+            if f.kind in PER_MODEL and f.model:
+                every = f"Every call to {f.model} fails"
+            else:
+                every = f"Every {name} job is down" if f.provider in NAMES else "Every job on it"
             return (
-                f"{name} {WHAT[f.kind]} ({_said(f, 110)}). {every} is down until that's "
-                "fixed; the fix is in #ops."
+                f"{name} {WHAT[f.kind]} ({_said(f, 100)}). {every} until that's fixed; the fix "
+                "is in #ops."
             )
         return f"{name} returned an error ({_said(f, 150)}). Ask again in a minute."
     except Exception:  # noqa: BLE001 - a reply that explains nothing beats no reply
@@ -222,10 +229,32 @@ def _unsend(key: str, alerted_at: str, prev: dict) -> None:
 def _fix(f: Fault) -> str:
     if f.kind == "model":
         return (
-            f"use a model the account has (ROLE_MODELS in src/front_office/agents/base.py; "
-            f"{FIX.get(f.provider, 'the provider console')})"
+            "set a model the account has in ROLE_MODELS or ROLE_FALLBACKS "
+            f"(src/front_office/agents/base.py; {FIX.get(f.provider, 'the provider console')})"
         )
     return FIX.get(f.provider, "the provider console")
+
+
+def _roles_on(model: str) -> tuple[list[str], list[str]]:
+    """The roles that run on `model`, as their model and as their fallback."""
+    from front_office.agents.base import ROLE_FALLBACKS, ROLE_MODELS
+
+    def on(table: dict[str, str]) -> list[str]:
+        return [role for role, spec in table.items() if _same_model(spec.split(":", 1)[1], model)]
+
+    return on(ROLE_MODELS), on(ROLE_FALLBACKS)
+
+
+def _what_stops(f: Fault, name: str) -> str:
+    if f.kind in PER_MODEL and f.model:
+        primary, fallback = _roles_on(f.model)
+        uses = [f"the model for {', '.join(primary)}"] if primary else []
+        uses += [f"the fallback for {', '.join(fallback)}"] if fallback else []
+        return (
+            f"Every call to {f.model} fails until this is fixed; it is "
+            f"{' and '.join(uses) or 'not set for any role now'}"
+        )
+    return f"Every {name} call fails until this is fixed, so {_impact(f.provider)} are down"
 
 
 def note_failure(
@@ -265,20 +294,26 @@ def note_failure(
         return f
     if due:
         name = NAMES.get(f.provider, f.provider)
-        calls = f"call to {f.model}" if f.kind in PER_MODEL and f.model else f"{name} call"
         sent = _post(
-            f"{_owner_tag()}{name} {WHAT[f.kind]} ({_said(f)}). Every {calls} fails until this "
-            f"is fixed, so {_impact(f.provider)} are down. Fix: {_fix(f)}. Render restarts the "
-            "worker when a variable is saved."
+            f"{_owner_tag()}{name} {WHAT[f.kind]} ({_said(f)}). {_what_stops(f, name)}. Fix: "
+            f"{_fix(f)}. Render restarts the worker when a variable is saved."
         )
         if not sent:
             _unsend(key, now.isoformat(), prev)
     return f
 
 
+_SNAPSHOT = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2})$")
+
+
 def _same_model(a: str | None, b: str | None) -> bool:
-    # The served name can carry a dated suffix the requested name does not.
-    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+    """The same model, allowing only the dated snapshot suffix a served name can carry: a fallback
+    (claude-sonnet-5) is a prefix of its primary (claude-sonnet-5-5) and is not the same model."""
+    return bool(a and b) and _SNAPSHOT.sub("", a) == _SNAPSHOT.sub("", b)
+
+
+def _configured(model: str) -> bool:
+    return any(_roles_on(model))
 
 
 def _disproves(prev: dict, *, model: str | None, started: datetime | None, probe: bool) -> bool:
@@ -286,9 +321,12 @@ def _disproves(prev: dict, *, model: str | None, started: datetime | None, probe
     last = prev.get("last_failed_at")
     if started is not None and last and started <= datetime.fromisoformat(last):
         return False  # it began before the latest failure, so it may have beaten the fault
+    per_model = prev.get("kind") in PER_MODEL and prev.get("model")
+    if per_model and not _configured(prev["model"]):
+        return True  # the fix the alert gives: no role is set to that model any more
     if probe:
         return prev.get("kind") in PROBE_PROVES or bool(prev.get("via_probe"))
-    if prev.get("kind") in PER_MODEL and prev.get("model"):
+    if per_model:
         return _same_model(model, prev["model"])
     return True
 
