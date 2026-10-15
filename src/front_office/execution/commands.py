@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from front_office.chat.conversation import ConversationBusy, conversation_turn
-from front_office.db.models import Conversation, Execution, Heartbeat, Proposal, Team
+from front_office.db.models import (
+    AgentReport,
+    Conversation,
+    Execution,
+    Heartbeat,
+    HubRequest,
+    Job,
+    Proposal,
+    Team,
+)
 from front_office.db.session import all_settings, session_scope, set_setting
-from front_office.jobs.queue import NORMAL, enqueue
+from front_office.jobs.queue import FAST_KINDS, NORMAL, enqueue
+from front_office.settings import get_settings
 
 CATEGORIES = ("lineup", "add_drop", "waiver")
 # !reset waits this long for a turn that is finishing, then declines (it never waits out a turn).
 RESET_WAIT_SECONDS = 5
 
-HELP = "Commands: !status, !kill on|off, !mode <category> <shadow|live>, !propose, !reset"
+HELP = "Commands: !status, !health, !kill on|off, !mode <category> <shadow|live>, !propose, !reset"
 
 
 def _reset(channel_id: int | None) -> str:
@@ -74,6 +85,8 @@ def owner_command(text: str, channel_id: int | None = None) -> str:
                 f"heartbeat {age}s ago · open cards {len(open_props)} · "
                 f"unsettled executions {len(unsettled)}"
             )
+        if cmd == "health":
+            return health(session)
         if cmd == "kill" and args and args[0] in ("on", "off"):
             set_setting(session, "kill_switch", args[0] == "on")
             return f"kill switch {args[0]}"
@@ -102,3 +115,93 @@ def owner_command(text: str, channel_id: int | None = None) -> str:
                 )
             return f"lineup check queued for {', '.join(slugs)}"
     return HELP
+
+
+def _ago(then: datetime | None, now: datetime) -> str:
+    if then is None:
+        return "never"
+    secs = int((now - then).total_seconds())
+    if secs < 120:
+        return f"{secs}s ago"
+    if secs < 7200:
+        return f"{secs // 60}m ago"
+    if secs < 172800:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _short(text: str | None, n: int = 90) -> str:
+    line = text.strip().splitlines()[0] if text and text.strip() else "no error recorded"
+    return line if len(line) <= n else line[: n - 1] + "…"
+
+
+def health(session) -> str:
+    """What is working, what is failing and why, in one message (D57): the provider's own words
+    for a dead key, what each job lane is doing, and what failed for good today."""
+    from front_office.agents.provider_health import NAMES, WHAT
+
+    now = datetime.now(UTC)
+    tz = ZoneInfo(get_settings().timezone)
+    s = all_settings(session)
+    beat = session.execute(select(func.max(Heartbeat.last_beat_at))).scalar()
+    gateway = s.get("discord:gateway_ok_at")
+    lines = [
+        f"Worker: heartbeat {_ago(beat, now)} · Discord gateway "
+        f"{_ago(datetime.fromisoformat(gateway), now) if gateway else 'not recorded'}"
+    ]
+    for provider in ("anthropic", "openai"):
+        last_ok = session.execute(
+            select(func.max(AgentReport.created_at)).where(AgentReport.provider == provider)
+        ).scalar()
+        fault = s.get(f"provider_fault:{provider}")
+        if fault:
+            since = datetime.fromisoformat(fault["since"]).astimezone(tz)
+            lines.append(
+                f"{NAMES[provider]}: DOWN since {since:%b %d %-I:%M %p}. It "
+                f"{WHAT.get(fault['kind'], 'refuses us')} ({fault['status']}: "
+                f"{_short(fault['message'], 120)}). Last answer {_ago(last_ok, now)}."
+            )
+        else:
+            lines.append(f"{NAMES[provider]}: ok · last answer {_ago(last_ok, now)}")
+    running = session.execute(select(Job).where(Job.status == "running")).scalars().all()
+    lanes = [
+        f"{j.kind} ({'kickoff lane' if j.kind in FAST_KINDS else 'general'}, queued "
+        f"{_ago(j.created_at, now)})"
+        for j in running
+    ]
+    lines.append("Running: " + (", ".join(lanes) if lanes else "nothing"))
+    queued = session.execute(
+        select(Job.kind, func.count()).where(Job.status == "queued").group_by(Job.kind)
+    ).all()
+    if queued:
+        lines.append("Queued: " + ", ".join(f"{k} x{n}" for k, n in queued))
+    failed = session.execute(
+        select(Job.kind, func.count(), func.max(Job.finished_at))
+        .where(Job.status == "failed", Job.finished_at > now - timedelta(hours=24))
+        .group_by(Job.kind)
+        .order_by(func.count().desc())
+    ).all()
+    if failed:
+        parts = []
+        for kind, n, _ in failed[:4]:
+            err = session.execute(
+                select(Job.last_error)
+                .where(Job.kind == kind, Job.status == "failed")
+                .order_by(Job.finished_at.desc())
+                .limit(1)
+            ).scalar()
+            parts.append(f"{kind} x{n} ({_short(err)})")
+        total = sum(n for _, n, _ in failed)
+        lines.append(f"Failed for good, last 24h: {total}. " + "; ".join(parts))
+    else:
+        lines.append("Failed for good, last 24h: none")
+    hub_working = session.execute(
+        select(func.count()).select_from(HubRequest).where(HubRequest.status == "working")
+    ).scalar()
+    hub_failed = session.execute(
+        select(func.count())
+        .select_from(HubRequest)
+        .where(HubRequest.status == "failed", HubRequest.created_at > now - timedelta(hours=24))
+    ).scalar()
+    lines.append(f"Hub: {hub_working} working · {hub_failed} failed in 24h")
+    return "\n".join(f"• {line}" for line in lines)[:1900]

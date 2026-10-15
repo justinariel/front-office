@@ -277,3 +277,38 @@ def test_gateway_lifecycle_lines_reach_the_logs():
     configure_logging()
     assert logging.getLogger("discord.gateway").getEffectiveLevel() == logging.INFO
     assert logging.getLogger("discord.http").getEffectiveLevel() == logging.ERROR
+
+
+def test_jobs_that_keep_failing_tag_the_owner(engine, monkeypatch):
+    """2026-10-12: a dead model key failed every job for three days and the watchdog was quiet."""
+    from front_office.db.models import Job
+    from front_office.db.session import session_scope
+
+    now = datetime.now(UTC)
+    err = "ModelHTTPError: status_code: 401, model_name: claude-sonnet-5-5, body: invalid x-api-key"
+    with session_scope() as s:
+        for i, kind in enumerate(["briefing", "gm_notes", "gm_notes", "roster_scan"]):
+            s.add(
+                Job(
+                    kind=kind,
+                    payload={},
+                    idempotency_key=f"dead-key-{i}",
+                    status="failed",
+                    last_error=err + "\nTraceback (most recent call last): ...",
+                    finished_at=now - timedelta(minutes=10 * i),
+                )
+            )
+    posts = []
+    monkeypatch.setattr(check, "post", posts.append)
+    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
+    monkeypatch.setenv("FO_DISCORD_OWNER_ID", "7")
+    try:
+        assert check.main() == 0
+    finally:
+        with session_scope() as s:
+            s.execute(text("delete from jobs where idempotency_key like 'dead-key-%'"))
+            s.execute(text("delete from watchdog_alerts"))
+    failing = [p for p in posts if "background jobs failed" in p]
+    assert len(failing) == 1 and failing[0].startswith("<@7> watchdog: 4 background jobs")
+    assert "gm_notes x2" in failing[0] and "invalid x-api-key" in failing[0]
+    assert "Traceback" not in failing[0]

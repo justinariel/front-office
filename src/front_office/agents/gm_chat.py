@@ -806,7 +806,15 @@ def _run_turn(
             prompt, deps=deps, message_history=h, model_settings=settings, cancellation_token=cancel
         )
 
-    result = _run_with_recovery(run_once, history)
+    from front_office.agents.provider_health import note_failure, note_ok
+
+    provider = ROLE_MODELS["gm"].split(":", 1)[0]
+    try:
+        result = _run_with_recovery(run_once, history)
+    except ModelHTTPError as e:
+        note_failure(e, provider)  # a dead key or empty balance reaches #ops, not just this chat
+        raise
+    note_ok(provider)
     if not (result.output or "").strip():
         # Whitespace counts as text to pydantic-ai, so no retry happened; Discord rejects a
         # blank message, and a stored whitespace block makes the next turn a 400. Fail loudly

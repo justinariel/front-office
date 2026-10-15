@@ -14,6 +14,7 @@ from typing import Any
 from pydantic_ai import Agent, ToolOutput
 from pydantic_ai.exceptions import ModelHTTPError
 
+from front_office.agents.provider_health import note_failure, note_ok
 from front_office.db.models import AgentReport, ModelCall
 from front_office.db.session import session_scope
 from front_office.settings import get_settings
@@ -233,19 +234,27 @@ def run_recorded(
     provider_name, model_name = spec.split(":", 1)
     t0 = time.monotonic()
     try:
-        result = agent.run_sync(prompt, model_settings=model_settings)
-    except ModelHTTPError as e:
-        fallback = ROLE_FALLBACKS.get(role)
-        if fallback is None or e.status_code != 400:
-            raise
-        log.warning(
-            "%s: %s rejected the request (%s); retrying on %s", role, model_name, e, fallback
-        )
-        # The pre-D51 request shape: the answer through an output tool, not native JSON.
-        with agent.override(model=build_model(fallback)[0]):
-            result = agent.run_sync(
-                prompt, model_settings=model_settings, output_type=ToolOutput(agent.output_type)
+        try:
+            result = agent.run_sync(prompt, model_settings=model_settings)
+        except ModelHTTPError as e:
+            fallback = ROLE_FALLBACKS.get(role)
+            if fallback is None or e.status_code != 400:
+                raise
+            log.warning(
+                "%s: %s rejected the request (%s); retrying on %s", role, model_name, e, fallback
             )
+            # The pre-D51 request shape: the answer through an output tool, not native JSON.
+            with agent.override(model=build_model(fallback)[0]):
+                result = agent.run_sync(
+                    prompt,
+                    model_settings=model_settings,
+                    output_type=ToolOutput(agent.output_type),
+                )
+    except ModelHTTPError as e:
+        # A dead key or an empty balance fails every job alike; say so once, loudly (D57).
+        note_failure(e, provider_name)
+        raise
+    note_ok(provider_name)
     latency_ms = int((time.monotonic() - t0) * 1000)
     model_name, tokens, cost = run_usage(result, model_name)
     itok, otok = tokens["input_tokens"], tokens["output_tokens"]

@@ -15,6 +15,7 @@ EXPECTED = {
     "prune_snapshots",
     "plan_game_day",
     "claim_pass_tue",
+    "provider_check",
 }
 
 

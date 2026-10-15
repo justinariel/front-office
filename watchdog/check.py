@@ -9,6 +9,7 @@ Alerts repeat on a backoff until the condition clears, then post a single recove
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,12 @@ SENT_MAX_AGE = timedelta(minutes=5)
 BACKOFF_BASE = timedelta(minutes=2)
 BACKOFF_MAX = timedelta(minutes=60)
 GATEWAY_MAX_AGE = timedelta(minutes=5)
+# Background jobs that keep failing (D57): a dead model key failed every job for three days and
+# nobody was told. Three final failures in six hours is a pattern, not a blip.
+FAILED_WINDOW = timedelta(hours=6)
+FAILED_THRESHOLD = 3
+# Conditions the owner must hear about on the phone: tag the owner. The rest stay in #ops.
+TAG_OWNER = frozenset({"heartbeat", "gateway", "failing_jobs", "gm_history", "stuck_sent"})
 # The worker marks each owner message: SEEN on receipt, then ANSWERED or FAILED once something
 # visible was posted (chat/discord_bot.py). FLAG is ours: the owner was already told.
 SEEN, ANSWERED, FAILED, FLAG = (
@@ -288,6 +295,19 @@ def check_unanswered(cur, now: datetime) -> list[str]:
     return unreadable
 
 
+def first_line(error: str | None) -> str:
+    line = error.strip().splitlines()[0] if error and error.strip() else "no error recorded"
+    return re.sub(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}", r"\1…", line)[:160]
+
+
+def owner_tag(conn) -> str:
+    owner = os.environ.get("FO_DISCORD_OWNER_ID")
+    if not owner:
+        with conn.cursor() as cur:
+            owner = _setting(cur, "discord:owner_id")
+    return f"<@{owner}> " if owner else ""
+
+
 def find_conditions(conn) -> dict[str, str]:
     now = datetime.now(UTC)
     found: dict[str, str] = {}
@@ -333,6 +353,20 @@ def find_conditions(conn) -> dict[str, str]:
         if stalled:
             found["stalled"] = (
                 f"{stalled} execution job(s) stalled after a lease expired; reconciliation needed"
+            )
+
+        cur.execute(
+            "select kind, count(*), (array_agg(last_error order by finished_at desc))[1] "
+            "from jobs where status = 'failed' and finished_at > %s "
+            "group by kind order by count(*) desc",
+            (now - FAILED_WINDOW,),
+        )
+        failed = cur.fetchall()
+        total = sum(n for _, n, _ in failed)
+        if total >= FAILED_THRESHOLD:
+            found["failing_jobs"] = (
+                f"{total} background jobs failed for good in the last 6 hours: "
+                + "; ".join(f"{kind} x{n} ({first_line(err)})" for kind, n, err in failed[:5])
             )
 
         cur.execute(
@@ -392,9 +426,10 @@ def main() -> int:
         return 1
     with conn:
         conditions = find_conditions(conn)
+        tag = owner_tag(conn) if TAG_OWNER & set(conditions) else ""
         for key, text in conditions.items():
             if should_post(conn, key):
-                post(f"watchdog: {text}")
+                post(f"{tag if key in TAG_OWNER else ''}watchdog: {text}")
         for key in clear_resolved(conn, set(conditions)):
             post(f"watchdog: {key} recovered")
     print(f"watchdog ok; conditions: {list(conditions) or 'none'}")

@@ -92,6 +92,16 @@ uv run fo execute-mode lineup live   # per category: lineup | add_drop | waiver;
   In M0 there are no executions; from M1 the retry card in Discord is the only path.
 - A request from the hub failed or hangs in `pending`: section 8 says what each outcome means.
   `uv run fo hub-requests` lists the latest ones with their outcomes.
+- `!health` in any Discord channel: heartbeat and gateway age, each model provider (and the
+  provider's own words if it is refusing us), what each job lane is running, and what failed for good
+  in the last 24 hours. Start here when the staff goes quiet.
+- A model provider refuses every call (`#ops` tags the owner: "Anthropic rejected our API key", "is out
+  of credit", "hit its spend or usage limit"): briefings, notes, cards and GM chat are all down until a
+  person acts. For an expired or revoked key: create a new key at console.anthropic.com (API Keys; give
+  it no expiry, or put a reminder a week before it ends), set it as `FO_ANTHROPIC_API_KEY` on Render's
+  `front-office-worker` (saving restarts the worker), then disable the old key. OpenAI is the same with
+  platform.openai.com and `FO_OPENAI_API_KEY`. The worker checks both keys hourly and a minute after
+  each start, and posts "is answering again" when calls work.
 
 ## 8. The owner's hub (Pure80)
 
