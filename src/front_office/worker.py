@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from front_office import __version__
 from front_office.db.models import Heartbeat
 from front_office.db.session import session_scope
+from front_office.hub.loop import hub_loop
 from front_office.jobs import queue
 from front_office.jobs.handlers import HANDLERS
 from front_office.jobs.scheduler import (
@@ -122,6 +123,8 @@ async def run_worker() -> None:
             job_loop(settings.worker_id, settings.job_lease_seconds, exclude=queue.FAST_KINDS)
         ),
         asyncio.create_task(reclaim_loop()),
+        # The owner's hub (D56): its own loop and threads, so neither lane carries its latency.
+        asyncio.create_task(hub_loop()),
     ]
     sched = build_scheduler()
     sched.start()

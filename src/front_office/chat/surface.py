@@ -121,6 +121,42 @@ def post_chunks(
     return len(chunks)
 
 
+def chunk_text(text: str, limit: int = 1900) -> list[str]:
+    """Split a reply into Discord messages: none blank, none over `limit` (Discord: 2000).
+
+    Paragraphs pack together; a paragraph over the limit splits at its last line break, then
+    its last space, then hard at the limit. Blank input gives [] so the caller can say so.
+    """
+    out: list[str] = []
+    cur = ""
+    for para in (text or "").split("\n\n"):
+        for piece in _split_long(para, limit):
+            cand = f"{cur}\n\n{piece}" if cur else piece
+            if len(cand) > limit:
+                out.append(cur)
+                cur = piece
+            else:
+                cur = cand
+    out.append(cur)
+    return [c for c in out if c.strip()]
+
+
+def _split_long(para: str, limit: int) -> list[str]:
+    pieces: list[str] = []
+    while len(para) > limit:
+        cut = para.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = para.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            pieces.append(para[:limit])
+            para = para[limit:]
+        else:
+            pieces.append(para[:cut])
+            para = para[cut + 1 :]
+    pieces.append(para)
+    return pieces
+
+
 def own_message_ids(token: str, channel_id: int, bot_user_id: int, limit: int = 50) -> list[int]:
     r = _request(token, "GET", f"/channels/{channel_id}/messages", params={"limit": limit})
     if r.status_code >= 300:

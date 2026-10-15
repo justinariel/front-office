@@ -27,6 +27,8 @@ services:
         sync: false
       - key: FO_OPENAI_API_KEY
         sync: false
+      - key: HUB_REQUEST_KEY  # shared with the owner's hub (FO_HUB_REQUEST_KEY there); RUNBOOK 8
+        sync: false
       - key: FO_TIMEZONE
         value: America/Los_Angeles
       - key: FO_SEASON

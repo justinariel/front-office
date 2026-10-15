@@ -87,6 +87,9 @@ def create_or_supersede(
     return proposal, ("superseded" if existing else "created")
 
 
+DECISIONS = ("approve", "reject")
+
+
 @dataclass
 class DecisionOutcome:
     status: (
@@ -95,6 +98,9 @@ class DecisionOutcome:
     proposal_id: int | None = None
     execution_id: int | None = None
     message: str = ""
+    # Set by handle_decision once the decision is committed: None when there was no card to edit,
+    # False when the edit failed (the decision stands either way).
+    card_updated: bool | None = None
 
 
 def decide(
@@ -107,9 +113,20 @@ def decide(
     owner_id: int,
     message_id: int | None,
 ) -> DecisionOutcome:
-    """Approve or reject. Approval also creates the execution and the urgent job, atomically."""
+    """Approve or reject. Approval also creates the execution and the urgent job, atomically.
+
+    The verb must be exactly "approve" or "reject". Anything else is refused before it touches
+    the database: the tail of this function treats whatever is not a rejection as an approval,
+    so "REJECT" must never get that far (D56).
+    """
     if user_id != owner_id:
         return DecisionOutcome("not_owner", proposal_id, message="Only the owner can decide.")
+    if decision not in DECISIONS:
+        return DecisionOutcome(
+            "mismatch",
+            proposal_id,
+            message="A decision is exactly approve or reject; nothing was recorded.",
+        )
     proposal = session.execute(
         select(Proposal).where(Proposal.id == proposal_id).with_for_update()
     ).scalar_one_or_none()
@@ -162,7 +179,7 @@ def decide(
         session.flush()
         return DecisionOutcome("rejected", proposal_id, message="Rejected. Nothing will be sent.")
 
-    proposal.status = "approved"
+    proposal.status = "approved"  # decision == "approve": the only other verb that gets here
     team = session.get(Team, proposal.team_id)
     mode = get_setting(session, f"execution_mode:{proposal.kind}", "shadow")
     execution = Execution(
