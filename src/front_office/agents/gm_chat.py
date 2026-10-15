@@ -808,13 +808,16 @@ def _run_turn(
 
     from front_office.agents.provider_health import note_failure, note_ok
 
-    provider = ROLE_MODELS["gm"].split(":", 1)[0]
+    provider, gm_model = ROLE_MODELS["gm"].split(":", 1)
+    started = datetime.now(UTC)
     try:
         result = _run_with_recovery(run_once, history)
     except ModelHTTPError as e:
-        note_failure(e, provider)  # a dead key or empty balance reaches #ops, not just this chat
+        # A dead key or empty balance reaches #ops, not just this chat. The error names its
+        # model, so an OpenAI failure from a tool the GM ran is not taken for Anthropic's.
+        note_failure(e, provider)
         raise
-    note_ok(provider)
+    note_ok(provider, model=gm_model, started=started)
     if not (result.output or "").strip():
         # Whitespace counts as text to pydantic-ai, so no retry happened; Discord rejects a
         # blank message, and a stored whitespace block makes the next turn a 400. Fail loudly

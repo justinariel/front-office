@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 from pydantic_ai import Agent, ToolOutput
 from pydantic_ai.exceptions import ModelHTTPError
 
-from front_office.agents.provider_health import note_failure, note_ok
+from front_office.agents.provider_health import note_failure, note_ok, provider_of
 from front_office.db.models import AgentReport, ModelCall
 from front_office.db.session import session_scope
 from front_office.settings import get_settings
@@ -232,7 +233,7 @@ def run_recorded(
     """Run an agent once and persist the report and the model call with cost."""
     spec = ROLE_MODELS[role]
     provider_name, model_name = spec.split(":", 1)
-    t0 = time.monotonic()
+    t0, started = time.monotonic(), datetime.now(UTC)
     try:
         try:
             result = agent.run_sync(prompt, model_settings=model_settings)
@@ -254,9 +255,10 @@ def run_recorded(
         # A dead key or an empty balance fails every job alike; say so once, loudly (D57).
         note_failure(e, provider_name)
         raise
-    note_ok(provider_name)
     latency_ms = int((time.monotonic() - t0) * 1000)
     model_name, tokens, cost = run_usage(result, model_name)
+    served_by = provider_of(model_name)
+    note_ok(served_by if served_by != "model" else provider_name, model=model_name, started=started)
     itok, otok = tokens["input_tokens"], tokens["output_tokens"]
     cread, cwrite = tokens["cache_read"], tokens["cache_write"]
     output = result.output

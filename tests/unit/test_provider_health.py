@@ -61,6 +61,33 @@ def test_openai_out_of_quota_is_billing_not_a_rate_limit():
     body = {"error": {"message": "You exceeded your current quota", "code": "insufficient_quota"}}
     f = ph.classify(_err(429, body, model="gpt-6-luna"))
     assert (f.provider, f.kind) == ("openai", "billing")
+    # The OpenAI SDK hands pydantic-ai the bare error object, not {"error": {...}}.
+    bare = {"message": "You exceeded your current quota", "type": "x", "code": "insufficient_quota"}
+    f = ph.classify(_err(429, bare, model="gpt-6-luna"))
+    assert f.kind == "billing" and f.message.startswith("You exceeded your current quota")
+
+
+def test_a_disabled_account_blocks_everything():
+    body = {
+        "error": {
+            "type": "invalid_request_error",
+            "message": "This organization has been disabled.",
+        }
+    }
+    f = ph.classify(_err(400, body))
+    assert (f.kind, f.blocking) == ("account", True)
+    f = ph.classify(
+        _err(401, {"error": {"message": "x", "code": "account_deactivated"}}, "gpt-6-luna")
+    )
+    assert (f.provider, f.kind) == ("openai", "account")
+
+
+def test_the_model_in_the_error_says_whose_fault_it_is():
+    # A GM chat runs on Anthropic; a tool it calls can fail on OpenAI (the Reviewer).
+    f = ph.classify(
+        _err(401, {"error": {"message": "Incorrect API key"}}, "gpt-6.1-sol"), "anthropic"
+    )
+    assert (f.provider, f.model) == ("openai", "gpt-6.1-sol")
 
 
 def test_messages_never_carry_a_key():
@@ -72,6 +99,11 @@ def test_messages_never_carry_a_key():
 def test_the_owner_reads_the_reason_and_the_fix():
     line = ph.describe(_err(401, EXPIRED))
     assert "Anthropic rejected our API key" in line and "invalid x-api-key" in line
+    assert "Every Anthropic job is down" in line and line.endswith("the fix is in #ops.")
+    line = ph.describe(_err(401, {"error": {"message": "Incorrect API key"}}, "gpt-6.1-sol"))
+    assert line.startswith("OpenAI rejected our API key") and "Every OpenAI job" in line
+    long = {"error": {"message": "invalid x-api-key " + "and more words " * 40}}
+    assert len(ph.describe(_err(401, long))) <= 300, "the hub keeps 300 characters"
     assert ph.describe(RuntimeError("x")) is None
 
 
@@ -102,7 +134,7 @@ def _clear_faults():
 @pytest.fixture
 def alerts(engine, monkeypatch):
     posts: list[str] = []
-    monkeypatch.setattr(ph, "_post", posts.append)
+    monkeypatch.setattr(ph, "_post", lambda t: posts.append(t) or True)
     monkeypatch.setattr(ph, "_owner_tag", lambda: "<@7> ")
     _clear_faults()  # other tests drive real model errors through run_recorded and chat
     yield posts
@@ -148,12 +180,20 @@ def test_transient_errors_alert_nobody(alerts):
     assert alerts == []
 
 
+class Refused(Exception):
+    """What an SDK raises: a status and a body, no model name."""
+
+    def __init__(self, status, body):
+        super().__init__(str(body))
+        self.status_code, self.body = status, body
+
+
 def test_the_hourly_check_flags_a_dead_or_missing_key(alerts, monkeypatch):
     calls = []
 
     def dead(key):
         calls.append(key)
-        raise ModelHTTPError(401, "claude", body=EXPIRED)
+        raise Refused(401, EXPIRED)
 
     monkeypatch.setattr(
         ph, "PROBES", {"anthropic": ("anthropic_api_key", dead), "openai": ("openai_api_key", dead)}
@@ -165,6 +205,67 @@ def test_the_hourly_check_flags_a_dead_or_missing_key(alerts, monkeypatch):
     assert out == {"anthropic": "auth (401)", "openai": "auth (401)"}
     assert calls == ["old"], "a missing key is reported without calling anyone"
     assert any("FO_OPENAI_API_KEY is not set" in a for a in alerts)
+
+
+def _fault():
+    from front_office.db.session import get_setting, session_scope
+
+    with session_scope() as s:
+        return get_setting(s, "provider_fault:anthropic")
+
+
+def _probe_ok(monkeypatch):
+    monkeypatch.setattr(ph, "PROBES", {"anthropic": ("anthropic_api_key", lambda key: None)})
+    monkeypatch.setattr(ph, "get_settings", lambda: SimpleNamespace(anthropic_api_key="new"))
+    return ph.check_providers()
+
+
+def test_a_key_that_is_accepted_clears_only_a_rejected_key(alerts, monkeypatch):
+    """Listing models proves the key works, not that the account has credit."""
+    broke = {"error": {"message": "Your credit balance is too low to access the Anthropic API."}}
+    ph.note_failure(_err(400, broke))
+    assert _probe_ok(monkeypatch) == {"anthropic": "key ok"}
+    assert _fault()["kind"] == "billing" and len(alerts) == 1
+    ph.note_ok("anthropic")  # a real call that worked
+    assert _fault() is None and alerts[-1].startswith("Anthropic is answering again")
+
+    ph.note_failure(_err(401, EXPIRED))
+    _probe_ok(monkeypatch)
+    assert _fault() is None
+
+
+def test_a_fault_the_key_check_found_is_cleared_by_it(alerts, monkeypatch):
+    ph.note_failure(Refused(403, {"error": {"message": "nope"}}), "anthropic", via_probe=True)
+    assert _fault()["via_probe"] is True
+    _probe_ok(monkeypatch)
+    assert _fault() is None
+
+
+def test_a_missing_model_clears_only_when_that_model_answers(alerts):
+    ph.note_failure(_err(404, {"error": {"message": "model: claude-sonnet-9"}}, "claude-sonnet-9"))
+    assert "Every call to claude-sonnet-9 fails" in alerts[0] and "ROLE_MODELS" in alerts[0]
+    ph.note_ok("anthropic", model="claude-opus-5-5")
+    assert _fault()["kind"] == "model"
+    ph.note_ok("anthropic", model="claude-sonnet-9-20261001")
+    assert _fault() is None
+
+
+def test_a_call_that_began_before_the_last_failure_proves_nothing(alerts):
+    began = datetime.now(UTC)
+    ph.note_failure(_err(401, EXPIRED))
+    ph.note_ok("anthropic", started=began)
+    assert _fault()["kind"] == "auth"
+    ph.note_ok("anthropic", started=datetime.now(UTC))
+    assert _fault() is None
+
+
+def test_an_alert_that_did_not_reach_ops_is_sent_again(alerts, monkeypatch):
+    monkeypatch.setattr(ph, "_post", lambda t: False)
+    ph.note_failure(_err(401, EXPIRED))
+    assert _fault()["alerts"] == 0 and _fault()["alerted_at"] is None
+    monkeypatch.setattr(ph, "_post", lambda t: alerts.append(t) or True)
+    ph.note_failure(_err(401, EXPIRED))
+    assert len(alerts) == 1 and _fault()["alerts"] == 1
 
 
 def test_run_recorded_reports_a_dead_key_and_still_raises(monkeypatch):

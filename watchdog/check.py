@@ -1,9 +1,10 @@
 """Independent watchdog: a Render cron every two minutes with no dependency on the worker.
 
 Checks: stale heartbeat, Discord gateway gone deaf, GM channel history unreadable, unreachable
-Postgres, urgent jobs past deadline, executions stuck in `sent`. Owner messages the GM never
-answered are reported once each, in place and in #ops, as events rather than conditions.
-Alerts repeat on a backoff until the condition clears, then post a single recovery note.
+Postgres, urgent jobs past deadline, executions stuck in `sent`, background jobs that keep
+failing. Owner messages the GM never answered are reported once each, in place and in #ops, as
+events rather than conditions. Alerts repeat on a backoff until the condition clears, then post a
+single recovery note.
 """
 
 from __future__ import annotations
@@ -24,11 +25,28 @@ BACKOFF_BASE = timedelta(minutes=2)
 BACKOFF_MAX = timedelta(minutes=60)
 GATEWAY_MAX_AGE = timedelta(minutes=5)
 # Background jobs that keep failing (D57): a dead model key failed every job for three days and
-# nobody was told. Three final failures in six hours is a pattern, not a blip.
+# nobody was told. Three final failures in six hours, the latest within the hour, is a pattern,
+# not a blip, and not a burst that has already stopped.
 FAILED_WINDOW = timedelta(hours=6)
+FAILED_RECENT = timedelta(hours=1)
 FAILED_THRESHOLD = 3
+# Kickoff-lane polls run every few minutes and have their own alerts (D53); a miss is not news.
+POLLING_KINDS = frozenset({"status_check", "policy_check"})
+# A model provider refusing us: the worker tags the owner for it, with the provider's words and
+# the fix (agents/provider_health.py), and says when it is back; counting the jobs it fails would
+# say the same thing again and keep saying it for hours after the fix.
+PROVIDER_REFUSAL = re.compile(
+    r"^ModelHTTPError: status_code: (401|403|404),"
+    r"|^ModelHTTPError: .*(credit balance|usage limit|spend limit|spending limit|"
+    r"insufficient_quota|billing|deactivated|disabled)",
+    re.IGNORECASE,
+)
 # Conditions the owner must hear about on the phone: tag the owner. The rest stay in #ops.
 TAG_OWNER = frozenset({"heartbeat", "gateway", "failing_jobs", "gm_history", "stuck_sent"})
+# Within one episode the alert repeats up to hourly; the tag (the phone buzz) comes when it starts,
+# then 1, 2, 4 and 8 hours in, then every 12 hours.
+TAG_AT = (timedelta(hours=1), timedelta(hours=2), timedelta(hours=4), timedelta(hours=8))
+TAG_EVERY = timedelta(hours=12)
 # The worker marks each owner message: SEEN on receipt, then ANSWERED or FAILED once something
 # visible was posted (chat/discord_bot.py). FLAG is ours: the owner was already told.
 SEEN, ANSWERED, FAILED, FLAG = (
@@ -300,13 +318,24 @@ def first_line(error: str | None) -> str:
     return re.sub(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}", r"\1…", line)[:160]
 
 
-def provider_fault_announced(conn) -> bool:
-    with conn.cursor() as cur:
-        cur.execute(
-            "select count(*) from settings where key like 'provider_fault:%%' "
-            "and value->>'v' is not null and value->'v' <> 'null'::jsonb"
-        )
-        return bool(cur.fetchone()[0])
+def failing_jobs(rows: list[tuple], now: datetime) -> str | None:
+    """rows: (kind, finished_at, last_error) of jobs failed for good in the window, newest
+    first. A pattern of failures the owner has not already been told about, or None."""
+    kept = [
+        (kind, at, err)
+        for kind, at, err in rows
+        if kind not in POLLING_KINDS
+        and not PROVIDER_REFUSAL.search((err or "").strip().split("\n", 1)[0])
+    ]
+    if len(kept) < FAILED_THRESHOLD or now - kept[0][1] > FAILED_RECENT:
+        return None
+    by_kind: dict[str, list] = {}
+    for kind, _, err in kept:
+        by_kind.setdefault(kind, []).append(err)
+    worst = sorted(by_kind.items(), key=lambda kv: -len(kv[1]))[:5]
+    return f"{len(kept)} background jobs failed for good in the last 6 hours: " + "; ".join(
+        f"{kind} x{len(errs)} ({first_line(errs[0])})" for kind, errs in worst
+    )
 
 
 def owner_tag(conn) -> str:
@@ -365,18 +394,13 @@ def find_conditions(conn) -> dict[str, str]:
             )
 
         cur.execute(
-            "select kind, count(*), (array_agg(last_error order by finished_at desc))[1] "
-            "from jobs where status = 'failed' and finished_at > %s "
-            "group by kind order by count(*) desc",
+            "select kind, finished_at, last_error from jobs "
+            "where status = 'failed' and finished_at > %s order by finished_at desc limit 500",
             (now - FAILED_WINDOW,),
         )
-        failed = cur.fetchall()
-        total = sum(n for _, n, _ in failed)
-        if total >= FAILED_THRESHOLD:
-            found["failing_jobs"] = (
-                f"{total} background jobs failed for good in the last 6 hours: "
-                + "; ".join(f"{kind} x{n} ({first_line(err)})" for kind, n, err in failed[:5])
-            )
+        failing = failing_jobs(cur.fetchall(), now)
+        if failing:
+            found["failing_jobs"] = failing
 
         cur.execute(
             "select id, sent_at from executions where state = 'sent' and sent_at < %s",
@@ -390,10 +414,22 @@ def find_conditions(conn) -> dict[str, str]:
     return found
 
 
-def should_post(conn, key: str) -> bool:
+def tags_passed(age: timedelta) -> int:
+    """How many owner tags are due by this far into an episode (the first is at its start)."""
+    later = sum(1 for at in TAG_AT if age >= at)
+    if age >= TAG_AT[-1]:
+        later += (age - TAG_AT[-1]) // TAG_EVERY
+    return 1 + later
+
+
+def post_due(conn, key: str) -> tuple[bool, bool]:
+    """(post now, tag the owner in it): posts back off to hourly, tags to twice a day."""
     now = datetime.now(UTC)
     with conn.cursor() as cur:
-        cur.execute("select last_posted_at, count from watchdog_alerts where key = %s", (key,))
+        cur.execute(
+            "select first_seen_at, last_posted_at, count from watchdog_alerts where key = %s",
+            (key,),
+        )
         row = cur.fetchone()
         if row is None:
             cur.execute(
@@ -401,16 +437,17 @@ def should_post(conn, key: str) -> bool:
                 "values (%s, %s, %s, 1)",
                 (key, now, now),
             )
-            return True
-        last_posted, count = row
+            return True, True
+        first_seen, last_posted, count = row
         wait = min(BACKOFF_BASE * (2 ** max(0, count - 1)), BACKOFF_MAX)
         if last_posted is None or now - last_posted >= wait:
             cur.execute(
                 "update watchdog_alerts set last_posted_at = %s, count = count + 1 where key = %s",
                 (now, key),
             )
-            return True
-    return False
+            before = tags_passed(last_posted - first_seen) if last_posted else 0
+            return True, tags_passed(now - first_seen) > before
+    return False, False
 
 
 def clear_resolved(conn, active: set[str]) -> list[str]:
@@ -436,12 +473,10 @@ def main() -> int:
     with conn:
         conditions = find_conditions(conn)
         tag = owner_tag(conn) if TAG_OWNER & set(conditions) else ""
-        announced = provider_fault_announced(conn)
         for key, text in conditions.items():
-            if should_post(conn, key):
-                # A dead model key fails every job; the worker already tagged the owner for it.
-                tagged = key in TAG_OWNER and not (key == "failing_jobs" and announced)
-                post(f"{tag if tagged else ''}watchdog: {text}")
+            due, tag_due = post_due(conn, key)
+            if due:
+                post(f"{tag if key in TAG_OWNER and tag_due else ''}watchdog: {text}")
         for key in clear_resolved(conn, set(conditions)):
             post(f"watchdog: {key} recovered")
     print(f"watchdog ok; conditions: {list(conditions) or 'none'}")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 import psycopg
 from sqlalchemy import text
@@ -279,26 +280,29 @@ def test_gateway_lifecycle_lines_reach_the_logs():
     assert logging.getLogger("discord.http").getEffectiveLevel() == logging.ERROR
 
 
-def test_jobs_that_keep_failing_tag_the_owner(engine, monkeypatch):
-    """2026-10-12: a dead model key failed every job for three days and the watchdog was quiet."""
+def _failed_jobs(rows):
     from front_office.db.models import Job
     from front_office.db.session import session_scope
 
     now = datetime.now(UTC)
-    err = "ModelHTTPError: status_code: 401, model_name: claude-sonnet-5-5, body: invalid x-api-key"
     with session_scope() as s:
-        for i, kind in enumerate(["briefing", "gm_notes", "gm_notes", "roster_scan"]):
+        for i, (kind, err, minutes_ago) in enumerate(rows):
             s.add(
                 Job(
                     kind=kind,
                     payload={},
-                    idempotency_key=f"dead-key-{i}",
+                    idempotency_key=f"failing-{i}",
                     status="failed",
                     last_error=err + "\nTraceback (most recent call last): ...",
-                    finished_at=now - timedelta(minutes=10 * i),
+                    finished_at=now - timedelta(minutes=minutes_ago),
                 )
             )
-    posts = []
+
+
+def _run_watchdog(monkeypatch) -> list[str]:
+    from front_office.db.session import session_scope
+
+    posts: list[str] = []
     monkeypatch.setattr(check, "post", posts.append)
     monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
     monkeypatch.setenv("FO_DISCORD_OWNER_ID", "7")
@@ -306,42 +310,52 @@ def test_jobs_that_keep_failing_tag_the_owner(engine, monkeypatch):
         assert check.main() == 0
     finally:
         with session_scope() as s:
-            s.execute(text("delete from jobs where idempotency_key like 'dead-key-%'"))
+            s.execute(text("delete from jobs where idempotency_key like 'failing-%'"))
             s.execute(text("delete from watchdog_alerts"))
-    failing = [p for p in posts if "background jobs failed" in p]
-    assert len(failing) == 1 and failing[0].startswith("<@7> watchdog: 4 background jobs")
-    assert "gm_notes x2" in failing[0] and "invalid x-api-key" in failing[0]
-    assert "Traceback" not in failing[0]
+    return [p for p in posts if "background jobs failed" in p]
 
 
-def test_failing_jobs_from_an_announced_dead_key_are_not_tagged_twice(engine, monkeypatch):
-    from front_office.db.models import Job
-    from front_office.db.session import session_scope, set_setting
+def test_jobs_that_keep_failing_tag_the_owner(engine, monkeypatch):
+    """2026-10-12: every job failed for three days and the watchdog was quiet."""
+    err = "ConnectTimeout: timed out reaching fantasy.espn.com key_AbCdEfGhIjKlMnOp"
+    _failed_jobs([(k, err, 10 * i) for i, k in enumerate(["briefing", "gm_notes", "gm_notes"])])
+    failing = _run_watchdog(monkeypatch)
+    assert len(failing) == 1 and failing[0].startswith("<@7> watchdog: 3 background jobs")
+    assert "gm_notes x2" in failing[0] and "ConnectTimeout" in failing[0]
+    assert "Traceback" not in failing[0] and "AbCdEfGh" not in failing[0]
+
+
+def test_failing_jobs_leave_out_provider_refusals_polls_and_old_bursts(engine, monkeypatch):
+    """A refusing provider is the worker's alert, with the fix (D57): counting the jobs it fails
+    would say it twice and keep saying it for hours after the fix. Kickoff polls have their own
+    alerts, and a burst that stopped an hour ago is not a standing condition."""
+    dead = "ModelHTTPError: status_code: 401, model_name: claude-sonnet-5-5, body: {}"
+    broke = (
+        "ModelHTTPError: status_code: 400, model_name: claude-sonnet-5-5, body: {'type': "
+        "'error', 'error': {'type': 'invalid_request_error', 'message': 'Your credit balance "
+        "is too low to access the Anthropic API.'}}"
+    )
+    _failed_jobs(
+        [("briefing", dead, 1), ("gm_notes", broke, 2), ("status_check", "x", 3)]
+        + [("policy_check", "x", 4), ("roster_scan", "boom", 90), ("roster_scan", "boom", 95)]
+    )
+    assert _run_watchdog(monkeypatch) == []
 
     now = datetime.now(UTC)
-    with session_scope() as s:
-        set_setting(s, "provider_fault:anthropic", {"kind": "auth", "since": now.isoformat()})
-        for i in range(3):
-            s.add(
-                Job(
-                    kind="briefing",
-                    payload={},
-                    idempotency_key=f"announced-{i}",
-                    status="failed",
-                    last_error="ModelHTTPError: status_code: 401",
-                    finished_at=now,
-                )
-            )
-    posts = []
-    monkeypatch.setattr(check, "post", posts.append)
-    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
-    monkeypatch.setenv("FO_DISCORD_OWNER_ID", "7")
-    try:
-        check.main()
-    finally:
-        with session_scope() as s:
-            s.execute(text("delete from jobs where idempotency_key like 'announced-%'"))
-            s.execute(text("delete from settings where key like 'provider_fault:%'"))
-            s.execute(text("delete from watchdog_alerts"))
-    failing = [p for p in posts if "background jobs failed" in p]
-    assert failing and failing[0].startswith("watchdog: 3 background jobs")
+    old = [("roster_scan", now - timedelta(minutes=m), "boom") for m in (70, 80, 90)]
+    assert check.failing_jobs(old, now) is None
+    fresh = [("roster_scan", now - timedelta(minutes=m), "boom") for m in (5, 80, 90)]
+    assert check.failing_jobs(fresh, now).startswith("3 background jobs")
+    overloaded = "ModelHTTPError: status_code: 529, model_name: claude-sonnet-5-5, body: {}"
+    assert check.failing_jobs([("gm_notes", now, overloaded)] * 3, now), "transient errors count"
+
+
+def test_the_owner_is_tagged_when_an_alert_starts_then_less_and_less():
+    hours = [h / 60 for h in range(0, 60 * 50, 2)]
+    tags = [
+        h
+        for prev, h in pairwise(hours)
+        if check.tags_passed(timedelta(hours=h)) > check.tags_passed(timedelta(hours=prev))
+    ]
+    assert [round(h) for h in tags] == [1, 2, 4, 8, 20, 32, 44]
+    assert check.tags_passed(timedelta(0)) == 1

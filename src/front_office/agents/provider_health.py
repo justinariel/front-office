@@ -3,10 +3,11 @@
 2026-10-12: the Anthropic API key expired. Every briefing, note, card and chat failed for three
 days, the jobs retried and gave up without a word, and the owner learned of it from a chat reply
 that said only "ModelHTTPError". A rejected or expired key, a missing permission, an empty balance,
-a hit spend limit or a missing model fails every call until a person acts, so each is reported in
-#ops with the owner tagged, in the provider's own words and with the fix, again after 1, 2, 4 and
-8 hours and then twice a day while it lasts; the first call that works again posts a recovery
-note. An hourly key check finds a dead key even when nothing else is running.
+a hit spend limit, a disabled account or a missing model fails every call until a person acts, so
+each is reported in #ops with the owner tagged, in the provider's own words and with the fix, again
+after 1, 2, 4 and 8 hours and then twice a day while it lasts. Only a call that proves the fault
+gone clears it and posts a recovery note: the hourly key check proves a key is accepted, not that
+the account has credit or the model exists, so it clears only what it can see.
 """
 
 from __future__ import annotations
@@ -24,7 +25,11 @@ from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
 
-BLOCKING = frozenset({"auth", "permission", "billing", "limit", "model"})
+BLOCKING = frozenset({"auth", "permission", "billing", "limit", "model", "account"})
+# What a successful key check (a model listing) disproves: the key is accepted, nothing more.
+PROBE_PROVES = frozenset({"auth"})
+# Faults about one model: a call that worked on another model says nothing about them.
+PER_MODEL = frozenset({"model", "permission"})
 # Tag the owner again after 1, 2, 4, 8 hours, then every 12: loud at first, not all night.
 ALERT_FIRST, ALERT_MAX = timedelta(hours=1), timedelta(hours=12)
 NAMES = {"anthropic": "Anthropic", "openai": "OpenAI"}
@@ -34,6 +39,15 @@ WHAT = {
     "billing": "says the account is out of credit",
     "limit": "says the account hit its spend or usage limit",
     "model": "does not have the model we asked for",
+    "account": "says the account or organization is disabled",
+}
+# What stops when each provider does (ROLE_MODELS in agents/base.py).
+IMPACT = {
+    "anthropic": (
+        "briefings, GM notes, Personnel cards, lineup explanations, game updates, injury "
+        "research and GM chat"
+    ),
+    "openai": "news triage and the Reviewer's second opinions on cards, trades and cross-checks",
 }
 FIX = {
     "anthropic": (
@@ -46,6 +60,15 @@ FIX = {
     ),
 }
 _KEY_LIKE = re.compile(r"((?:sk|key)[-_][A-Za-z0-9]{0,4})[A-Za-z0-9_\-]{8,}")
+_DISABLED = (
+    "account_deactivated",
+    "account has been deactivated",
+    "account has been disabled",
+    "account is disabled",
+    "organization has been disabled",
+    "organization is disabled",
+    "organization has been deactivated",
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +77,7 @@ class Fault:
     kind: str  # one of BLOCKING, or rate | server | other
     status: int | None
     message: str
+    model: str | None = None
 
     @property
     def blocking(self) -> bool:
@@ -74,34 +98,42 @@ def _scrub(message: str) -> str:
 
 
 def _body_message(body: Any) -> str:
-    """The provider's own words: Anthropic's error.message, OpenAI's error.message (+ code)."""
-    if isinstance(body, dict):
-        err = body.get("error")
-        if isinstance(err, dict):
-            msg = str(err.get("message") or err.get("type") or "")
-            code = err.get("code") or err.get("type")
-            return f"{msg} [{code}]" if code and str(code) not in msg else msg
-        if isinstance(err, str):
-            return err
-        return str(body.get("message") or "")
-    return str(body or "")
+    """The provider's own words, from Anthropic's {"error": {...}} or the bare error object the
+    OpenAI SDK hands over ({"message", "type", "code"}), with the code when it adds something."""
+    if not isinstance(body, dict):
+        return str(body or "")
+    err = body.get("error")
+    if isinstance(err, str):
+        return err
+    if not isinstance(err, dict):
+        err = body
+    msg = str(err.get("message") or err.get("type") or "")
+    code = err.get("code") or err.get("type")
+    return f"{msg} [{code}]" if code and str(code) not in msg else msg
 
 
 def classify(exc: BaseException, provider: str | None = None) -> Fault | None:
-    """A provider fault from a pydantic-ai ModelHTTPError or an SDK APIStatusError; else None."""
+    """A provider fault from a pydantic-ai ModelHTTPError or an SDK APIStatusError; else None.
+
+    The model named in the error decides whose fault it is, before `provider`: a GM chat (an
+    Anthropic call) can fail on an OpenAI error raised by a tool it ran."""
     from pydantic_ai.exceptions import ModelHTTPError
 
     if isinstance(exc, ModelHTTPError):
         # str() of a ModelHTTPError is its own repr of the body; without a body, say nothing.
-        status, body, who = exc.status_code, exc.body, provider or provider_of(exc.model_name)
-        message = _scrub(_body_message(body))
+        model = exc.model_name or None
+        named = provider_of(model)
+        status, who = exc.status_code, named if named != "model" else provider or named
+        message = _scrub(_body_message(exc.body))
     elif isinstance(getattr(exc, "status_code", None), int):
-        status, body, who = exc.status_code, getattr(exc, "body", None), provider or "model"
-        message = _scrub(_body_message(body) or str(exc))
+        model, status, who = None, exc.status_code, provider or "model"
+        message = _scrub(_body_message(getattr(exc, "body", None)) or str(exc))
     else:
         return None
     low = message.lower()
-    if status == 401:
+    if any(p in low for p in _DISABLED):
+        kind = "account"
+    elif status == 401:
         kind = "auth"
     elif status == 403:
         kind = "permission"
@@ -117,25 +149,38 @@ def classify(exc: BaseException, provider: str | None = None) -> Fault | None:
         kind = "server"
     else:
         kind = "other"
-    return Fault(who, kind, status, message)
+    return Fault(who, kind, status, message, model)
+
+
+def _impact(provider: str) -> str:
+    return IMPACT.get(provider, "the jobs that use it")
 
 
 def describe(exc: BaseException) -> str | None:
-    """One owner-facing line for a model failure, in the provider's words; None if not one."""
-    f = classify(exc)
-    if f is None:
+    """One owner-facing line for a model failure, in the provider's words; None if not one.
+    Short enough for the hub's 300-character message, the fix included."""
+    try:
+        f = classify(exc)
+        if f is None:
+            return None
+        name = NAMES.get(f.provider, "The model service")
+        if f.blocking:
+            every = f"Every {name} job" if f.provider in NAMES else "Every job on it"
+            return (
+                f"{name} {WHAT[f.kind]} ({_said(f, 110)}). {every} is down until that's "
+                "fixed; the fix is in #ops."
+            )
+        return f"{name} returned an error ({_said(f, 150)}). Ask again in a minute."
+    except Exception:  # noqa: BLE001 - a reply that explains nothing beats no reply
+        log.exception("could not describe a model failure")
         return None
-    name = NAMES.get(f.provider, "The model service")
-    if f.blocking:
-        return (
-            f"{name} {WHAT[f.kind]} ({_said(f)}). Every AI job is down until "
-            "that's fixed; the fix is in #ops."
-        )
-    return f"{name} returned an error ({_said(f)}). Ask again in a minute."
 
 
-def _said(f: Fault) -> str:
-    return f"{f.status}: {f.message}" if f.message else str(f.status)
+def _said(f: Fault, limit: int | None = None) -> str:
+    msg = f.message
+    if limit and len(msg) > limit:
+        msg = msg[: limit - 1] + "…"
+    return f"{f.status}: {msg}" if msg else str(f.status)
 
 
 def _owner_tag() -> str:
@@ -143,13 +188,14 @@ def _owner_tag() -> str:
     return f"<@{owner}> " if owner else ""
 
 
-def _post(text_: str) -> None:
+def _post(text_: str) -> bool:
     from front_office.chat.cards import post_ops
 
     try:
-        post_ops(text_)
+        return post_ops(text_) is not None
     except Exception as e:  # noqa: BLE001
         log.warning("could not post a provider alert to #ops: %s", e)
+        return False
 
 
 def _locked(session, key: str) -> None:
@@ -157,7 +203,34 @@ def _locked(session, key: str) -> None:
     session.execute(text("select pg_advisory_xact_lock(hashtext(:k))"), {"k": key})
 
 
-def note_failure(exc: BaseException, provider: str | None = None) -> Fault | None:
+def _unsend(key: str, alerted_at: str, prev: dict) -> None:
+    """The alert was recorded as sent but never reached #ops: mark it unsent, so the next failure
+    tries again instead of waiting out the backoff (or a backoff left from another kind)."""
+    try:
+        with session_scope() as session:
+            _locked(session, key)
+            state = get_setting(session, key)
+            if not state or state.get("alerted_at") != alerted_at:
+                return  # cleared, or another alert went out since
+            state["alerted_at"] = None
+            state["alerts"] = int(prev.get("alerts") or 0)
+            set_setting(session, key, state)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not roll back an unsent provider alert: %s", e)
+
+
+def _fix(f: Fault) -> str:
+    if f.kind == "model":
+        return (
+            f"use a model the account has (ROLE_MODELS in src/front_office/agents/base.py; "
+            f"{FIX.get(f.provider, 'the provider console')})"
+        )
+    return FIX.get(f.provider, "the provider console")
+
+
+def note_failure(
+    exc: BaseException, provider: str | None = None, *, via_probe: bool = False
+) -> Fault | None:
     """Record a provider fault; tag the owner in #ops if it blocks everything. Never raises."""
     f = classify(exc, provider)
     if f is None or not f.blocking:
@@ -169,9 +242,8 @@ def note_failure(exc: BaseException, provider: str | None = None) -> Fault | Non
             prev = get_setting(session, key) or {}
             last, count = prev.get("alerted_at"), int(prev.get("alerts") or 0)
             wait = min(ALERT_FIRST * 2 ** max(0, count - 1), ALERT_MAX)
-            due = (
-                not last or prev.get("kind") != f.kind or now - datetime.fromisoformat(last) >= wait
-            )
+            changed = prev.get("kind") != f.kind
+            due = not last or changed or now - datetime.fromisoformat(last) >= wait
             set_setting(
                 session,
                 key,
@@ -179,7 +251,11 @@ def note_failure(exc: BaseException, provider: str | None = None) -> Fault | Non
                     "kind": f.kind,
                     "status": f.status,
                     "message": f.message,
+                    "model": f.model,
+                    # Once a real call has hit it, a key check that passes cannot clear it.
+                    "via_probe": via_probe and (changed or bool(prev.get("via_probe", True))),
                     "since": prev.get("since") or now.isoformat(),
+                    "last_failed_at": now.isoformat(),
                     "alerted_at": now.isoformat() if due else last,
                     "alerts": count + 1 if due else count,
                 },
@@ -189,17 +265,43 @@ def note_failure(exc: BaseException, provider: str | None = None) -> Fault | Non
         return f
     if due:
         name = NAMES.get(f.provider, f.provider)
-        _post(
-            f"{_owner_tag()}{name} {WHAT[f.kind]} ({_said(f)}). Every "
-            f"{name} call fails until this is fixed, so briefings, notes, cards and GM chat "
-            f"are down. Fix: {FIX.get(f.provider, 'the provider console')}. Render restarts "
-            "the worker when the variable is saved."
+        calls = f"call to {f.model}" if f.kind in PER_MODEL and f.model else f"{name} call"
+        sent = _post(
+            f"{_owner_tag()}{name} {WHAT[f.kind]} ({_said(f)}). Every {calls} fails until this "
+            f"is fixed, so {_impact(f.provider)} are down. Fix: {_fix(f)}. Render restarts the "
+            "worker when a variable is saved."
         )
+        if not sent:
+            _unsend(key, now.isoformat(), prev)
     return f
 
 
-def note_ok(provider: str) -> None:
-    """A call to `provider` worked: clear a recorded fault and say so once. Never raises."""
+def _same_model(a: str | None, b: str | None) -> bool:
+    # The served name can carry a dated suffix the requested name does not.
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def _disproves(prev: dict, *, model: str | None, started: datetime | None, probe: bool) -> bool:
+    """Whether a call that worked shows the recorded fault is gone."""
+    last = prev.get("last_failed_at")
+    if started is not None and last and started <= datetime.fromisoformat(last):
+        return False  # it began before the latest failure, so it may have beaten the fault
+    if probe:
+        return prev.get("kind") in PROBE_PROVES or bool(prev.get("via_probe"))
+    if prev.get("kind") in PER_MODEL and prev.get("model"):
+        return _same_model(model, prev["model"])
+    return True
+
+
+def note_ok(
+    provider: str,
+    *,
+    model: str | None = None,
+    started: datetime | None = None,
+    probe: bool = False,
+) -> None:
+    """A call to `provider` worked: clear a recorded fault it disproves and say so once. Never
+    raises. `started` is when the call began; `probe` marks the key check."""
     key = f"provider_fault:{provider}"
     try:
         with session_scope() as session:
@@ -207,7 +309,7 @@ def note_ok(provider: str) -> None:
                 return
             _locked(session, key)
             prev = get_setting(session, key)
-            if not prev:
+            if not prev or not _disproves(prev, model=model, started=started, probe=probe):
                 return
             set_setting(session, key, None)
     except Exception as e:  # noqa: BLE001
@@ -223,13 +325,15 @@ def note_ok(provider: str) -> None:
 def _probe_anthropic(key: str) -> None:
     import anthropic
 
-    anthropic.Anthropic(api_key=key, max_retries=0, timeout=15).models.list(limit=1)
+    with anthropic.Anthropic(api_key=key, max_retries=0, timeout=15) as client:
+        client.models.list(limit=1)
 
 
 def _probe_openai(key: str) -> None:
     import openai
 
-    openai.OpenAI(api_key=key, max_retries=0, timeout=15).models.list()
+    with openai.OpenAI(api_key=key, max_retries=0, timeout=15) as client:
+        client.models.list()
 
 
 class MissingKey(Exception):
@@ -244,21 +348,23 @@ PROBES = {
 
 
 def check_providers() -> dict[str, str]:
-    """Free key checks (model listing), hourly and at startup: a dead key is found within the
-    hour even when no job happens to call the model."""
+    """Free key checks (model listing), hourly and a minute after start: a dead key is found
+    within the hour even when no job happens to call the model. A key that is accepted proves
+    nothing about credit, limits or models, so "key ok" clears only a rejected key."""
     settings = get_settings()
     out: dict[str, str] = {}
     for provider, (field, probe) in PROBES.items():
         key = getattr(settings, field)
+        started = datetime.now(UTC)
         try:
             if not key:
                 raise MissingKey(f"FO_{field.upper()} is not set")
             probe(key)
         except Exception as e:  # noqa: BLE001
-            f = note_failure(e, provider)
+            f = note_failure(e, provider, via_probe=True)
             out[provider] = f"{f.kind} ({f.status})" if f else f"unreachable ({type(e).__name__})"
             continue
-        note_ok(provider)
-        out[provider] = "ok"
+        note_ok(provider, started=started, probe=True)
+        out[provider] = "key ok"
     log.info("provider check: %s", out)
     return out

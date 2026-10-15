@@ -96,12 +96,15 @@ uv run fo execute-mode lineup live   # per category: lineup | add_drop | waiver;
   provider's own words if it is refusing us), what each job lane is running, and what failed for good
   in the last 24 hours. Start here when the staff goes quiet.
 - A model provider refuses every call (`#ops` tags the owner: "Anthropic rejected our API key", "is out
-  of credit", "hit its spend or usage limit"): briefings, notes, cards and GM chat are all down until a
-  person acts. For an expired or revoked key: create a new key at console.anthropic.com (API Keys; give
+  of credit", "hit its spend or usage limit", "the account or organization is disabled"): everything
+  on that provider is down until a person acts (the alert says what). For an expired or revoked key: create a new key at console.anthropic.com (API Keys; give
   it no expiry, or put a reminder a week before it ends), set it as `FO_ANTHROPIC_API_KEY` on Render's
   `front-office-worker` (saving restarts the worker), then disable the old key. OpenAI is the same with
   platform.openai.com and `FO_OPENAI_API_KEY`. The worker checks both keys hourly and a minute after
-  each start, and posts "is answering again" when calls work.
+  each start, and posts "is answering again" once a real call works (the key check alone clears only
+  a rejected key; credit and limits need a call that goes through).
+- The watchdog's "background jobs failed for good" counts failures other than a provider refusing us
+  and the kickoff polls; `!health` lists all of them.
 
 ## 8. The owner's hub (Pure80)
 
