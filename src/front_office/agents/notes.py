@@ -108,14 +108,22 @@ def our_starters(session) -> list[dict[str, Any]]:
 
 
 def beneficiaries(session, names: list[str]) -> list[dict[str, str]]:
-    """Who rosters each named player in our leagues: one of our teams, a rival, or nobody. A name
-    is resolved to one player first (league rosters and Sleeper's active players); a name that
-    matches no single player is 'unknown', never 'free agent', so no note pitches adding a player
-    someone already has under another spelling."""
+    """Who rosters each named player in our leagues: one of our teams, a rival, or nobody.
+
+    A name is resolved to one player first: by league rosters and Sleeper's ESPN-mapped players,
+    then by Sleeper's active players whatever their mapping (Sleeper maps only a quarter of them
+    to ESPN ids, and an unmapped backup is the usual beneficiary). It is a free agent only when no
+    league roster has a player with the same last name on the same NFL team; anything else is
+    'not matched', never 'free agent', so no note pitches adding a player someone already has
+    under another spelling."""
+    from front_office.agents.context import PRO_TEAMS
+    from front_office.analysis.intel import SLEEPER_TEAM
+    from front_office.db.models import SleeperPlayer
     from front_office.news.ingest import name_index
 
     owners: dict[int, list[str]] = {}
     roster_names: dict[int, str] = {}
+    rostered_at: set[tuple[str, str]] = set()  # (last name, NFL team) on any league roster
     leagues = set()
     for team, snap in _latest_snapshots(session):
         if team.league_id in leagues:
@@ -128,17 +136,30 @@ def beneficiaries(session, names: list[str]) -> list[dict[str, str]]:
         for t in snap.payload.get("teams", []):
             label = f"{ours[t['id']]} (ours)" if t["id"] in ours else (t.get("name") or "a rival")
             for e in t.get("roster", {}).get("entries", []):
-                pid = int(e["playerId"])
+                pid, player = int(e["playerId"]), e["playerPoolEntry"]["player"]
                 owners.setdefault(pid, []).append(label)
-                roster_names[pid] = e["playerPoolEntry"]["player"].get("fullName") or ""
+                roster_names[pid] = player.get("fullName") or ""
+                last = (norm_name(roster_names[pid]).split() or [""])[-1]
+                rostered_at.add((last, PRO_TEAMS.get(player.get("proTeamId"), "")))
     index = name_index(session, roster_names)
+    sleeper: dict[str, list[str]] = {}
+    for sp in session.execute(
+        select(SleeperPlayer).where(SleeperPlayer.nfl_team.is_not(None))
+    ).scalars():
+        sleeper.setdefault(norm_name(sp.name), []).append(
+            SLEEPER_TEAM.get(sp.nfl_team, sp.nfl_team)
+        )
     out = []
     for n in dict.fromkeys(names):
-        pid = index.get(norm_name(n))
-        if pid is None:
-            who = "unknown: this name matches no single player; check before adding"
-        else:
+        key = norm_name(n)
+        pid = index.get(key)
+        teams = sleeper.get(key, [])
+        if pid is not None:
             who = ", ".join(owners.get(pid, [])) or "free agent"
+        elif len(teams) == 1 and ((key.split() or [""])[-1], teams[0]) not in rostered_at:
+            who = "free agent"
+        else:
+            who = "not matched to one player: check before adding"
         out.append({"name": n, "rostered_by": who})
     return out
 

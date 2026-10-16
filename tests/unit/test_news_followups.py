@@ -238,7 +238,7 @@ def test_a_note_about_league_news_goes_to_front_office(league, monkeypatch):
     assert "#front-office" in seen["agent"]["instructions"] and seen["team_id"] is None
     assert '"our_teams"' in seen["prompt"] and "Runner Two (QUESTIONABLE)" in seen["prompt"]
     assert '{"name":"Backup Guy","rostered_by":"free agent"}' in seen["prompt"]
-    assert '{"name":"Hollywood X","rostered_by":"unknown' in seen["prompt"], "never 'free agent'"
+    assert '{"name":"Hollywood X","rostered_by":"not matched' in seen["prompt"], "not 'free agent'"
     assert "Earlier story" in seen["prompt"], "it sees what #front-office already showed"
     with session_scope() as s:
         assert not s.execute(select(Job).where(Job.kind == "lineup_proposal")).first()
@@ -364,3 +364,29 @@ def test_the_gm_lookup_marks_a_verdict_espn_has_overtaken():
     assert verdicts.as_seen_by_staff(v, "ACTIVE")["superseded_by_espn"] is True
     assert "superseded_by_espn" not in verdicts.as_seen_by_staff(v, "OUT")
     assert verdicts.as_seen_by_staff(None, "ACTIVE") is None
+
+
+def test_an_unmapped_backup_is_a_free_agent_unless_a_roster_may_hold_them(league):
+    """Sleeper maps few players to ESPN ids; the usual beneficiary is an unmapped backup."""
+    from front_office.agents.notes import beneficiaries
+
+    with session_scope() as s:
+        s.add_all(
+            [
+                SleeperPlayer(
+                    sleeper_id="t-2", espn_id=None, name="Practice Squad Back", nfl_team="DEN"
+                ),
+                # ESPN's roster has "Bench Three" at DEN; Sleeper spells the first name differently.
+                SleeperPlayer(sleeper_id="t-3", espn_id=None, name="Benchy Three", nfl_team="DEN"),
+            ]
+        )
+    with session_scope() as s:
+        got = {
+            b["name"]: b["rostered_by"]
+            for b in beneficiaries(s, ["Practice Squad Back", "Benchy Three", "Bench Three"])
+        }
+    assert got["Practice Squad Back"] == "free agent"
+    assert got["Benchy Three"].startswith("not matched"), (
+        "same last name and team as a rostered player"
+    )
+    assert got["Bench Three"] == "Good Locker Room Guy (ours)"
