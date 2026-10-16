@@ -653,3 +653,23 @@ async def test_a_turn_the_lock_gave_up_on_says_so_instead_of_blaming_the_model(b
     await _settle()
     assert ch.sent == [discord_bot.GAVE_UP_WAITING] and reactions == [SEEN, FAILED]
     assert bot.ops_posts and "gave up waiting" in bot.ops_posts[0]
+
+
+async def test_a_dead_model_key_is_named_in_the_reply(bot, monkeypatch):
+    """2026-10-15: the owner got "I couldn't answer that (ModelHTTPError)" for an expired key."""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    def expired(*a, **k):
+        raise ModelHTTPError(
+            401,
+            "claude-opus-5-5",
+            body={"error": {"type": "authentication_error", "message": "invalid x-api-key"}},
+        )
+
+    _chat(monkeypatch, expired)
+    ch = Channel()
+    msg, reactions = _message(ch)
+    await bot.on_message(msg)
+    await _settle()
+    assert len(ch.sent) == 1 and "Anthropic rejected our API key" in ch.sent[0]
+    assert "invalid x-api-key" in ch.sent[0] and reactions[-1] == FAILED

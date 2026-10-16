@@ -334,10 +334,17 @@ class FrontOfficeBot(discord.Client):
             return
         except Exception as e:  # noqa: BLE001
             log.exception("gm chat failed")
+            from front_office.agents.provider_health import describe
+
+            why = describe(e)
             reply = (
-                f"I couldn't answer that ({type(e).__name__}), even after retrying. "
-                "Ask again in a minute; if it keeps happening, `!reset` clears this "
-                "channel's chat memory."
+                f"I couldn't answer that. {why}"
+                if why
+                else (
+                    f"I couldn't answer that ({type(e).__name__}), even after retrying. "
+                    "Ask again in a minute; if it keeps happening, `!reset` clears this "
+                    "channel's chat memory."
+                )
             )
             await self._send_reply(message, reply)
             self._react(message, FAILED)

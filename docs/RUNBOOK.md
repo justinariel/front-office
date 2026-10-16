@@ -92,6 +92,23 @@ uv run fo execute-mode lineup live   # per category: lineup | add_drop | waiver;
   In M0 there are no executions; from M1 the retry card in Discord is the only path.
 - A request from the hub failed or hangs in `pending`: section 8 says what each outcome means.
   `uv run fo hub-requests` lists the latest ones with their outcomes.
+- `!health` in any Discord channel: heartbeat and gateway age, each model provider (and the
+  provider's own words if it is refusing us), what each job lane is running, and what failed for good
+  in the last 24 hours. Start here when the staff goes quiet.
+- A model provider refuses every call (`#ops` tags the owner: "Anthropic rejected our API key", "is out
+  of credit", "hit its spend or usage limit", "the account or organization is disabled"): everything
+  on that provider is down until a person acts (the alert says what). For an expired or revoked key: create a new key at console.anthropic.com (API Keys; give
+  it no expiry, or put a reminder a week before it ends), set it as `FO_ANTHROPIC_API_KEY` on Render's
+  `front-office-worker` (saving restarts the worker), then disable the old key. OpenAI is the same with
+  platform.openai.com and `FO_OPENAI_API_KEY`. The worker checks both keys hourly and a minute after
+  each start, and posts "is answering again" once a real call works (the key check alone clears only
+  a rejected key; credit and limits need a call that goes through).
+- The watchdog's "background jobs failed for good" counts failures other than a provider refusing us
+  and the kickoff lane's jobs; `!health` lists all of them. "kickoff status checks failed" and "T-20
+  policy check failed" are the kickoff lane: check the lineup in ESPN by hand before kickoff.
+- "does not have the model we asked for" names the model and the roles on it: set a model the account
+  has in `ROLE_MODELS` or `ROLE_FALLBACKS` (`src/front_office/agents/base.py`) and deploy. The fault
+  clears on the next answer once no role uses the old model.
 
 ## 8. The owner's hub (Pure80)
 

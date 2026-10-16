@@ -230,7 +230,9 @@ def _chat_failure(e: BaseException, cancelled: bool) -> str:
     if isinstance(e, UnexpectedModelBehavior):
         return "The GM could not produce a usable reply. Ask again."
     if isinstance(e, ModelHTTPError):
-        return f"The model service returned an error ({e.status_code}). Ask again in a minute."
+        from front_office.agents.provider_health import describe
+
+        return describe(e) or f"The model service returned an error ({e.status_code})."
     return f"The GM hit an error ({type(e).__name__}); it is in the worker log. Ask again."
 
 

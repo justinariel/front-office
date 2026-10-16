@@ -202,6 +202,18 @@ def build_scheduler() -> AsyncIOScheduler:
         id="league_sync_all",
         replace_existing=True,
     )
+    # A dead or expired model key is found within the hour, and a minute after a restart, even
+    # when no job calls the model (D57). Runs on the scheduler, not a job lane, so a stuck lane
+    # cannot hide it; the check is a free model listing.
+    from front_office.agents.provider_health import check_providers
+
+    sched.add_job(
+        check_providers,
+        IntervalTrigger(hours=1),
+        next_run_time=datetime.now(UTC) + timedelta(minutes=1),
+        id="provider_check",
+        replace_existing=True,
+    )
     sched.add_job(
         enqueue_prune,
         CronTrigger(timezone=tz, hour=3, minute=0),

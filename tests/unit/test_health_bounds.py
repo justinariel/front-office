@@ -5,8 +5,10 @@ from __future__ import annotations
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 import psycopg
+import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
@@ -277,3 +279,142 @@ def test_gateway_lifecycle_lines_reach_the_logs():
     configure_logging()
     assert logging.getLogger("discord.gateway").getEffectiveLevel() == logging.INFO
     assert logging.getLogger("discord.http").getEffectiveLevel() == logging.ERROR
+
+
+def _failed_jobs(rows, start=0):
+    from front_office.db.models import Job
+    from front_office.db.session import session_scope
+
+    now = datetime.now(UTC)
+    with session_scope() as s:
+        for i, (kind, err, minutes_ago) in enumerate(rows, start):
+            s.add(
+                Job(
+                    kind=kind,
+                    payload={},
+                    idempotency_key=f"failing-{i}",
+                    status="failed",
+                    last_error=err + "\nTraceback (most recent call last): ...",
+                    finished_at=now - timedelta(minutes=minutes_ago),
+                )
+            )
+
+
+def _run_watchdog(monkeypatch, delivered=True) -> list[str]:
+    posts: list[str] = []
+    monkeypatch.setattr(check, "post", lambda p: posts.append(p) or delivered)
+    monkeypatch.setattr(check, "check_unanswered", lambda cur, now: [])
+    monkeypatch.setenv("FO_DISCORD_OWNER_ID", "7")
+    assert check.main() == 0
+    return posts
+
+
+@pytest.fixture
+def watch(engine):
+    from front_office.db.session import session_scope
+
+    def clean():
+        with session_scope() as s:
+            s.execute(text("delete from jobs where idempotency_key like 'failing-%'"))
+            s.execute(text("delete from watchdog_alerts"))
+
+    clean()
+    yield
+    clean()
+
+
+def _failing(posts):
+    return [p for p in posts if "background jobs failed" in p]
+
+
+def test_jobs_that_keep_failing_tag_the_owner(watch, monkeypatch):
+    """2026-10-12: every job failed for three days and the watchdog was quiet."""
+    err = "ConnectTimeout: timed out reaching fantasy.espn.com key_AbCdEfGhIjKlMnOp"
+    _failed_jobs([(k, err, 10 * i) for i, k in enumerate(["briefing", "gm_notes", "gm_notes"])])
+    failing = _failing(_run_watchdog(monkeypatch))
+    assert len(failing) == 1 and failing[0].startswith("<@7> watchdog: 3 background jobs")
+    assert "gm_notes x2" in failing[0] and "ConnectTimeout" in failing[0]
+    assert "Traceback" not in failing[0] and "AbCdEfGh" not in failing[0]
+
+
+def test_failing_jobs_leave_out_provider_refusals_and_kickoff_jobs(watch, monkeypatch):
+    """A refusing provider is the worker's alert, with the fix (D57): counting the jobs it fails
+    would say it twice and keep saying it for hours after the fix. The kickoff lane's jobs have
+    rules of their own."""
+    dead = "ModelHTTPError: status_code: 401, model_name: claude-sonnet-5-5, body: {}"
+    broke = (
+        "ModelHTTPError: status_code: 400, model_name: claude-sonnet-5-5, body: {'type': "
+        "'error', 'error': {'type': 'invalid_request_error', 'message': 'Your credit balance "
+        "is too low to access the Anthropic API.'}}"
+    )
+    _failed_jobs(
+        [("briefing", dead, 1), ("gm_notes", broke, 2)]
+        + [("status_check", "x", 3), ("status_check", "x", 4), ("roster_scan", "boom", 5)]
+    )
+    posts = _run_watchdog(monkeypatch)
+    assert not [p for p in posts if "jobs failed" in p or "checks failed" in p]
+
+
+def test_a_failing_job_that_runs_hourly_does_not_flap(watch):
+    now = datetime.now(UTC)
+    old = [("news_ingest", now - timedelta(minutes=m), "boom") for m in (70, 130, 190)]
+    assert check.failing_jobs(old, now) is None, "a burst that stopped is not a new alert"
+    assert check.failing_jobs(old, now, ongoing=True), "an open one stays across an hour's gap"
+    stale = [("news_ingest", now - timedelta(minutes=m), "boom") for m in (190, 250, 310)]
+    assert check.failing_jobs(stale, now, ongoing=True) is None, "three hours quiet: recovered"
+    fresh = [("roster_scan", now - timedelta(minutes=m), "boom") for m in (5, 80, 90)]
+    assert check.failing_jobs(fresh, now).startswith("3 background jobs")
+    overloaded = "ModelHTTPError: status_code: 529, model_name: claude-sonnet-5-5, body: {}"
+    assert check.failing_jobs([("gm_notes", now, overloaded)] * 3, now), "transient errors count"
+
+
+def test_kickoff_checks_that_fail_tag_the_owner(watch, monkeypatch):
+    _failed_jobs([("status_check", "ReadTimeout: espn", m) for m in range(5)])
+    with_policy = [("policy_check", "KeyError: 'lineupSlotId'", 30)]
+    _failed_jobs(with_policy, start=5)
+    posts = _run_watchdog(monkeypatch)
+    status = [p for p in posts if "kickoff status checks failed" in p]
+    policy = [p for p in posts if "T-20 policy check" in p]
+    assert status and status[0].startswith("<@7> watchdog: 5 kickoff status checks")
+    assert policy and "lineupSlotId" in policy[0] and policy[0].startswith("<@7> ")
+
+
+def test_refusals_the_watchdog_leaves_out_are_the_ones_the_worker_alerts_on():
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    from front_office.agents import provider_health as ph
+
+    assert set(check.REFUSAL_WORDS) == set(ph.BILLING_WORDS + ph.LIMIT_WORDS + ph._DISABLED)
+    for status, message in [
+        (401, "invalid x-api-key"),
+        (403, "not allowed"),
+        (404, "model: x"),
+        (400, "Your credit balance is too low"),
+        (400, "You have reached your specified API usage limits."),
+        (400, "This organization has been disabled."),
+        (400, "Web search is disabled for this organization"),
+        (400, "thinking.type: must be one of enabled, disabled, adaptive"),
+        (429, "slow down"),
+        (529, "Overloaded"),
+    ]:
+        e = ModelHTTPError(status, "claude-sonnet-5-5", body={"error": {"message": message}})
+        line = f"{type(e).__name__}: {e}"
+        assert bool(check.PROVIDER_REFUSAL.search(line)) == ph.classify(e).blocking, message
+
+
+def test_an_alert_that_did_not_get_through_is_sent_again_with_its_tag(watch, monkeypatch):
+    _failed_jobs([("briefing", "boom", m) for m in range(3)])
+    assert _failing(_run_watchdog(monkeypatch, delivered=False))
+    again = _failing(_run_watchdog(monkeypatch))
+    assert again and again[0].startswith("<@7> watchdog: 3 background jobs")
+
+
+def test_the_owner_is_tagged_when_an_alert_starts_then_less_and_less():
+    hours = [h / 60 for h in range(0, 60 * 50, 2)]
+    tags = [
+        h
+        for prev, h in pairwise(hours)
+        if check.tags_passed(timedelta(hours=h)) > check.tags_passed(timedelta(hours=prev))
+    ]
+    assert [round(h) for h in tags] == [1, 2, 4, 8, 20, 32, 44]
+    assert check.tags_passed(timedelta(0)) == 1
