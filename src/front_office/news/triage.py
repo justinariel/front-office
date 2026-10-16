@@ -53,8 +53,12 @@ def schedule_event_scans(session, news_ids: list[int], now: datetime | None = No
 
 
 def _ours_by_name(session) -> dict[str, set[int]]:
-    """Normalized name -> our team ids rostering that player (any slot, bench and IR included)."""
-    out: dict[str, set[int]] = {}
+    """Normalized name -> our team ids rostering that player (any slot, bench and IR included),
+    for names that match one player only (league rosters and Sleeper's active players)."""
+    from front_office.news.ingest import name_index
+
+    by_id: dict[int, set[int]] = {}
+    names: dict[int, str] = {}
     for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
         snap = session.execute(
             select(LeagueSnapshot)
@@ -67,10 +71,11 @@ def _ours_by_name(session) -> dict[str, set[int]]:
             None,
         )
         for e in (t or {}).get("roster", {}).get("entries", []):
-            name = norm_name(e["playerPoolEntry"]["player"].get("fullName"))
-            if name:
-                out.setdefault(name, set()).add(team.id)
-    return out
+            pid = int(e["playerId"])
+            by_id.setdefault(pid, set()).add(team.id)
+            names[pid] = e["playerPoolEntry"]["player"].get("fullName") or ""
+    index = name_index(session, names)
+    return {name: by_id[pid] for name, pid in index.items() if pid in by_id}
 
 
 def _roster_context(session) -> dict[int, dict[str, Any]]:

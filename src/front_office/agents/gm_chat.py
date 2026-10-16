@@ -421,7 +421,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         from front_office.analysis.intel import Intel
         from front_office.analysis.upgrades import _proj
         from front_office.espn.snapshot import SLOT_LABELS, team_display_name
-        from front_office.news.verdicts import latest_verdicts
+        from front_office.news.verdicts import as_seen_by_staff, latest_verdicts
         from front_office.proposals.roster import find_free_agent
 
         settings = get_settings()
@@ -468,7 +468,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         p = found["player"]
         pid = int(p["id"])
         with session_scope() as s:
-            research = latest_verdicts(s, [pid]).get(pid)
+            research = as_seen_by_staff(latest_verdicts(s, [pid]).get(pid), p.get("injuryStatus"))
             since = datetime.now(UTC) - timedelta(days=7)
             news = []
             for r in s.execute(

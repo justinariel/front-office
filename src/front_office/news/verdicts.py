@@ -75,6 +75,15 @@ def ruled_out(verdict: dict[str, Any] | None, status: str | None) -> bool:
     )
 
 
+def as_seen_by_staff(verdict: dict[str, Any] | None, status: str | None) -> dict[str, Any] | None:
+    """A verdict as the GM and the Personnel Director read it: one that ESPN has overtaken since
+    the check (ruled out then, activated now) is marked superseded_by_espn."""
+    if verdict and (verdict.get("availability") or "").lower() in UNAVAILABLE:
+        if not ruled_out(verdict, status):
+            return {**verdict, "superseded_by_espn": True}
+    return verdict
+
+
 def apply_to_players(session: Session, players: list[Any]) -> list[dict[str, Any]]:
     """Mark players the research says are unavailable as OUT so the optimizer benches them.
 

@@ -23,6 +23,7 @@ from front_office.db.models import (
     Projection,
     Proposal,
     Setting,
+    SleeperPlayer,
     Team,
 )
 from front_office.db.session import session_scope, set_setting
@@ -45,6 +46,7 @@ def league(engine):
             for model in CLEANUP:
                 s.execute(delete(model))
             s.execute(delete(Team))
+            s.execute(delete(SleeperPlayer).where(SleeperPlayer.sleeper_id.like("t-%")))
             s.execute(delete(EspnAccount))
             s.execute(
                 delete(Setting).where(
@@ -60,7 +62,7 @@ def league(engine):
         s.add(acct)
         s.flush()
         team = Team(
-            slug="nn",
+            slug="mambas",  # a team note reads playbook/mambas.md
             league_id=1,
             espn_team_id=1,
             team_name="Good Locker Room Guy",
@@ -193,13 +195,16 @@ def test_a_note_about_league_news_goes_to_front_office(league, monkeypatch):
     with session_scope() as s:
         set_setting(s, "discord:channel:front-office", 555)
         set_setting(s, "channel_log:555", [{"at": "Sun", "role": "gm", "text": "Earlier story"}])
+        s.add(SleeperPlayer(sleeper_id="t-1", espn_id=4242, name="Backup Guy", nfl_team="DEN"))
         item = NewsItem(
             source="espn",
             source_id="n1",
             headline="Starter tears ACL; backup takes over",
             player_ids=[999],
             content_hash="n1",
-            triage={"verdict": {"severity": "high", "opportunity_for": ["Backup Guy"]}},
+            triage={
+                "verdict": {"severity": "high", "opportunity_for": ["Backup Guy", "Hollywood X"]}
+            },
         )
         s.add(item)
         s.flush()
@@ -233,6 +238,7 @@ def test_a_note_about_league_news_goes_to_front_office(league, monkeypatch):
     assert "#front-office" in seen["agent"]["instructions"] and seen["team_id"] is None
     assert '"our_teams"' in seen["prompt"] and "Runner Two (QUESTIONABLE)" in seen["prompt"]
     assert '{"name":"Backup Guy","rostered_by":"free agent"}' in seen["prompt"]
+    assert '{"name":"Hollywood X","rostered_by":"unknown' in seen["prompt"], "never 'free agent'"
     assert "Earlier story" in seen["prompt"], "it sees what #front-office already showed"
     with session_scope() as s:
         assert not s.execute(select(Job).where(Job.kind == "lineup_proposal")).first()
@@ -304,3 +310,57 @@ def test_the_schedule_is_keyed_by_our_team_abbreviations():
     schedule = fetch_pro_schedule(2026, http)
     assert set(schedule) == {"CHI", "WSH"} and schedule["CHI"]["bye"] == 5
     assert schedule["CHI"]["opponents"] == {7: "vs WSH"}
+
+
+def test_each_team_gets_its_note_on_a_story_that_helps_both(league, monkeypatch):
+    from front_office.agents import notes
+
+    with session_scope() as s:
+        legacy = NewsItem(
+            source="espn",
+            source_id="n4",
+            headline="Old story",
+            player_ids=[999],
+            content_hash="n4",
+            triage={"notified_at": "2026-10-01T00:00:00+00:00"},
+        )
+        s.add_all([legacy])
+        s.flush()
+        legacy_id = legacy.id
+    with session_scope() as s:
+        item = NewsItem(
+            source="espn",
+            source_id="n3",
+            headline="Split backfield",
+            player_ids=[999],
+            content_hash="n3",
+            triage={"verdict": {"severity": "high"}},
+        )
+        s.add(item)
+        s.flush()
+        news_id = item.id
+    ran = []
+    monkeypatch.setattr(notes, "get_settings", lambda: SimpleNamespace(discord_bot_token=None))
+    monkeypatch.setattr(notes, "role_model", lambda role: (None, None))
+    monkeypatch.setattr(notes, "Agent", lambda model, **kw: kw)
+    monkeypatch.setattr(
+        notes,
+        "run_recorded",
+        lambda role, agent, prompt, **k: (
+            ran.append(k["team_id"])
+            or notes.Note(worth_telling=False, headline="h", bullets=[], intent="none"),
+            None,
+        ),
+    )
+    notes.gm_notes(league, [news_id])
+    notes.gm_notes(0, [news_id])
+    assert notes.gm_notes(league, [news_id])["reason"] == "already notified"
+    assert ran == [league, None], "the second team is not shut out by the first team's note"
+    assert notes.gm_notes(0, [legacy_id])["reason"] == "already notified", "rows from before"
+
+
+def test_the_gm_lookup_marks_a_verdict_espn_has_overtaken():
+    v = {"availability": "out", "espn_status": "OUT", "reason": "knee"}
+    assert verdicts.as_seen_by_staff(v, "ACTIVE")["superseded_by_espn"] is True
+    assert "superseded_by_espn" not in verdicts.as_seen_by_staff(v, "OUT")
+    assert verdicts.as_seen_by_staff(None, "ACTIVE") is None

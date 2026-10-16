@@ -71,6 +71,14 @@ class Note(BaseModel):
     )
 
 
+def _noted_for(row: NewsItem, team_id: int) -> bool:
+    """One story can matter to both teams (each rosters a player it helps): each gets its note.
+    Rows noted before notes were tracked per team count as noted for everyone."""
+    triage = row.triage or {}
+    teams = triage.get("notified_teams")
+    return team_id in teams if teams is not None else bool(triage.get("notified_at"))
+
+
 def _latest_snapshots(session) -> list[tuple[Team, LeagueSnapshot]]:
     out = []
     for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
@@ -100,8 +108,14 @@ def our_starters(session) -> list[dict[str, Any]]:
 
 
 def beneficiaries(session, names: list[str]) -> list[dict[str, str]]:
-    """Who rosters each named player in our leagues: one of our teams, a rival, or nobody."""
-    owners: dict[str, list[str]] = {}
+    """Who rosters each named player in our leagues: one of our teams, a rival, or nobody. A name
+    is resolved to one player first (league rosters and Sleeper's active players); a name that
+    matches no single player is 'unknown', never 'free agent', so no note pitches adding a player
+    someone already has under another spelling."""
+    from front_office.news.ingest import name_index
+
+    owners: dict[int, list[str]] = {}
+    roster_names: dict[int, str] = {}
     leagues = set()
     for team, snap in _latest_snapshots(session):
         if team.league_id in leagues:
@@ -114,12 +128,19 @@ def beneficiaries(session, names: list[str]) -> list[dict[str, str]]:
         for t in snap.payload.get("teams", []):
             label = f"{ours[t['id']]} (ours)" if t["id"] in ours else (t.get("name") or "a rival")
             for e in t.get("roster", {}).get("entries", []):
-                name = norm_name(e["playerPoolEntry"]["player"].get("fullName"))
-                owners.setdefault(name, []).append(label)
-    return [
-        {"name": n, "rostered_by": ", ".join(owners.get(norm_name(n), [])) or "free agent"}
-        for n in dict.fromkeys(names)
-    ]
+                pid = int(e["playerId"])
+                owners.setdefault(pid, []).append(label)
+                roster_names[pid] = e["playerPoolEntry"]["player"].get("fullName") or ""
+    index = name_index(session, roster_names)
+    out = []
+    for n in dict.fromkeys(names):
+        pid = index.get(norm_name(n))
+        if pid is None:
+            who = "unknown: this name matches no single player; check before adding"
+        else:
+            who = ", ".join(owners.get(pid, [])) or "free agent"
+        out.append({"name": n, "rostered_by": who})
+    return out
 
 
 def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
@@ -127,7 +148,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
     with session_scope() as session:
         team = session.get(Team, team_id) if team_id else None
         rows = session.execute(select(NewsItem).where(NewsItem.id.in_(news_ids))).scalars().all()
-        already = [r for r in rows if (r.triage or {}).get("notified_at")]
+        already = [r for r in rows if _noted_for(r, team_id)]
         rows = [r for r in rows if r not in already]
         if not rows:
             return {"posted": False, "reason": "already notified"}
@@ -200,6 +221,9 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             r = session.get(NewsItem, rid)
             r.triage = {
                 **(r.triage or {}),
+                "notified_teams": sorted(
+                    set((r.triage or {}).get("notified_teams") or []) | {team_id}
+                ),
                 "notified_at": datetime.now(UTC).isoformat(),
                 "note_report_id": report_id,
                 "worth_telling": note.worth_telling and not quiet,
