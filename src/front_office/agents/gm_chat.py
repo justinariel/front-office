@@ -285,7 +285,10 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             snap = _latest_snapshot(s, t)
             ctx_ = roster_context(snap.payload, t.espn_team_id, session=s)
             ctx_["snapshot_taken_at"] = (snap.last_seen_at or snap.taken_at).isoformat()
-            ctx_["note"] = "injury_label and research are authoritative over ESPN's status tag"
+            ctx_["note"] = (
+                "injury_label and research are authoritative over ESPN's status tag, except "
+                "research marked superseded_by_espn: ESPN activated the player after that check"
+            )
             return ctx_
 
     @agent.tool

@@ -1,8 +1,9 @@
 """GM notes: what the staff noticed and intends to do. One team, a few lines, no decision asked.
 
 News that names no player on our rosters (a role opening elsewhere, a rival's move, a player we
-watch) has no team channel; its note goes to #front-office, where cross-team things go, with each
-team's starters so it can say whether either of us would use the player (D47, D58).
+watch) has no team channel; its note goes to #front-office, where cross-team things go (D47, D58).
+It sees each team's starters, who rosters each player the news says benefits (only a free agent
+can be added), and what #front-office already showed, so the same story is not posted twice.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from front_office.agents.base import (
     web_search,
 )
 from front_office.agents.context import roster_context
+from front_office.analysis.intel import norm_name
 from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
@@ -39,11 +41,15 @@ NOTE_INSTRUCTIONS = (
 )
 
 LEAGUE_NOTE_INSTRUCTIONS = (
-    "\n\nThis news names no player on our rosters, so the note goes to #front-office, not a "
-    "team channel. our_teams lists each team's starters. Say who benefits and whether that player "
-    "would start for one of our teams. You cannot change a lineup from here: intent is "
-    "consider_add, watch or none."
+    "\n\nThis news is not about a player on our rosters, so the note goes to #front-office, not "
+    "a team channel. our_teams lists each team's starters (with ESPN's tag when not active). "
+    "beneficiaries says who rosters each player the news says benefits: only a free agent can be "
+    "added. Say who benefits and whether a free agent among them would start for one of our teams. "
+    "recent_posts is what #front-office already showed: if it covers this story, set "
+    "worth_telling false. You cannot change a lineup from here: intent is consider_add (a free "
+    "agent only), watch or none."
 )
+RECENT_POSTS = 8
 
 QUIET_INTENTS = ("watch", "none")
 
@@ -65,8 +71,7 @@ class Note(BaseModel):
     )
 
 
-def our_starters(session) -> list[dict[str, Any]]:
-    """Each team's starters by position, names only: enough to say whether a player would start."""
+def _latest_snapshots(session) -> list[tuple[Team, LeagueSnapshot]]:
     out = []
     for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
         snap = session.execute(
@@ -75,14 +80,46 @@ def our_starters(session) -> list[dict[str, Any]]:
             .order_by(LeagueSnapshot.taken_at.desc())
             .limit(1)
         ).scalar_one_or_none()
-        if not snap:
-            continue
+        if snap:
+            out.append((team, snap))
+    return out
+
+
+def our_starters(session) -> list[dict[str, Any]]:
+    """Each team's starters by position, names only, with ESPN's tag when not active: enough to
+    say whether a player would start."""
+    out = []
+    for team, snap in _latest_snapshots(session):
         starters: dict[str, list[str]] = {}
         for p in roster_players(snap.payload, team.espn_team_id):
             if p.slot not in (BENCH, IR):
-                starters.setdefault(p.position, []).append(p.name)
+                tag = "" if p.injury_status == "ACTIVE" else f" ({p.injury_status})"
+                starters.setdefault(p.position, []).append(p.name + tag)
         out.append({"team": team.team_name, "starters": starters})
     return out
+
+
+def beneficiaries(session, names: list[str]) -> list[dict[str, str]]:
+    """Who rosters each named player in our leagues: one of our teams, a rival, or nobody."""
+    owners: dict[str, list[str]] = {}
+    leagues = set()
+    for team, snap in _latest_snapshots(session):
+        if team.league_id in leagues:
+            continue
+        leagues.add(team.league_id)
+        ours = {
+            t.espn_team_id: t.team_name
+            for t in session.execute(select(Team).where(Team.league_id == team.league_id)).scalars()
+        }
+        for t in snap.payload.get("teams", []):
+            label = f"{ours[t['id']]} (ours)" if t["id"] in ours else (t.get("name") or "a rival")
+            for e in t.get("roster", {}).get("entries", []):
+                name = norm_name(e["playerPoolEntry"]["player"].get("fullName"))
+                owners.setdefault(name, []).append(label)
+    return [
+        {"name": n, "rostered_by": ", ".join(owners.get(norm_name(n), [])) or "free agent"}
+        for n in dict.fromkeys(names)
+    ]
 
 
 def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
@@ -125,9 +162,16 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             ctx["playbook"] = (REPO_ROOT / "playbook" / f"{team.slug}.md").read_text()[:6000]
             channel_id = team.discord_channel_id
         else:
-            ctx["our_teams"] = our_starters(session)
             front_office = get_setting(session, "discord:channel:front-office")
             channel_id = int(front_office) if front_office else None
+            ctx["our_teams"] = our_starters(session)
+            ctx["beneficiaries"] = beneficiaries(
+                session, [n for item in items for n in (item["opportunity_for"] or [])]
+            )
+            ctx["recent_posts"] = [
+                {"at": e.get("at"), "text": e.get("text")}
+                for e in get_setting(session, f"channel_log:{channel_id}", [])[-RECENT_POSTS:]
+            ]
         row_ids = [r.id for r in rows]
 
     instructions, prompt_hash = load_prompt("gm")

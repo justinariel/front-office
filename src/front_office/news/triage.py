@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 
 from front_office.agents.scout import triage
+from front_office.analysis.intel import norm_name
 from front_office.db.models import LeagueSnapshot, NewsItem, Player, Team
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.snapshot import SLOT_LABELS
@@ -51,6 +52,27 @@ def schedule_event_scans(session, news_ids: list[int], now: datetime | None = No
     return queued
 
 
+def _ours_by_name(session) -> dict[str, set[int]]:
+    """Normalized name -> our team ids rostering that player (any slot, bench and IR included)."""
+    out: dict[str, set[int]] = {}
+    for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+        snap = session.execute(
+            select(LeagueSnapshot)
+            .where(LeagueSnapshot.team_id == team.id)
+            .order_by(LeagueSnapshot.taken_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        t = next(
+            (t for t in (snap.payload["teams"] if snap else []) if t["id"] == team.espn_team_id),
+            None,
+        )
+        for e in (t or {}).get("roster", {}).get("entries", []):
+            name = norm_name(e["playerPoolEntry"]["player"].get("fullName"))
+            if name:
+                out.setdefault(name, set()).add(team.id)
+    return out
+
+
 def _roster_context(session) -> dict[int, dict[str, Any]]:
     """player_id -> {name, position, teams: [{slug, slot, projection}]} from latest snapshots."""
     out: dict[int, dict[str, Any]] = {}
@@ -87,6 +109,7 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
         if not rows:
             return {"triaged": 0}
         roster = _roster_context(session)
+        ours = _ours_by_name(session)
         players = {
             p.espn_id: p
             for p in session.execute(
@@ -147,7 +170,11 @@ def run_triage(news_ids: list[int]) -> dict[str, Any]:
                 }
                 triaged += 1
                 if worth_a_note(v, reason_for.get(v.news_id)):
-                    for tid in team_ids_for.get(v.news_id, set()) or [0]:
+                    # News that names none of our players can still open a job for one of them
+                    # (our backup takes over): that team's note can start them; #front-office
+                    # (team 0) gets the rest (D58).
+                    gains = set().union(*(ours.get(norm_name(n), set()) for n in v.opportunity_for))
+                    for tid in team_ids_for.get(v.news_id, set()) or gains or [0]:
                         notify.setdefault(tid, []).append(v.news_id)
                 if v.severity == "high" and (v.action_needed or v.opportunity_for):
                     urgent.append(v.news_id)

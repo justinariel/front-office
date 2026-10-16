@@ -89,7 +89,7 @@ def _bye(team: str, week: int) -> None:
     with session_scope() as s:
         set_setting(
             s,
-            "pro_schedule:2026",
+            "pro_schedule:v2:2026",
             {"at": datetime.now(UTC).isoformat(), "value": {team: {"bye": week, "opponents": {}}}},
         )
 
@@ -192,6 +192,7 @@ def test_a_note_about_league_news_goes_to_front_office(league, monkeypatch):
 
     with session_scope() as s:
         set_setting(s, "discord:channel:front-office", 555)
+        set_setting(s, "channel_log:555", [{"at": "Sun", "role": "gm", "text": "Earlier story"}])
         item = NewsItem(
             source="espn",
             source_id="n1",
@@ -230,6 +231,76 @@ def test_a_note_about_league_news_goes_to_front_office(league, monkeypatch):
     assert out["posted"] is True and [p[0] for p in posts] == [555, "log"]
     assert "lineup card" not in posts[0][1], "no lineup card can follow a league note"
     assert "#front-office" in seen["agent"]["instructions"] and seen["team_id"] is None
-    assert '"our_teams"' in seen["prompt"] and "Quarterback One" in seen["prompt"]
+    assert '"our_teams"' in seen["prompt"] and "Runner Two (QUESTIONABLE)" in seen["prompt"]
+    assert '{"name":"Backup Guy","rostered_by":"free agent"}' in seen["prompt"]
+    assert "Earlier story" in seen["prompt"], "it sees what #front-office already showed"
     with session_scope() as s:
         assert not s.execute(select(Job).where(Job.kind == "lineup_proposal")).first()
+
+
+def test_news_that_opens_a_job_for_our_own_player_goes_to_that_team(league, monkeypatch):
+    """Denver's starter is hurt and our bench player takes over: the team note can start them,
+    and #front-office must not pitch adding a player we already have."""
+    from front_office.agents.scout import Triage, TriageBatch
+    from front_office.news import triage
+
+    with session_scope() as s:
+        item = NewsItem(
+            source="espn",
+            source_id="n2",
+            headline="Denver starter tears ACL; Bench Three takes over",
+            player_ids=[999],
+            content_hash="n2",
+            triage={"scope": {"reason": "nfl", "team_ids": [], "player_ids": [999]}},
+        )
+        s.add(item)
+        s.flush()
+        news_id = item.id
+    verdict = Triage(
+        news_id=news_id,
+        severity="high",
+        status_change=True,
+        opportunity_for=["Bench Three"],
+        action_needed=True,
+        summary="Bench Three starts.",
+    )
+    monkeypatch.setattr(triage, "triage", lambda batch: (TriageBatch(items=[verdict]), None))
+    assert triage.run_triage([news_id])["notify"] == {league: 1}
+    with session_scope() as s:
+        (job,) = s.execute(select(Job).where(Job.kind == "gm_notes")).scalars()
+        assert job.payload["team_id"] == league
+
+
+def test_the_staff_is_told_when_espn_has_activated_a_player_research_ruled_out(league):
+    from front_office.agents.context import roster_context
+
+    _verdict(QB, "out", days_ago=1, espn_status="OUT", reason="knee")
+    _verdict(WR, "out", days_ago=1, espn_status="OUT", reason="ankle")
+    stub = SimpleNamespace(profile=lambda player: {})
+    with session_scope() as s:
+        ctx = roster_context(copy.deepcopy(FIXTURE), 1, session=s, intel=stub)
+    rows = {r["name"]: r for r in ctx["roster"]}
+    qb, wr = rows["Quarterback One"], rows["Bench Three"]
+    assert qb["research"]["superseded_by_espn"] is True
+    assert "per research" not in str(qb.get("injury_label")), "ESPN's tag stands"
+    assert wr["injury_label"] == "OUT per research: ankle", "still OUT on ESPN: the verdict holds"
+
+
+def test_the_schedule_is_keyed_by_our_team_abbreviations():
+    from front_office.analysis.intel import fetch_pro_schedule
+
+    games = {"7": [{"homeProTeamId": 3, "awayProTeamId": 28}]}
+    data = {
+        "settings": {
+            "proTeams": [
+                {"id": 3, "abbrev": "Chi", "byeWeek": 5, "proGamesByScoringPeriod": games},
+                {"id": 28, "abbrev": "Wsh", "byeWeek": 12, "proGamesByScoringPeriod": games},
+            ]
+        }
+    }
+    http = SimpleNamespace(
+        get=lambda *a, **k: SimpleNamespace(raise_for_status=lambda: None, json=lambda: data)
+    )
+    schedule = fetch_pro_schedule(2026, http)
+    assert set(schedule) == {"CHI", "WSH"} and schedule["CHI"]["bye"] == 5
+    assert schedule["CHI"]["opponents"] == {7: "vs WSH"}

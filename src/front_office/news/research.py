@@ -50,9 +50,9 @@ def _agent() -> tuple[Agent, Any, str]:
 
 def _teams_on_bye(session, season: int, period: int) -> set[str]:
     """NFL teams on bye this scoring period, from the cached ESPN schedule; empty if unknown."""
-    from front_office.analysis.intel import cached, fetch_pro_schedule
+    from front_office.analysis.intel import pro_schedule
 
-    schedule = cached(session, f"pro_schedule:{season}", 24, lambda: fetch_pro_schedule(season))
+    schedule = pro_schedule(session, season)
     return {abbr for abbr, t in (schedule or {}).items() if t.get("bye") == period}
 
 

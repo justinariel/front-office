@@ -105,7 +105,7 @@ def roster_context(
             }
         )
     if session is not None:
-        from front_office.news.verdicts import latest_verdicts
+        from front_office.news.verdicts import UNAVAILABLE, latest_verdicts, ruled_out
 
         ids = [int(e["playerId"]) for e in team["roster"]["entries"]]
         verdicts = latest_verdicts(session, ids)
@@ -113,8 +113,12 @@ def roster_context(
             v = verdicts.get(int(e["playerId"]))
             if v:
                 row["research"] = v
-                if (v.get("availability") or "").lower() in ("out", "suspended", "exempt"):
+                status = e["playerPoolEntry"]["player"].get("injuryStatus")
+                if ruled_out(v, status):
                     row["injury_label"] = f"OUT per research: {v.get('reason')}"
+                elif (v.get("availability") or "").lower() in UNAVAILABLE:
+                    # ESPN activated the player after the check: its tag stands until the next one.
+                    row["research"] = {**v, "superseded_by_espn": True}
     if intel is None and session is not None:
         from front_office.analysis.intel import Intel
 

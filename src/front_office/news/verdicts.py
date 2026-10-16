@@ -65,6 +65,16 @@ def espn_cleared_since(verdict: dict[str, Any], status: str | None) -> bool:
     return then is not None and now is not None and now < then
 
 
+def ruled_out(verdict: dict[str, Any] | None, status: str | None) -> bool:
+    """The research still has the player unavailable: out, suspended or exempt, and ESPN has not
+    moved them toward playing since the check. The lineup and the staff's roster view share it."""
+    return (
+        bool(verdict)
+        and (verdict.get("availability") or "").lower() in UNAVAILABLE
+        and not espn_cleared_since(verdict, status)
+    )
+
+
 def apply_to_players(session: Session, players: list[Any]) -> list[dict[str, Any]]:
     """Mark players the research says are unavailable as OUT so the optimizer benches them.
 
@@ -75,11 +85,7 @@ def apply_to_players(session: Session, players: list[Any]) -> list[dict[str, Any
     changed = []
     for p in players:
         v = verdicts.get(p.player_id)
-        if not v or (v.get("availability") or "").lower() not in UNAVAILABLE:
-            continue
-        if p.injury_status not in ("ACTIVE", "DAY_TO_DAY") or espn_cleared_since(
-            v, p.injury_status
-        ):
+        if p.injury_status not in ("ACTIVE", "DAY_TO_DAY") or not ruled_out(v, p.injury_status):
             continue
         p.injury_status = "OUT"
         changed.append({"player": p.name, "reason": v.get("reason")})
