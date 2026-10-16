@@ -146,17 +146,22 @@ def usage_from_stats(player: dict[str, Any], season: int, period: int) -> dict[s
 
 
 def fetch_pro_schedule(season: int, http: httpx.Client | None = None) -> dict[str, dict[str, Any]]:
-    """NFL team abbreviation -> {bye, opponents: {week: 'vs KC' | '@ KC'}} for the season."""
+    """NFL team abbreviation -> {bye, opponents: {week: 'vs KC' | '@ KC'}} for the season.
+
+    Keyed by the abbreviations every lookup uses (PRO_TEAMS, by ESPN's pro team id), not the
+    schedule's own `abbrev`, which ESPN writes in mixed case for city names ('Chi', 'Wsh')."""
+    from front_office.agents.context import PRO_TEAMS
+
     client = http or httpx.Client(timeout=30)
     r = client.get(
         SEASON_URL.format(season=season), params={"view": "proTeamSchedules_wl"}, headers=UA
     )
     r.raise_for_status()
     teams = r.json().get("settings", {}).get("proTeams", [])
-    by_id = {t["id"]: t.get("abbrev") for t in teams}
+    by_id = {t["id"]: PRO_TEAMS.get(t["id"]) or (t.get("abbrev") or "").upper() for t in teams}
     out: dict[str, dict[str, Any]] = {}
     for t in teams:
-        abbr = t.get("abbrev")
+        abbr = by_id[t["id"]]
         if not abbr or abbr == "FA":
             continue
         opponents: dict[int, str] = {}
@@ -167,6 +172,12 @@ def fetch_pro_schedule(season: int, http: httpx.Client | None = None) -> dict[st
                 opponents[int(wk)] = ("vs " if home else "@ ") + str(by_id.get(other, "?"))
         out[abbr] = {"bye": t.get("byeWeek"), "opponents": opponents}
     return out
+
+
+def pro_schedule(session: Any, season: int) -> dict[str, dict[str, Any]]:
+    """The season's NFL schedule (fetch_pro_schedule), cached for a day. The key's v2 marks the
+    PRO_TEAMS keying; entries stored before it used ESPN's mixed-case abbreviations."""
+    return cached(session, f"pro_schedule:v2:{season}", 24, lambda: fetch_pro_schedule(season))
 
 
 def schedule_view(
@@ -334,7 +345,7 @@ class Intel:
         from front_office.db.models import SleeperPlayer
         from front_office.db.session import get_setting
 
-        schedule = cached(session, f"pro_schedule:{season}", 24, lambda: fetch_pro_schedule(season))
+        schedule = pro_schedule(session, season)
         env_key = f"game_env:{season}:{period}"
         previous = (get_setting(session, env_key) or {}).get("value") or {}
         env, env_as_of, env_stale = cached_entry(
