@@ -1,4 +1,9 @@
-"""GM notes: what the staff noticed and intends to do. One team, a few lines, no decision asked."""
+"""GM notes: what the staff noticed and intends to do. One team, a few lines, no decision asked.
+
+News that names no player on our rosters (a role opening elsewhere, a rival's move, a player we
+watch) has no team channel; its note goes to #front-office, where cross-team things go, with each
+team's starters so it can say whether either of us would use the player (D47, D58).
+"""
 
 from __future__ import annotations
 
@@ -21,7 +26,7 @@ from front_office.agents.context import roster_context
 from front_office.chat.cards import log_channel_post
 from front_office.chat.surface import post_message
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
-from front_office.db.session import session_scope
+from front_office.db.session import get_setting, session_scope
 from front_office.projections.ingest import BENCH, IR, roster_players
 from front_office.settings import get_settings
 
@@ -31,6 +36,13 @@ NOTE_INSTRUCTIONS = (
     "is a lineup change. Roster adds and drops are proposals for later: say 'I want to', not "
     "'I am'. If nothing changes what we should do, set worth_telling false. A confirmation that "
     "nothing changed (active as expected, role unchanged) is not worth telling."
+)
+
+LEAGUE_NOTE_INSTRUCTIONS = (
+    "\n\nThis news names no player on our rosters, so the note goes to #front-office, not a "
+    "team channel. our_teams lists each team's starters. Say who benefits and whether that player "
+    "would start for one of our teams. You cannot change a lineup from here: intent is "
+    "consider_add, watch or none."
 )
 
 QUIET_INTENTS = ("watch", "none")
@@ -51,6 +63,26 @@ class Note(BaseModel):
     intent: str = Field(
         description="one of: watch | propose_lineup | consider_add | consider_drop | none"
     )
+
+
+def our_starters(session) -> list[dict[str, Any]]:
+    """Each team's starters by position, names only: enough to say whether a player would start."""
+    out = []
+    for team in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars():
+        snap = session.execute(
+            select(LeagueSnapshot)
+            .where(LeagueSnapshot.team_id == team.id)
+            .order_by(LeagueSnapshot.taken_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if not snap:
+            continue
+        starters: dict[str, list[str]] = {}
+        for p in roster_players(snap.payload, team.espn_team_id):
+            if p.slot not in (BENCH, IR):
+                starters.setdefault(p.position, []).append(p.name)
+        out.append({"team": team.team_name, "starters": starters})
+    return out
 
 
 def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
@@ -92,6 +124,10 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             }
             ctx["playbook"] = (REPO_ROOT / "playbook" / f"{team.slug}.md").read_text()[:6000]
             channel_id = team.discord_channel_id
+        else:
+            ctx["our_teams"] = our_starters(session)
+            front_office = get_setting(session, "discord:channel:front-office")
+            channel_id = int(front_office) if front_office else None
         row_ids = [r.id for r in rows]
 
     instructions, prompt_hash = load_prompt("gm")
@@ -99,7 +135,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
     agent = Agent(
         model,
         output_type=Note,
-        instructions=instructions + NOTE_INSTRUCTIONS,
+        instructions=instructions + NOTE_INSTRUCTIONS + ("" if team else LEAGUE_NOTE_INSTRUCTIONS),
         capabilities=[web_search(max_uses=3)],
     )
     prompt = "NEWS AND CONTEXT:\n" + compact_json(ctx)
@@ -137,7 +173,7 @@ def gm_notes(team_id: int, news_ids: list[int]) -> dict[str, Any]:
             )
     if note.worth_telling and not quiet and channel_id and settings.discord_bot_token:
         text = f"**{note.headline}**\n" + "\n".join(f"• {b}" for b in note.bullets[:3])
-        if note.intent == "propose_lineup":
+        if note.intent == "propose_lineup" and team:
             text += "\nA lineup card follows if the numbers agree."
         elif note.intent in ("consider_add", "consider_drop"):
             text += (
