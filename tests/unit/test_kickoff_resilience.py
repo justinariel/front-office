@@ -55,7 +55,7 @@ def team(engine, monkeypatch):
                 s.execute(delete(model))
             s.execute(delete(Team))
             s.execute(delete(EspnAccount))
-            s.execute(delete(Setting).where(Setting.key.like("status_baseline:%")))
+            s.execute(delete(Setting).where(Setting.key.like("status_%")))
 
     clean()
     with session_scope() as s:
@@ -253,45 +253,3 @@ def test_a_card_posted_twice_is_one_message_and_its_thread_is_optional(monkeypat
             == 99
         )
     assert sent == ["card-7-2", "card-7-2"], "Discord returns the first message for a repeat"
-
-
-def test_the_alert_goes_out_only_for_a_card_that_was_posted(team, monkeypatch):
-    from front_office.chat import cards, surface
-    from front_office.proposals import lineup
-
-    alerts = []
-    monkeypatch.setattr(kickoff, "EspnReadClient", FakeReads)
-    monkeypatch.setattr(
-        kickoff,
-        "get_settings",
-        lambda: type(
-            "S",
-            (),
-            {"discord_bot_token": "t", "secret_key": "k", "espn_reads_base": "x", "season": 2026},
-        ),
-    )
-    monkeypatch.setattr(kickoff, "Vault", lambda key: None)
-    monkeypatch.setattr(cards, "channel_id_for", lambda name: 5)
-    monkeypatch.setattr(surface, "post_message", lambda *a, **k: alerts.append(k.get("nonce")))
-    with session_scope() as s:
-        s.get(Team, team).discord_channel_id = 777
-    out = _with_status(RUNNER, "OUT")
-    results = iter(
-        [
-            {"proposal_id": 3, "version": 1, "posted": False},
-            {"proposal_id": 3, "version": 1, "posted": True},
-        ]
-    )
-    monkeypatch.setattr(lineup, "propose_lineup", lambda slug, **kw: next(results))
-    FakeReads.payloads = [copy.deepcopy(out)]
-    kickoff.status_check("mambas")
-    assert alerts == [], "an unchanged card that was already out: no second alert"
-    with session_scope() as s:  # a fresh window: the same change, and this time the card posts
-        s.execute(delete(Setting).where(Setting.key.like("status_baseline:%")))
-        for snap in s.execute(
-            select(LeagueSnapshot).where(LeagueSnapshot.team_id == team)
-        ).scalars():
-            snap.payload = copy.deepcopy(FIXTURE)
-    FakeReads.payloads = [copy.deepcopy(out)]
-    kickoff.status_check("mambas")
-    assert alerts == ["alert-3-1"]

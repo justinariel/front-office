@@ -46,6 +46,16 @@ def _fmt_pt(dt: datetime | None, tz: str) -> str:
     )
 
 
+def _t20_check_if_out(session, proposal: Proposal, moved, trigger) -> None:
+    """A fast card for a starter ruled out is checked again shortly before kickoff."""
+    from front_office.execution.policy import schedule_policy_check
+
+    bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+    kicks = [p.kickoff for p in moved if p.kickoff]
+    if any(c.get("to") in bad for c in (trigger or [])) and kicks:
+        schedule_policy_check(session, proposal, min(kicks))
+
+
 def propose_lineup(
     slug: str,
     scheduled: bool = False,
@@ -427,6 +437,8 @@ def propose_lineup(
             force=existing is not None and was_veto != vetoed,
         )
         if outcome == "unchanged" and proposal.discord_message_id:
+            if fast:  # the card is out, but its starter may only now be ruled out (D59)
+                _t20_check_if_out(session, proposal, moved, trigger)
             return {"moves": len(final.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
         # Re-posting an unchanged card (its first post failed) keeps its one record.
         if outcome != "unchanged":
@@ -469,7 +481,6 @@ def propose_lineup(
             old = session.get(Proposal, proposal.supersedes_id)
             old_msg = old.discord_message_id if old else None
 
-    posted = False
     if post and channel_id and settings.discord_bot_token:
         from front_office.chat.cards import update_card
 
@@ -486,39 +497,36 @@ def propose_lineup(
         )
         from front_office.chat.cards import LAST_THREAD
 
-        posted = True
-        for attempt in range(3):  # the record of a posted card: worth a retry over a blip
+        thread_id = getattr(LAST_THREAD, "id", None)
+        # The card's record and its follow-ups commit together, tried again over a blip. If they
+        # still fail, none of it is kept: the next status check posts the card again (its nonce
+        # returns the same message) and redoes them all (D59).
+        for attempt in range(3):
             try:
                 with session_scope() as session:
-                    session.get(Proposal, proposal_id).discord_message_id = message_id
+                    prop = session.get(Proposal, proposal_id)
+                    prop.discord_message_id = message_id
+                    prop.discord_thread_id = thread_id
+                    if fast:
+                        from front_office.jobs.queue import NORMAL, enqueue
+
+                        _t20_check_if_out(session, prop, moved, trigger)
+                        enqueue(
+                            session,
+                            "lineup_explain",
+                            {"proposal_id": proposal_id, "context": context},
+                            idempotency_key=f"lineup_explain:{proposal_id}",
+                            priority=NORMAL,
+                        )
                 break
             except Exception:  # noqa: BLE001
                 if attempt == 2:
                     raise
                 time.sleep(1 + attempt)
-        with session_scope() as session:
-            prop = session.get(Proposal, proposal_id)
-            prop.discord_thread_id = LAST_THREAD.get("id")
-            if fast:
-                from front_office.execution.policy import schedule_policy_check
-                from front_office.jobs.queue import NORMAL, enqueue
-
-                bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
-                kicks = [p.kickoff for p in moved if p.kickoff]
-                if any(c.get("to") in bad for c in (trigger or [])) and kicks:
-                    schedule_policy_check(session, prop, min(kicks))
-                enqueue(
-                    session,
-                    "lineup_explain",
-                    {"proposal_id": proposal_id, "context": context},
-                    idempotency_key=f"lineup_explain:{proposal_id}",
-                    priority=NORMAL,
-                )
     return {
         "moves": len(final.moves),
         "proposal_id": proposal_id,
         "version": version,
-        "posted": posted,
         "outcome": outcome,
         "gain": gain,
         "coach_calls": len(coach_calls),

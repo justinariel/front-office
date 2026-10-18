@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import zlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -27,9 +28,10 @@ READ_BUDGET_SECONDS = 30
 # The check keeps its own record of the statuses it has acted on (D59). The latest snapshot is
 # not that record: league sync, lineup cards and the executor rewrite it, and a check that saved
 # a new snapshot and then failed before its card left every later check seeing no change. Checks
-# run every 30 seconds in a window, so a record older than this is from an earlier window (or
-# checks that kept failing, whose changes league sync's own card covers): the window starts
-# again from the latest snapshot, and a change the owner already handled is not asked again.
+# start every 30 seconds in a window, failing or not, so when none has started for this long a
+# new window has opened (Sunday's are an hour or more apart): it starts again from the latest
+# snapshot, and a change league sync carded in the gap, and the owner handled, is not asked
+# again. Checks that keep failing keep the record, and with it the change they could not card.
 BASELINE_MAX_AGE = timedelta(minutes=10)
 
 
@@ -130,7 +132,11 @@ def _baseline(session, team: Team) -> dict[str, list[Any]]:
     newer snapshot, so a check that then fails cannot take the change with it."""
     key = f"status_baseline:{team.id}"
     stored = get_setting(session, key)
-    if stored and datetime.fromisoformat(stored["at"]) > datetime.now(UTC) - BASELINE_MAX_AGE:
+    started = get_setting(session, f"status_check_started:{team.id}")
+    now = datetime.now(UTC)
+    # Its own key, so marking a start never overwrites a record a check has just saved.
+    set_setting(session, f"status_check_started:{team.id}", now.isoformat())
+    if stored and datetime.fromisoformat(started or stored["at"]) > now - BASELINE_MAX_AGE:
         return stored["players"]
     last = session.execute(
         select(LeagueSnapshot)
@@ -139,7 +145,7 @@ def _baseline(session, team: Team) -> dict[str, list[Any]]:
         .limit(1)
     ).scalar_one()
     players = roster_statuses(last.payload, team.espn_team_id)
-    set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "players": players})
+    set_setting(session, key, {"at": now.isoformat(), "players": players})
     return players
 
 
@@ -207,7 +213,7 @@ def status_check(slug: str) -> dict[str, Any]:
         trigger=changes,
         payload=payload,
     )
-    if channel_id and settings.discord_bot_token and out.get("posted"):
+    if channel_id and settings.discord_bot_token and out.get("proposal_id"):
         from front_office.chat.cards import channel_id_for
         from front_office.chat.surface import post_message
 
@@ -218,7 +224,9 @@ def status_check(slug: str) -> dict[str, Any]:
                 channel_id_for("alerts"),
                 f"⚠️ {team_name}: {names}. Swap card posted in the team channel.",
                 role="head_coach",
-                nonce=f"alert-{out['proposal_id']}-{out.get('version')}",
+                # One alert per change: a retried check repeats it, a new one (DOUBTFUL, then
+                # OUT) gets its own, even when the card stays the same.
+                nonce=f"alert-{out['proposal_id']}-{zlib.crc32(names.encode()):x}",
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
