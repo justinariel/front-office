@@ -56,6 +56,8 @@ MIN_GAIN = 1.0
 
 def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
     """Event-driven cards: when a fresh snapshot shows a worthwhile move, queue a proposal."""
+    from datetime import UTC, datetime
+
     from front_office.jobs.queue import NORMAL, enqueue
     from front_office.optimizer.lineup import optimize
     from front_office.projections.ingest import roster_players
@@ -73,7 +75,11 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
         for m in result.moves
     ]
     current = open_proposal(session, team.id, "lineup")
-    if current and canonical_items(current.items) == canonical_items(items):
+    if (
+        current
+        and current.expires_at > datetime.now(UTC)
+        and canonical_items(current.items) == canonical_items(items)
+    ):
         return
     import hashlib
 

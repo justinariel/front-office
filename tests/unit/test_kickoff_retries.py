@@ -55,14 +55,21 @@ def _stat(points: float) -> list[dict]:
     ]
 
 
-def _payload(status: str = "QUESTIONABLE", points: float = 10.0) -> dict:
+def _payload(
+    status: str = "QUESTIONABLE", points: float = 10.0, qb: str = "ACTIVE", qb_points: float = 15.0
+) -> dict:
+    """One QB slot and one RB slot: Bench Back (8 points) replaces Runner Two below 8; no one
+    can replace Quarterback One."""
     p = copy.deepcopy(FIXTURE)
+    p["settings"]["rosterSettings"]["lineupSlotCounts"] = {"0": 1, "2": 1, "20": 6, "21": 1}
     entries = p["teams"][0]["roster"]["entries"]
     for e in entries:
         player = e["playerPoolEntry"]["player"]
-        player["stats"] = _stat({1001: 15.0, RUNNER: points, 1003: 0.0}[e["playerId"]])
+        player["stats"] = _stat({1001: qb_points, RUNNER: points, 1003: 0.0}[e["playerId"]])
         if e["playerId"] == RUNNER:
             player["injuryStatus"] = status
+        if e["playerId"] == 1001:
+            player["injuryStatus"] = qb
     entries.append(
         {
             "playerId": 1004,
@@ -85,9 +92,10 @@ def _payload(status: str = "QUESTIONABLE", points: float = 10.0) -> dict:
 
 class FakeReads:
     payloads: list[dict] = []
+    opened: list[dict] = []
 
     def __init__(self, *a, **k):
-        pass
+        FakeReads.opened.append(k)
 
     def __enter__(self):
         return self
@@ -109,6 +117,7 @@ class FakeDiscord:
         self.cards: list[int] = []
         self.alerts: list[str] = []
         self.threads: set[int] = set()
+        self.edits: list[tuple[int, str]] = []
 
     def post_message(self, token, channel_id, content, *, role="ops", components=None, nonce=None):
         if self.down:
@@ -129,6 +138,10 @@ class FakeDiscord:
 
     def post_chunks(self, token, channel_id, text, *, role="ops", limit=1900):
         return 1
+
+    def edit_message(self, token, channel_id, message_id, content, *, role="gm"):
+        self.edits.append((message_id, content))
+        return True
 
 
 @pytest.fixture
@@ -177,11 +190,13 @@ def discord(engine, monkeypatch):
                 settings_hash="s",
             )
         )
-        kick = (datetime.now(UTC) + timedelta(minutes=70)).isoformat()
         set_setting(
             s,
             f"kickoffs:{FIXTURE['seasonId']}:{FIXTURE['scoringPeriodId']}",
-            {"at": datetime.now(UTC).isoformat(), "map": {"CHI": kick, "KC": kick, "DEN": kick}},
+            {
+                "at": datetime.now(UTC).isoformat(),
+                "map": {k: v.isoformat() for k, v in _kickoffs().items()},
+            },
         )
     settings = get_settings().model_copy(update={"discord_bot_token": "t"})
     for module in (kickoff, lineup, cards):
@@ -193,6 +208,7 @@ def discord(engine, monkeypatch):
     monkeypatch.setattr(cards, "post_message", d.post_message)
     monkeypatch.setattr(cards, "create_thread", d.create_thread)
     monkeypatch.setattr(cards, "post_chunks", d.post_chunks)
+    monkeypatch.setattr(cards, "edit_message", d.edit_message)
     monkeypatch.setattr(surface, "post_message", d.post_message)
     monkeypatch.setattr(cards, "channel_id_for", lambda name: ALERTS)
     monkeypatch.setattr(lineup.time, "sleep", lambda s: None)
@@ -223,38 +239,60 @@ def _flaky_policy_check(monkeypatch, failures: int) -> None:
     monkeypatch.setattr(policy, "schedule_policy_check", flaky)
 
 
-def test_checks_that_keep_failing_keep_the_change(discord):
-    """Discord down past the 10 minutes: the record must outlive the last good check while
-    checks keep running, or the OUT the failed check saved becomes the new normal."""
+def test_a_change_a_failed_check_could_not_card_is_found_again(discord):
+    """Discord down to the end of the window: the record stays where it was however long the
+    gap, so the next check, in this window or the next, still sees the OUT the failed check
+    saved to the snapshot."""
     FakeReads.payloads = [_payload("OUT", 0.0), _payload("OUT", 0.0)]
     discord.down = True
     with pytest.raises(RuntimeError):
         kickoff.status_check("mambas")
-    with session_scope() as s:  # the last good check was 11 minutes ago
+    with session_scope() as s:  # the next window opens an hour later
         row = s.get(Setting, f"status_baseline:{_team_id()}")
-        row.value = {"v": {**row.value["v"], "at": _ago(minutes=11)}}
+        row.value = {"v": {**row.value["v"], "at": _ago(hours=1)}}
     discord.down = False
     out = kickoff.status_check("mambas")
     assert [c["name"] for c in out["changes"]] == ["Runner Two"]
     assert len(discord.cards) == 1 and len(discord.alerts) == 1
     assert "policy_check" in _jobs()
+    assert FakeReads.opened[-1]["timeout"] == kickoff.READ_BUDGET_SECONDS / 3
 
 
-def test_a_new_window_starts_again_from_the_latest_snapshot(discord):
-    """No check for over 10 minutes: the change league sync saved in the gap was carded then."""
+def test_a_change_a_general_lane_card_put_to_the_owner_is_not_asked_again(discord, monkeypatch):
+    """League sync cards the OUT while the checks lag (ESPN slow for them) and the owner turns
+    the card down: a check that then reads the OUT must not ask again."""
+    from front_office.agents.head_coach import LineupExplanation
+
+    monkeypatch.setattr(lineup, "EspnReadClient", FakeReads)
+    monkeypatch.setattr(lineup, "espn_cookies", lambda *a, **k: {})
+    monkeypatch.setattr(lineup, "kickoffs", lambda season, week: _kickoffs())
+    monkeypatch.setattr(lineup.Intel, "load", classmethod(lambda cls, *a, **k: None))
+    monkeypatch.setattr(
+        lineup,
+        "explain",
+        lambda team_id, context: (LineupExplanation(headline="Bench Runner", bullets=[]), None),
+    )
+    FakeReads.payloads = [_payload()]
+    assert kickoff.status_check("mambas") == {"changes": 0}  # the record: Runner QUESTIONABLE
+    FakeReads.payloads = [_payload("OUT", 0.0)]
+    lineup.propose_lineup("mambas", review_it=False)  # the general lane's card
     with session_scope() as s:
-        team_id = _team_id()
-        set_setting(
-            s,
-            f"status_baseline:{team_id}",
-            {"at": _ago(hours=2), "players": {str(RUNNER): ["ACTIVE", 10.0]}},
-        )
-        set_setting(s, f"status_check_started:{team_id}", _ago(minutes=65))
-        snap = s.execute(select(LeagueSnapshot)).scalar_one()
-        snap.payload = _payload("OUT", 0.0)
+        s.execute(select(Proposal)).scalar_one().status = "rejected"
     FakeReads.payloads = [_payload("OUT", 0.0)]
     assert kickoff.status_check("mambas") == {"changes": 0}
-    assert discord.cards == []
+    assert len(discord.cards) == 1 and discord.alerts == []
+    assert "policy_check" not in _jobs()
+
+
+def test_an_older_read_never_moves_the_record_back(discord):
+    """A general-lane card can go out minutes after its read (the Head Coach), past a check
+    that read later."""
+    team_id = _team_id()
+    with session_scope() as s:
+        kickoff.record_acted_on(s, team_id, _payload("OUT", 0.0), 1, datetime.now(UTC))
+        kickoff.record_acted_on(s, team_id, _payload(), 1, datetime.now(UTC) - timedelta(minutes=2))
+        players = s.get(Setting, f"status_baseline:{team_id}").value["v"]["players"]
+    assert players[str(RUNNER)] == ["OUT", 0.0]
 
 
 def test_a_blip_after_the_card_is_retried_with_its_follow_ups(discord, monkeypatch):
@@ -300,6 +338,34 @@ def test_a_starter_doubtful_then_out_gets_both_alerts_and_the_t20_check(discord)
     assert "policy_check" in _jobs()
 
 
+def test_an_out_starter_the_card_cannot_move_gets_no_standing_rule(discord):
+    """The card benches a doubtful Runner Two; then Quarterback One, whom no one can replace, is
+    ruled out. The card stays the same, and the T-20 rule (which acts for the owner) must not
+    take it up: the rule is for swapping out the player ruled out, and the card does not."""
+    FakeReads.payloads = [_payload("DOUBTFUL", 4.0)]
+    kickoff.status_check("mambas")
+    FakeReads.payloads = [_payload("DOUBTFUL", 4.0, qb="OUT", qb_points=0.0)]
+    out = kickoff.status_check("mambas")
+    assert out["outcome"] == "unchanged" and len(discord.cards) == 1
+    assert "policy_check" not in _jobs()
+
+
+def test_an_expired_card_with_the_same_moves_is_posted_again(discord):
+    """Last week's card, never decided, is still 'open'. This week the same swap is needed: it
+    must be posted, not taken for the old card while #alerts says a card went out."""
+    FakeReads.payloads = [_payload("DOUBTFUL", 4.0)]
+    kickoff.status_check("mambas")
+    with session_scope() as s:
+        old = s.execute(select(Proposal)).scalar_one()
+        old.expires_at = datetime.now(UTC) - timedelta(days=5)
+        old_message = old.discord_message_id
+    FakeReads.payloads = [_payload("OUT", 0.0)]
+    out = kickoff.status_check("mambas")
+    assert out["outcome"] == "superseded" and len(discord.cards) == 2
+    assert discord.edits == [(old_message, "Superseded by a newer card below.")]
+    assert "policy_check" in _jobs()
+
+
 def test_discord_saying_the_thread_exists_is_recognized(monkeypatch):
     body = {"message": "A thread has already been created for this message", "code": 160004}
     monkeypatch.setattr(surface, "_request", lambda *a, **k: httpx.Response(400, json=body))
@@ -334,3 +400,8 @@ def _team_id() -> int:
 
 def _ago(**delta) -> str:
     return (datetime.now(UTC) - timedelta(**delta)).isoformat()
+
+
+def _kickoffs() -> dict[str, datetime]:
+    kick = datetime.now(UTC) + timedelta(minutes=70)
+    return {"CHI": kick, "KC": kick, "DEN": kick}

@@ -47,12 +47,15 @@ def _fmt_pt(dt: datetime | None, tz: str) -> str:
 
 
 def _t20_check_if_out(session, proposal: Proposal, moved, trigger) -> None:
-    """A fast card for a starter ruled out is checked again shortly before kickoff."""
+    """A fast card that moves a starter just ruled out is checked again shortly before kickoff.
+    The standing rule covers that swap only: a card that leaves them where they are (no one can
+    take the slot) stays the owner's call."""
     from front_office.execution.policy import schedule_policy_check
 
     bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+    ruled_out = {c.get("player_id") for c in (trigger or []) if c.get("to") in bad}
     kicks = [p.kickoff for p in moved if p.kickoff]
-    if any(c.get("to") in bad for c in (trigger or [])) and kicks:
+    if ruled_out & {p.player_id for p in moved} and kicks:
         schedule_policy_check(session, proposal, min(kicks))
 
 
@@ -64,10 +67,12 @@ def propose_lineup(
     fast: bool = False,
     trigger: list[dict[str, Any]] | None = None,
     payload: dict[str, Any] | None = None,
+    read_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """`payload` is a league read the caller just made (a kickoff status check), so the fast
-    path does not read ESPN twice at its busiest hour (D59)."""
+    """`payload` is a league read the caller just made at `read_at` (a kickoff status check), so
+    the fast path does not read ESPN twice at its busiest hour (D59)."""
     settings = get_settings()
+    read_at = read_at or datetime.now(UTC)
     vault = Vault(settings.secret_key)
     with session_scope() as session:
         if fast:
@@ -99,6 +104,7 @@ def propose_lineup(
         result = optimize(players, slots)
         projection_ids = store_projections(session, snap, players)
         team_id, channel_id, team_name = team.id, team.discord_channel_id, team.team_name
+        espn_team_id = team.espn_team_id
         snapshot_id, settings_hash = snap.id, snap.settings_hash
         intel = None if fast else Intel.load(session, season, period, env_hours=0.25)
         raw_players = {
@@ -498,15 +504,18 @@ def propose_lineup(
         from front_office.chat.cards import LAST_THREAD
 
         thread_id = getattr(LAST_THREAD, "id", None)
-        # The card's record and its follow-ups commit together, tried again over a blip. If they
-        # still fail, none of it is kept: the next status check posts the card again (its nonce
-        # returns the same message) and redoes them all (D59).
+        # The card's record, the statuses it acted on and its follow-ups commit together, tried
+        # again over a blip. If they still fail, none of it is kept: the next status check sees
+        # the change, posts the card again (its nonce returns the same message) and redoes them.
         for attempt in range(3):
             try:
                 with session_scope() as session:
+                    from front_office.news.kickoff import record_acted_on
+
                     prop = session.get(Proposal, proposal_id)
                     prop.discord_message_id = message_id
                     prop.discord_thread_id = thread_id
+                    record_acted_on(session, team_id, payload, espn_team_id, read_at)
                     if fast:
                         from front_office.jobs.queue import NORMAL, enqueue
 

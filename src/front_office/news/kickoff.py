@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 
-from front_office.db.models import EspnAccount, LeagueSnapshot, Team
+from front_office.db.models import EspnAccount, LeagueSnapshot, Setting, Team
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import EspnReadClient
 from front_office.espn.scoreboard import kickoffs
@@ -23,16 +23,16 @@ log = logging.getLogger(__name__)
 
 WINDOW_BEFORE = timedelta(minutes=120)
 BAD = {"OUT", "INJURY_RESERVE", "SUSPENSION", "DOUBTFUL"}
-# A status check's ESPN read gets this long in all; the next one is 30 seconds away (D59).
+# A status check's ESPN read gets this long in all, and each wait in it (connect, headers, the
+# next chunk) a third of that, so a read ends within about 40 seconds; the next check is 30
+# seconds away (D59).
 READ_BUDGET_SECONDS = 30
-# The check keeps its own record of the statuses it has acted on (D59). The latest snapshot is
-# not that record: league sync, lineup cards and the executor rewrite it, and a check that saved
-# a new snapshot and then failed before its card left every later check seeing no change. Checks
-# start every 30 seconds in a window, failing or not, so when none has started for this long a
-# new window has opened (Sunday's are an hour or more apart): it starts again from the latest
-# snapshot, and a change league sync carded in the gap, and the owner handled, is not asked
-# again. Checks that keep failing keep the record, and with it the change they could not card.
-BASELINE_MAX_AGE = timedelta(minutes=10)
+# The check compares each read with a record of the statuses already acted on (D59), not with
+# the latest snapshot: league sync, lineup cards and the executor rewrite that, and a check that
+# saved a new snapshot and then failed before its card left every later check seeing no change.
+# The record moves on only when a check finds nothing to card or a lineup card goes out (from
+# any lane, in the card's own transaction), so a change a failed check could not card is found
+# again however long the gap, and one a card already put to the owner is not asked again.
 
 
 def cached_kickoffs(session, season: int, week: int) -> dict[str, datetime]:
@@ -127,16 +127,12 @@ def status_changes(
 
 
 def _baseline(session, team: Team) -> dict[str, list[Any]]:
-    """The statuses already acted on. A new record (none yet, or one left from an earlier
-    window) is taken from the latest snapshot and saved at once, before this check stores a
-    newer snapshot, so a check that then fails cannot take the change with it."""
+    """The statuses already acted on. The first record is taken from the latest snapshot and
+    saved at once, before this check stores a newer snapshot, so a check that then fails cannot
+    take the change with it."""
     key = f"status_baseline:{team.id}"
     stored = get_setting(session, key)
-    started = get_setting(session, f"status_check_started:{team.id}")
-    now = datetime.now(UTC)
-    # Its own key, so marking a start never overwrites a record a check has just saved.
-    set_setting(session, f"status_check_started:{team.id}", now.isoformat())
-    if stored and datetime.fromisoformat(started or stored["at"]) > now - BASELINE_MAX_AGE:
+    if stored:
         return stored["players"]
     last = session.execute(
         select(LeagueSnapshot)
@@ -145,20 +141,31 @@ def _baseline(session, team: Team) -> dict[str, list[Any]]:
         .limit(1)
     ).scalar_one()
     players = roster_statuses(last.payload, team.espn_team_id)
-    set_setting(session, key, {"at": now.isoformat(), "players": players})
+    set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "players": players})
     return players
 
 
-def _save_baseline(team_id: int, payload: dict[str, Any], espn_team_id: int) -> None:
+def record_acted_on(
+    session, team_id: int, payload: dict[str, Any], espn_team_id: int, read_at: datetime
+) -> None:
+    """Move the record to the statuses of a read that was acted on (a check that found nothing
+    to card, or a posted lineup card), unless it already holds a newer read."""
+    key = f"status_baseline:{team_id}"
+    row = session.get(Setting, key, with_for_update=True)
+    if row and datetime.fromisoformat(row.value["v"]["at"]) >= read_at:
+        return
+    set_setting(
+        session,
+        key,
+        {"at": read_at.isoformat(), "players": roster_statuses(payload, espn_team_id)},
+    )
+
+
+def _save_baseline(
+    team_id: int, payload: dict[str, Any], espn_team_id: int, read_at: datetime
+) -> None:
     with session_scope() as session:
-        set_setting(
-            session,
-            f"status_baseline:{team_id}",
-            {
-                "at": datetime.now(UTC).isoformat(),
-                "players": roster_statuses(payload, espn_team_id),
-            },
-        )
+        record_acted_on(session, team_id, payload, espn_team_id, read_at)
 
 
 def _store_unless_busy(team_id: int, payload: dict[str, Any]) -> None:
@@ -188,22 +195,24 @@ def status_check(slug: str) -> dict[str, Any]:
             team.discord_channel_id,
             team.team_name,
         )
+    read_at = datetime.now(UTC)
     with EspnReadClient(
         settings.espn_reads_base,
         settings.season,
         cookies,
+        timeout=READ_BUDGET_SECONDS / 3,
         total_seconds=READ_BUDGET_SECONDS,
     ) as reads:
         payload = reads.league(league_id)
     changes = changes_since(before, payload, espn_team_id)
     _store_unless_busy(team_id, payload)
     if not changes:
-        _save_baseline(team_id, payload, espn_team_id)
+        _save_baseline(team_id, payload, espn_team_id, read_at)
         return {"changes": 0}
     from front_office.proposals.lineup import propose_lineup
 
-    # If anything below fails, the record is left as it was, so the next check (30 seconds
-    # on) sees the same change and tries the card again.
+    # A posted card moves the record in its own transaction. If anything before that fails, the
+    # record is left as it was, so the next check sees the same change and tries again.
     out = propose_lineup(
         slug,
         scheduled=False,
@@ -212,6 +221,7 @@ def status_check(slug: str) -> dict[str, Any]:
         fast=True,
         trigger=changes,
         payload=payload,
+        read_at=read_at,
     )
     if channel_id and settings.discord_bot_token and out.get("proposal_id"):
         from front_office.chat.cards import channel_id_for
@@ -230,5 +240,5 @@ def status_check(slug: str) -> dict[str, Any]:
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
-    _save_baseline(team_id, payload, espn_team_id)
+    _save_baseline(team_id, payload, espn_team_id, read_at)
     return {"changes": changes, **{k: v for k, v in out.items() if k not in ("card", "detail")}}

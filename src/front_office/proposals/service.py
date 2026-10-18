@@ -54,7 +54,10 @@ def create_or_supersede(
         {"team": team_id, "kind": kind},
     )
     existing = open_proposal(session, team_id, kind)
-    if existing and not force and canonical_items(existing.items) == canonical_items(items):
+    # A card past its expiry is never the current one, even with the same moves (next week's,
+    # or a later window's): it is superseded and the new version posted (D59).
+    current = existing is not None and existing.expires_at > datetime.now(UTC)
+    if current and not force and canonical_items(existing.items) == canonical_items(items):
         return existing, "unchanged"
     version = 1
     key = str(uuid.uuid4())

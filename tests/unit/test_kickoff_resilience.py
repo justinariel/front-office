@@ -8,7 +8,7 @@ import asyncio
 import copy
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -28,7 +28,7 @@ from front_office.db.models import (
     Setting,
     Team,
 )
-from front_office.db.session import get_engine, session_scope, set_setting
+from front_office.db.session import get_engine, session_scope
 from front_office.espn.reads import EspnError, EspnReadClient
 from front_office.jobs import queue
 from front_office.news import kickoff
@@ -147,23 +147,6 @@ def test_a_change_the_league_sync_saved_first_still_gets_its_card(team, monkeypa
     FakeReads.payloads = [copy.deepcopy(out)]
     kickoff.status_check("mambas")
     assert [c["name"] for c in calls[0]] == ["Runner Two"]
-
-
-def test_a_new_window_starts_from_the_latest_snapshot(team, monkeypatch):
-    """Sunday windows are an hour or two apart: a change league sync carded in the gap (and the
-    owner already handled) must not come back as a fast card when the next window opens."""
-    monkeypatch.setattr(kickoff, "EspnReadClient", FakeReads)
-    with session_scope() as s:
-        set_setting(
-            s,
-            f"status_baseline:{team}",
-            {
-                "at": (datetime.now(UTC) - timedelta(minutes=15)).isoformat(),
-                "players": {str(RUNNER): ["ACTIVE", 10.0]},
-            },
-        )
-    FakeReads.payloads = [copy.deepcopy(FIXTURE)]
-    assert kickoff.status_check("mambas") == {"changes": 0}
 
 
 def test_a_busy_snapshot_row_does_not_hold_up_the_check(team, monkeypatch):
