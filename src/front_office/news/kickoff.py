@@ -6,7 +6,8 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 
 from front_office.db.models import EspnAccount, LeagueSnapshot, Team
 from front_office.db.session import get_setting, session_scope, set_setting
@@ -21,6 +22,13 @@ log = logging.getLogger(__name__)
 
 WINDOW_BEFORE = timedelta(minutes=120)
 BAD = {"OUT", "INJURY_RESERVE", "SUSPENSION", "DOUBTFUL"}
+# A status check's ESPN read gets this long in all; the next one is 30 seconds away (D59).
+READ_BUDGET_SECONDS = 30
+# The check keeps its own record of the statuses it has acted on (D59). The latest snapshot is
+# not that record: league sync, lineup cards and the executor rewrite it, and a check that saved
+# a new snapshot and then failed before its card left every later check seeing no change. A
+# record older than this (the last window) is replaced by the latest snapshot when one opens.
+BASELINE_MAX_AGE = timedelta(hours=3)
 
 
 def cached_kickoffs(session, season: int, week: int) -> dict[str, datetime]:
@@ -75,27 +83,27 @@ def active_windows(now: datetime | None = None) -> list[dict[str, Any]]:
     return out
 
 
-def status_changes(
-    old_payload: dict[str, Any], new_payload: dict[str, Any], espn_team_id: int
+def roster_statuses(payload: dict[str, Any], espn_team_id: int) -> dict[str, list[Any]]:
+    """player id -> [ESPN tag, projection] for a team's roster."""
+    return {
+        str(p.player_id): [p.injury_status, p.projection]
+        for p in roster_players(payload, espn_team_id)
+    }
+
+
+def changes_since(
+    before: dict[str, list[Any]], new_payload: dict[str, Any], espn_team_id: int
 ) -> list[dict[str, Any]]:
-    """Starters whose availability flag worsened between two snapshots."""
-    old = {p.player_id: p for p in roster_players(old_payload, espn_team_id)}
+    """Starters whose availability flag worsened since `before` (roster_statuses)."""
     changes = []
     for p in roster_players(new_payload, espn_team_id):
         if p.slot in (BENCH, IR):
             continue
-        prev = old.get(p.player_id)
-        prev_status = prev.injury_status if prev else "ACTIVE"
-        if p.injury_status in BAD and prev_status not in BAD:
-            changes.append(
-                {
-                    "player_id": p.player_id,
-                    "name": p.name,
-                    "from": prev_status,
-                    "to": p.injury_status,
-                }
-            )
-        elif p.projection == 0 and prev and (prev.projection or 0) > 0 and p.injury_status in BAD:
+        prev = before.get(str(p.player_id))
+        prev_status = prev[0] if prev else "ACTIVE"
+        worse = p.injury_status in BAD and prev_status not in BAD
+        zeroed = p.projection == 0 and prev and (prev[1] or 0) > 0 and p.injury_status in BAD
+        if worse or zeroed:
             changes.append(
                 {
                     "player_id": p.player_id,
@@ -107,36 +115,95 @@ def status_changes(
     return changes
 
 
+def status_changes(
+    old_payload: dict[str, Any], new_payload: dict[str, Any], espn_team_id: int
+) -> list[dict[str, Any]]:
+    """Starters whose availability flag worsened between two snapshots."""
+    return changes_since(roster_statuses(old_payload, espn_team_id), new_payload, espn_team_id)
+
+
+def _baseline(session, team: Team) -> dict[str, list[Any]]:
+    """The statuses already acted on. A new record (none yet, or one left from an earlier
+    window) is taken from the latest snapshot and saved at once, before this check stores a
+    newer snapshot, so a check that then fails cannot take the change with it."""
+    key = f"status_baseline:{team.id}"
+    stored = get_setting(session, key)
+    if stored and datetime.fromisoformat(stored["at"]) > datetime.now(UTC) - BASELINE_MAX_AGE:
+        return stored["players"]
+    last = session.execute(
+        select(LeagueSnapshot)
+        .where(LeagueSnapshot.team_id == team.id)
+        .order_by(LeagueSnapshot.taken_at.desc())
+        .limit(1)
+    ).scalar_one()
+    players = roster_statuses(last.payload, team.espn_team_id)
+    set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "players": players})
+    return players
+
+
+def _save_baseline(team_id: int, payload: dict[str, Any], espn_team_id: int) -> None:
+    with session_scope() as session:
+        set_setting(
+            session,
+            f"status_baseline:{team_id}",
+            {
+                "at": datetime.now(UTC).isoformat(),
+                "players": roster_statuses(payload, espn_team_id),
+            },
+        )
+
+
+def _store_unless_busy(team_id: int, payload: dict[str, Any]) -> None:
+    """Keep the latest snapshot fresh, but never wait on it: a general-lane job (league sync, a
+    lineup card) may hold its row across network calls, and its own read is as fresh."""
+    try:
+        with session_scope() as session:
+            session.execute(text("SET LOCAL lock_timeout = '3s'"))
+            store_snapshot(session, session.get(Team, team_id), payload)
+    except OperationalError as e:
+        log.info("status check left the snapshot to the job holding it: %s", type(e).__name__)
+
+
 def status_check(slug: str) -> dict[str, Any]:
-    """One check: fresh roster read, diff against the last snapshot, fast card if needed."""
+    """One check: fresh roster read, diff against the statuses already acted on, fast card if
+    needed. No database connection is held while ESPN answers (D59)."""
     settings = get_settings()
     with session_scope() as session:
         team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
         account = session.get(EspnAccount, team.account_id)
         cookies = espn_cookies(session, Vault(settings.secret_key), account.name)
-        last = session.execute(
-            select(LeagueSnapshot)
-            .where(LeagueSnapshot.team_id == team.id)
-            .order_by(LeagueSnapshot.taken_at.desc())
-            .limit(1)
-        ).scalar_one()
-        old_payload, espn_team_id, league_id, channel_id = (
-            last.payload,
+        before = _baseline(session, team)
+        team_id, espn_team_id, league_id, channel_id, team_name = (
+            team.id,
             team.espn_team_id,
             team.league_id,
             team.discord_channel_id,
+            team.team_name,
         )
-        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
+    with EspnReadClient(
+        settings.espn_reads_base,
+        settings.season,
+        cookies,
+        total_seconds=READ_BUDGET_SECONDS,
+    ) as reads:
         payload = reads.league(league_id)
-        changes = status_changes(old_payload, payload, espn_team_id)
-        store_snapshot(session, team, payload)
-        team_name = team.team_name
+    changes = changes_since(before, payload, espn_team_id)
+    _store_unless_busy(team_id, payload)
     if not changes:
+        _save_baseline(team_id, payload, espn_team_id)
         return {"changes": 0}
     from front_office.proposals.lineup import propose_lineup
 
+    # If anything below fails, the record is left as it was, so the next check (30 seconds
+    # on) sees the same change and tries the card again.
     out = propose_lineup(
-        slug, scheduled=False, post=True, review_it=False, fast=True, trigger=changes
+        slug,
+        scheduled=False,
+        post=True,
+        review_it=False,
+        fast=True,
+        trigger=changes,
+        payload=payload,
     )
     if channel_id and settings.discord_bot_token and out.get("proposal_id"):
         from front_office.chat.cards import channel_id_for
@@ -152,4 +219,5 @@ def status_check(slug: str) -> dict[str, Any]:
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
+    _save_baseline(team_id, payload, espn_team_id)
     return {"changes": changes, **{k: v for k, v in out.items() if k not in ("card", "detail")}}

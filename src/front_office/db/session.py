@@ -42,13 +42,34 @@ def get_engine() -> Engine:
 
 
 @lru_cache
+def get_control_engine() -> Engine:
+    """The worker's own bookkeeping (job claims, lease renewals, completions, reclaims, its
+    heartbeat) on a few connections of its own, so GM chats, hub turns and job handlers that
+    fill the main pool can never starve a lease renewal or stall the event loop (D59)."""
+    return create_engine(
+        get_settings().database_url,
+        pool_pre_ping=True,
+        pool_size=3,
+        max_overflow=1,
+        pool_timeout=10,
+        connect_args=CONNECT_ARGS,
+        future=True,
+    )
+
+
+@lru_cache
 def get_session_factory() -> sessionmaker[Session]:
     return sessionmaker(bind=get_engine(), expire_on_commit=False)
 
 
+@lru_cache
+def get_control_session_factory() -> sessionmaker[Session]:
+    return sessionmaker(bind=get_control_engine(), expire_on_commit=False)
+
+
 @contextmanager
-def session_scope() -> Iterator[Session]:
-    session = get_session_factory()()
+def _scope(factory: sessionmaker[Session]) -> Iterator[Session]:
+    session = factory()
     try:
         yield session
         session.commit()
@@ -57,6 +78,18 @@ def session_scope() -> Iterator[Session]:
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    with _scope(get_session_factory()) as session:
+        yield session
+
+
+@contextmanager
+def control_scope() -> Iterator[Session]:
+    with _scope(get_control_session_factory()) as session:
+        yield session
 
 
 def get_setting(session: Session, key: str, default: Any = None) -> Any:

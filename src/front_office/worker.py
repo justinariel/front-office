@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 from sqlalchemy.dialects.postgresql import insert
 
 from front_office import __version__
 from front_office.db.models import Heartbeat
-from front_office.db.session import session_scope
+from front_office.db.session import control_scope, get_engine, session_scope
 from front_office.hub.loop import hub_loop
 from front_office.jobs import queue
 from front_office.jobs.handlers import HANDLERS
@@ -28,21 +29,64 @@ from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
 
+# The worker's bookkeeping (claims, lease renewals, completions, reclaims, its heartbeat) runs
+# on threads and connections of its own, never on the event loop and never behind the main
+# pool: on 2026-10-18 one failed renewal silently ended a kickoff check's keepalive and the
+# check was written off two minutes later (D59).
+CONTROL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="control")
+# Kickoff-lane handlers do not wait for a thread behind scheduler jobs or other to_thread work.
+KICKOFF = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kickoff")
+RENEW_EVERY_MIN = 5  # renewals every lease/3 seconds, at least this often
+RENEW_RETRY_SECONDS = 5  # after a failed lease renewal; the lease itself lasts 120s
+COMPLETE_TRIES = 3
+VITALS_EVERY = 10  # heartbeats between resource lines in the log
+
+
+async def control(fn, *args, **kwargs):
+    """Run one bookkeeping call in its own short transaction on the control pool."""
+
+    def call():
+        with control_scope() as session:
+            return fn(session, *args, **kwargs)
+
+    return await asyncio.get_running_loop().run_in_executor(CONTROL, call)
+
+
+def _beat(session, worker_id: str) -> None:
+    stmt = insert(Heartbeat).values(
+        worker_id=worker_id, last_beat_at=datetime.now(UTC), version=__version__
+    )
+    session.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[Heartbeat.worker_id],
+            set_={"last_beat_at": datetime.now(UTC), "version": __version__},
+        )
+    )
+
+
+def vitals() -> str:
+    """Resident memory and the main pool's checkouts: what an out-of-memory restart or a
+    starved pool looks like from inside, in the log, without Render's metrics (D59)."""
+    rss = "?"
+    try:
+        with open("/proc/self/status") as f:
+            rss = next((ln.split()[1] for ln in f if ln.startswith("VmRSS:")), "?")
+        rss = f"{int(rss) // 1024} MB"
+    except (OSError, ValueError):
+        pass
+    return f"rss {rss}; main pool: {get_engine().pool.status()}"
+
 
 async def heartbeat_loop(worker_id: str, every: int) -> None:
+    beats = 0
     while True:
         try:
-            with session_scope() as session:
-                stmt = insert(Heartbeat).values(
-                    worker_id=worker_id, last_beat_at=datetime.now(UTC), version=__version__
-                )
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=[Heartbeat.worker_id],
-                    set_={"last_beat_at": datetime.now(UTC), "version": __version__},
-                )
-                session.execute(stmt)
+            await control(_beat, worker_id)
         except Exception:  # noqa: BLE001
             log.exception("heartbeat failed")
+        if beats % VITALS_EVERY == 0:
+            log.info("worker vitals: %s", vitals())
+        beats += 1
         await asyncio.sleep(every)
 
 
@@ -50,42 +94,71 @@ async def reclaim_loop(every: int = 60) -> None:
     while True:
         await asyncio.sleep(every)
         try:
-            with session_scope() as session:
-                queue.reclaim_expired(session)
+            await control(queue.reclaim_expired)
         except Exception:  # noqa: BLE001
             log.exception("reclaim failed")
+
+
+async def keepalive(job_id: int, kind: str, token: str, lease: int) -> None:
+    """Renew the lease while the handler runs. A failed renewal is logged and tried again soon;
+    only a lost lease (another owner, or reclaimed) ends it."""
+    wait = max(RENEW_EVERY_MIN, lease // 3)
+    while True:
+        await asyncio.sleep(wait)
+        try:
+            owned = await control(queue.heartbeat, job_id, token, lease)
+        except Exception as e:  # noqa: BLE001
+            log.warning("job %s %s: lease renewal failed (%s); retrying", job_id, kind, e)
+            wait = RENEW_RETRY_SECONDS
+            continue
+        if not owned:
+            log.warning("lost ownership of job %s %s; its result will be discarded", job_id, kind)
+            return
+        wait = max(RENEW_EVERY_MIN, lease // 3)
+
+
+async def _finish(fn, job_id: int, kind: str, *args) -> bool:
+    """complete() or fail(), tried a few times: a handler's result is not lost to one blip."""
+    for attempt in range(COMPLETE_TRIES):
+        try:
+            return await control(fn, job_id, *args)
+        except Exception as e:  # noqa: BLE001
+            log.warning("job %s %s: could not record its end (%s)", job_id, kind, e)
+            await asyncio.sleep(1 + attempt)
+    return False
 
 
 async def _run_job(job_id: int, kind: str, payload: dict, token: str, lease: int) -> None:
     handler = HANDLERS.get(kind)
     if handler is None:
-        with session_scope() as session:
-            queue.fail(session, job_id, token, f"no handler for kind {kind!r}", retry_in=None)
+        await _finish(queue.fail, job_id, kind, token, f"no handler for kind {kind!r}", None)
         return
-
-    async def keepalive() -> None:
-        while True:
-            await asyncio.sleep(max(5, lease // 3))
-            with session_scope() as session:
-                if not queue.heartbeat(session, job_id, token, lease):
-                    log.warning(
-                        "lost ownership of job %s; handler result will be discarded", job_id
-                    )
-                    return
-
-    ka = asyncio.create_task(keepalive())
+    ka = asyncio.create_task(keepalive(job_id, kind, token, lease))
+    pool = KICKOFF if kind in queue.FAST_KINDS else None
     try:
-        result = await asyncio.to_thread(handler, {**payload, "_job_token": token})
-        with session_scope() as session:
-            if queue.complete(session, job_id, token, result if isinstance(result, dict) else None):
-                log.info("job %s %s done: %s", job_id, kind, result)
+        result = await asyncio.get_running_loop().run_in_executor(
+            pool, handler, {**payload, "_job_token": token}
+        )
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"
-        with session_scope() as session:
-            queue.fail(session, job_id, token, err, retry_in=60)
         log.error("job %s %s failed: %s", job_id, kind, e)
+        if not await _finish(queue.fail, job_id, kind, token, err, 60):
+            log.warning("job %s %s: failure not recorded (lease lost)", job_id, kind)
+        return
     finally:
         ka.cancel()
+    ok = await _finish(
+        queue.complete, job_id, kind, token, result if isinstance(result, dict) else None
+    )
+    if ok:
+        log.info("job %s %s done: %s", job_id, kind, result)
+    else:
+        log.warning("job %s %s finished but its lease was lost; result discarded", job_id, kind)
+
+
+def _claim(session, worker_id, lease, kinds, exclude):
+    job = queue.claim(session, worker_id, lease, kinds=kinds, exclude=exclude)
+    return None if job is None else (job.id, job.kind, dict(job.payload), job.owner_token)
 
 
 async def job_loop(
@@ -97,13 +170,11 @@ async def job_loop(
 ) -> None:
     while True:
         try:
-            with session_scope() as session:
-                job = queue.claim(session, worker_id, lease, kinds=kinds, exclude=exclude)
-                if job is None:
-                    await asyncio.sleep(1)
-                    continue
-                job_id, kind, payload, token = job.id, job.kind, dict(job.payload), job.owner_token
-            await _run_job(job_id, kind, payload, token, lease)
+            job = await control(_claim, worker_id, lease, kinds, exclude)
+            if job is None:
+                await asyncio.sleep(1)
+                continue
+            await _run_job(*job, lease)
         except Exception:  # noqa: BLE001
             log.exception("job loop error")
             await asyncio.sleep(5)

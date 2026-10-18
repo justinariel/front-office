@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from front_office.agents.head_coach import explain
 from front_office.agents.reviewer import review
@@ -52,15 +52,23 @@ def propose_lineup(
     review_it: bool = True,
     fast: bool = False,
     trigger: list[dict[str, Any]] | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`payload` is a league read the caller just made (a kickoff status check), so the fast
+    path does not read ESPN twice at its busiest hour (D59)."""
     settings = get_settings()
     vault = Vault(settings.secret_key)
     with session_scope() as session:
+        if fast:
+            # The kickoff lane never queues behind a general-lane job holding the snapshot row
+            # or the card lock: a failure here is retried by the next check, 30 seconds on.
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
         team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
-        account = session.get(EspnAccount, team.account_id)
-        cookies = espn_cookies(session, vault, account.name)
-        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
-        payload = reads.league(team.league_id)
+        if payload is None:
+            account = session.get(EspnAccount, team.account_id)
+            cookies = espn_cookies(session, vault, account.name)
+            with EspnReadClient(settings.espn_reads_base, settings.season, cookies) as reads:
+                payload = reads.league(team.league_id)
         snap, _ = store_snapshot(session, team, payload)
         players = roster_players(payload, team.espn_team_id)
         from front_office.news.verdicts import apply_to_players
@@ -68,7 +76,12 @@ def propose_lineup(
         research_overrides = apply_to_players(session, players)
         period = int(payload["scoringPeriodId"])
         season = int(payload["seasonId"])
-        ko = kickoffs(season, period)
+        if fast:
+            from front_office.news.kickoff import cached_kickoffs
+
+            ko = cached_kickoffs(session, season, period)
+        else:
+            ko = kickoffs(season, period)
         for p in players:
             p.kickoff = ko.get(p.nfl_team)
         slots = payload["settings"]["rosterSettings"]["lineupSlotCounts"]
@@ -385,6 +398,8 @@ def propose_lineup(
     detail = "\n".join(detail_lines)
 
     with session_scope() as session:
+        if fast:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
         existing = open_proposal(session, team_id, "lineup")
         was_veto = bool(existing) and (existing.confidence or {}).get("coach_hold") is not None
         proposal, outcome = create_or_supersede(
