@@ -85,7 +85,7 @@ def propose_lineup(
             cookies = espn_cookies(session, vault, account.name)
             with EspnReadClient(settings.espn_reads_base, settings.season, cookies) as reads:
                 payload = reads.league(team.league_id)
-        snap, _ = store_snapshot(session, team, payload)
+        snap, _ = store_snapshot(session, team, payload, read_at)
         players = roster_players(payload, team.espn_team_id)
         from front_office.news.verdicts import apply_to_players
 

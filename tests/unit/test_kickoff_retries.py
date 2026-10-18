@@ -104,6 +104,7 @@ def _payload(
 class FakeReads:
     payloads: list[dict] = []
     opened: list[dict] = []
+    during = None  # runs once inside the next read, as if ESPN were slow
 
     def __init__(self, *a, **k):
         FakeReads.opened.append(k)
@@ -115,6 +116,9 @@ class FakeReads:
         return None
 
     def league(self, league_id):
+        during, FakeReads.during = FakeReads.during, None
+        if during:
+            during()
         return FakeReads.payloads.pop(0)
 
 
@@ -364,6 +368,27 @@ def test_a_check_that_defers_to_a_newer_card_leaves_the_change_if_that_card_neve
     assert [c["name"] for c in out["changes"]] == ["Runner Two"]
     assert len(discord.cards) == 1 and len(discord.alerts) == 1
     assert "policy_check" in _jobs()
+
+
+def test_a_slow_read_stored_after_a_card_does_not_undo_what_the_card_asked(general_lane):
+    """A check's read hangs; meanwhile the general lane reads Runner Two OUT, posts its card and
+    the owner turns it down. The check's older read (Runner questionable) is stored after that
+    card: it must not count as newer than the card's read, or the next check asks again."""
+    discord = general_lane
+
+    def general_card_meanwhile():
+        lineup.propose_lineup("mambas", review_it=False, payload=_payload("OUT", 0.0, fifth=9.0))
+        with session_scope() as s:
+            s.execute(select(Proposal)).scalar_one().status = "rejected"
+
+    FakeReads.payloads = [_payload()]
+    kickoff.status_check("mambas")
+    FakeReads.during = general_card_meanwhile
+    FakeReads.payloads = [_payload()]
+    assert kickoff.status_check("mambas") == {"changes": 0}
+    FakeReads.payloads = [_payload("OUT", 0.0, fifth=9.0)]
+    assert kickoff.status_check("mambas") == {"changes": 0}
+    assert len(discord.cards) == 1 and discord.alerts == []
 
 
 def test_an_older_read_never_moves_the_record_back(discord):

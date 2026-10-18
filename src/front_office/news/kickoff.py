@@ -187,13 +187,13 @@ def _save_baseline(
         record_acted_on(session, team_id, payload, espn_team_id, read_at)
 
 
-def _store_unless_busy(team_id: int, payload: dict[str, Any]) -> None:
+def _store_unless_busy(team_id: int, payload: dict[str, Any], read_at: datetime) -> None:
     """Keep the latest snapshot fresh, but never wait on it: a general-lane job (league sync, a
     lineup card) may hold its row across network calls, and its own read is as fresh."""
     try:
         with session_scope() as session:
             session.execute(text("SET LOCAL lock_timeout = '3s'"))
-            store_snapshot(session, session.get(Team, team_id), payload)
+            store_snapshot(session, session.get(Team, team_id), payload, read_at)
     except OperationalError as e:
         log.info("status check left the snapshot to the job holding it: %s", type(e).__name__)
 
@@ -224,7 +224,7 @@ def status_check(slug: str) -> dict[str, Any]:
     ) as reads:
         payload = reads.league(league_id)
     changes = changes_since(before, payload, espn_team_id)
-    _store_unless_busy(team_id, payload)
+    _store_unless_busy(team_id, payload, read_at)
     if not changes:
         _save_baseline(team_id, payload, espn_team_id, read_at)
         return {"changes": 0}
