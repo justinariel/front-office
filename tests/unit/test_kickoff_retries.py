@@ -512,3 +512,19 @@ def _ago(**delta) -> str:
 def _kickoffs() -> dict[str, datetime]:
     kick = datetime.now(UTC) + timedelta(minutes=70)
     return {"CHI": kick, "KC": kick, "DEN": kick}
+
+
+def test_an_older_read_never_overwrites_a_row_refreshed_by_a_newer_one(discord):
+    """Same tags, so the newer read refreshes the row in place: it must carry the row's time
+    forward, or an older read stored after it puts the older projection back."""
+    from front_office.espn.store import latest_snapshot, store_snapshot
+
+    t0 = datetime.now(UTC)
+    with session_scope() as s:
+        team = s.get(Team, _team_id())
+        store_snapshot(s, team, _payload("DOUBTFUL", 8.0), t0)
+        store_snapshot(s, team, _payload("DOUBTFUL", 0.0), t0 + timedelta(seconds=60))
+        store_snapshot(s, team, _payload("DOUBTFUL", 8.0), t0 + timedelta(seconds=30))
+        latest = latest_snapshot(s, team.id)
+        statuses = kickoff.roster_statuses(latest.payload, 1)
+    assert statuses[str(RUNNER)] == ["DOUBTFUL", 0.0]

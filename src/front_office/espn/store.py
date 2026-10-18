@@ -43,6 +43,8 @@ def store_snapshot(
         last.payload = payload
         last.content_hash = chash
         last.last_seen_at = datetime.now(UTC)
+        if read_at is not None:  # the row now holds this read; it only moves forward (above)
+            last.taken_at = read_at
         session.flush()
         return last, False
     snap = LeagueSnapshot(

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from front_office.db.models import (
     Approval,
@@ -238,6 +239,27 @@ def test_happy_path_verified(world):
     out = executor.run_execution(ex_id, "tok-1")
     assert out == {"verified": True} and FakeWrites.calls == 1
     assert _state(ex_id)[0] == "verified"
+
+
+def test_executor_snapshots_take_the_time_their_read_began(world, monkeypatch):
+    """A slow read stored late must not pass for newer than a status check's read that began
+    after it, or the check's record takes the older statuses (D59)."""
+    began = []
+    real = FakeReads.league
+
+    def slow(self, league_id, **kw):
+        began.append(datetime.now(UTC))
+        time.sleep(0.2)
+        return real(self, league_id, **kw)
+
+    monkeypatch.setattr(FakeReads, "league", slow)
+    ex_id = _approved_execution(world)
+    assert executor.run_execution(ex_id, "tok-1") == {"verified": True}
+    with session_scope() as s:
+        latest = s.execute(
+            select(LeagueSnapshot).order_by(LeagueSnapshot.taken_at.desc()).limit(1)
+        ).scalar_one()
+        assert latest.taken_at <= began[-1]
 
 
 def test_shadow_mode_sends_nothing(world):
