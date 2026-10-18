@@ -36,7 +36,7 @@ class EspnReadClient:
         season: int,
         cookies: dict[str, str] | None = None,
         http: httpx.Client | None = None,
-        timeout: float = 20.0,
+        timeout: float | httpx.Timeout = 20.0,
         total_seconds: float | None = None,
     ):
         """`timeout` bounds each phase (connect, each read); `total_seconds`, when set, bounds a

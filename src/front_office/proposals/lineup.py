@@ -434,6 +434,7 @@ def propose_lineup(
                     "scoring_period": period,
                     "settings_hash": settings_hash,
                     "projection_ids": projection_ids,
+                    "read_at": read_at.isoformat(),
                 }
             ],
             expires_at=expires_at,
@@ -441,7 +442,13 @@ def propose_lineup(
             confidence=confidence,
             origin="fast_path" if fast else "agent",
             force=existing is not None and was_veto != vetoed,
+            read_at=read_at,
         )
+        if outcome == "stale":
+            log.info(
+                "lineup card for %s skipped: open card %s is from a newer read", slug, proposal.id
+            )
+            return {"moves": len(final.moves), "outcome": "stale"}
         if outcome == "unchanged" and proposal.discord_message_id:
             if fast:  # the card is out, but its starter may only now be ruled out (D59)
                 _t20_check_if_out(session, proposal, moved, trigger)

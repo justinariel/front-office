@@ -56,10 +56,14 @@ def _stat(points: float) -> list[dict]:
 
 
 def _payload(
-    status: str = "QUESTIONABLE", points: float = 10.0, qb: str = "ACTIVE", qb_points: float = 15.0
+    status: str = "QUESTIONABLE",
+    points: float = 10.0,
+    qb: str = "ACTIVE",
+    qb_points: float = 15.0,
+    fifth: float | None = None,
 ) -> dict:
     """One QB slot and one RB slot: Bench Back (8 points) replaces Runner Two below 8; no one
-    can replace Quarterback One."""
+    can replace Quarterback One. `fifth` adds a second bench back, Bench Five, at that many."""
     p = copy.deepcopy(FIXTURE)
     p["settings"]["rosterSettings"]["lineupSlotCounts"] = {"0": 1, "2": 1, "20": 6, "21": 1}
     entries = p["teams"][0]["roster"]["entries"]
@@ -87,6 +91,13 @@ def _payload(
             },
         }
     )
+    if fifth is not None:
+        five = copy.deepcopy(entries[-1])
+        five["playerId"] = 1005
+        five["playerPoolEntry"]["player"].update(
+            {"id": 1005, "fullName": "Bench Five", "stats": _stat(fifth)}
+        )
+        entries.append(five)
     return p
 
 
@@ -255,12 +266,12 @@ def test_a_change_a_failed_check_could_not_card_is_found_again(discord):
     assert [c["name"] for c in out["changes"]] == ["Runner Two"]
     assert len(discord.cards) == 1 and len(discord.alerts) == 1
     assert "policy_check" in _jobs()
-    assert FakeReads.opened[-1]["timeout"] == kickoff.READ_BUDGET_SECONDS / 3
+    assert FakeReads.opened[-1]["timeout"] == kickoff.READ_TIMEOUT
 
 
-def test_a_change_a_general_lane_card_put_to_the_owner_is_not_asked_again(discord, monkeypatch):
-    """League sync cards the OUT while the checks lag (ESPN slow for them) and the owner turns
-    the card down: a check that then reads the OUT must not ask again."""
+@pytest.fixture
+def general_lane(discord, monkeypatch):
+    """The general lane's own lineup run, its Head Coach answering at once."""
     from front_office.agents.head_coach import LineupExplanation
 
     monkeypatch.setattr(lineup, "EspnReadClient", FakeReads)
@@ -272,6 +283,13 @@ def test_a_change_a_general_lane_card_put_to_the_owner_is_not_asked_again(discor
         "explain",
         lambda team_id, context: (LineupExplanation(headline="Bench Runner", bullets=[]), None),
     )
+    return discord
+
+
+def test_a_change_a_general_lane_card_put_to_the_owner_is_not_asked_again(general_lane):
+    """League sync cards the OUT while the checks lag (ESPN slow for them) and the owner turns
+    the card down: a check that then reads the OUT must not ask again."""
+    discord = general_lane
     FakeReads.payloads = [_payload()]
     assert kickoff.status_check("mambas") == {"changes": 0}  # the record: Runner QUESTIONABLE
     FakeReads.payloads = [_payload("OUT", 0.0)]
@@ -282,6 +300,41 @@ def test_a_change_a_general_lane_card_put_to_the_owner_is_not_asked_again(discor
     assert kickoff.status_check("mambas") == {"changes": 0}
     assert len(discord.cards) == 1 and discord.alerts == []
     assert "policy_check" not in _jobs()
+
+
+def test_a_ruling_lifted_since_the_record_does_not_hide_the_next_one(discord):
+    """The record still has Runner Two OUT from last week; league sync has seen them healthy
+    since. Ruled out again before the window's first check: that is a change."""
+    with session_scope() as s:
+        set_setting(
+            s,
+            f"status_baseline:{_team_id()}",
+            {"at": _ago(days=3), "players": {str(RUNNER): ["OUT", 0.0]}},
+        )
+    FakeReads.payloads = [_payload("OUT", 0.0)]
+    out = kickoff.status_check("mambas")
+    assert [c["name"] for c in out["changes"]] == ["Runner Two"]
+    assert len(discord.cards) == 1
+
+
+def test_a_card_from_an_older_read_does_not_replace_one_from_a_newer_read(general_lane):
+    """The 8:45 run reads with Runner Two questionable and spends a minute with the Head Coach;
+    meanwhile they are ruled out and the kickoff card benches them. The 8:45 card, with other
+    moves from its older read, must not replace it."""
+    discord = general_lane
+    FakeReads.payloads = [_payload("OUT", 0.0, fifth=5.0)]
+    kickoff.status_check("mambas")
+    out = lineup.propose_lineup(
+        "mambas",
+        review_it=False,
+        payload=_payload("QUESTIONABLE", 7.0, fifth=9.0),
+        read_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    assert out["outcome"] == "stale" and len(discord.cards) == 1
+    with session_scope() as s:
+        card = s.execute(select(Proposal)).scalar_one()
+        assert card.status == "open" and {i["player_id"] for i in card.items} == {RUNNER, 1004}
+    assert "policy_check" in _jobs()
 
 
 def test_an_older_read_never_moves_the_record_back(discord):

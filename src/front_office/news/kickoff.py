@@ -7,6 +7,7 @@ import zlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 
@@ -23,10 +24,11 @@ log = logging.getLogger(__name__)
 
 WINDOW_BEFORE = timedelta(minutes=120)
 BAD = {"OUT", "INJURY_RESERVE", "SUSPENSION", "DOUBTFUL"}
-# A status check's ESPN read gets this long in all, and each wait in it (connect, headers, the
-# next chunk) a third of that, so a read ends within about 40 seconds; the next check is 30
-# seconds away (D59).
+# A status check's ESPN read gets this long in all (D59). Connecting gets 10 seconds, and the
+# wait for the headers or the next chunk 20, the same as league sync's, since ESPN at its
+# busiest can take over 10 to start answering; a read ends within about 50 seconds.
 READ_BUDGET_SECONDS = 30
+READ_TIMEOUT = httpx.Timeout(10.0, read=20.0)
 # The check compares each read with a record of the statuses already acted on (D59), not with
 # the latest snapshot: league sync, lineup cards and the executor rewrite that, and a check that
 # saved a new snapshot and then failed before its card left every later check seeing no change.
@@ -95,6 +97,15 @@ def roster_statuses(payload: dict[str, Any], espn_team_id: int) -> dict[str, lis
     }
 
 
+def _worse(prev: list[Any] | None, now: list[Any]) -> bool:
+    """[ESPN tag, projection] `now` is a ruling `prev` was not: newly doubtful or worse, or
+    such a tag whose projection has just gone to zero."""
+    prev_status = prev[0] if prev else "ACTIVE"
+    worse = now[0] in BAD and prev_status not in BAD
+    zeroed = now[1] == 0 and bool(prev) and (prev[1] or 0) > 0 and now[0] in BAD
+    return worse or zeroed
+
+
 def changes_since(
     before: dict[str, list[Any]], new_payload: dict[str, Any], espn_team_id: int
 ) -> list[dict[str, Any]]:
@@ -104,15 +115,12 @@ def changes_since(
         if p.slot in (BENCH, IR):
             continue
         prev = before.get(str(p.player_id))
-        prev_status = prev[0] if prev else "ACTIVE"
-        worse = p.injury_status in BAD and prev_status not in BAD
-        zeroed = p.projection == 0 and prev and (prev[1] or 0) > 0 and p.injury_status in BAD
-        if worse or zeroed:
+        if _worse(prev, [p.injury_status, p.projection]):
             changes.append(
                 {
                     "player_id": p.player_id,
                     "name": p.name,
-                    "from": prev_status,
+                    "from": prev[0] if prev else "ACTIVE",
                     "to": p.injury_status,
                 }
             )
@@ -129,19 +137,30 @@ def status_changes(
 def _baseline(session, team: Team) -> dict[str, list[Any]]:
     """The statuses already acted on. The first record is taken from the latest snapshot and
     saved at once, before this check stores a newer snapshot, so a check that then fails cannot
-    take the change with it."""
+    take the change with it. After that, a snapshot newer than the record lends it everything
+    but a worsening: a player back from a ruling (last week's OUT, healthy since) must not hide
+    the next one, and a worsening no one has acted on stays a change until a card goes out."""
     key = f"status_baseline:{team.id}"
-    stored = get_setting(session, key)
-    if stored:
-        return stored["players"]
+    row = session.get(Setting, key, with_for_update=True)
     last = session.execute(
         select(LeagueSnapshot)
         .where(LeagueSnapshot.team_id == team.id)
         .order_by(LeagueSnapshot.taken_at.desc())
         .limit(1)
     ).scalar_one()
-    players = roster_statuses(last.payload, team.espn_team_id)
-    set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "players": players})
+    seen = roster_statuses(last.payload, team.espn_team_id)
+    if row is None:
+        set_setting(session, key, {"at": datetime.now(UTC).isoformat(), "players": seen})
+        return seen
+    stored = row.value["v"]
+    if last.taken_at <= datetime.fromisoformat(stored["at"]):
+        return stored["players"]
+    players = dict(stored["players"])
+    for pid, now in seen.items():
+        if not _worse(players.get(pid), now):
+            players[pid] = now
+    if players != stored["players"]:
+        set_setting(session, key, {**stored, "players": players})
     return players
 
 
@@ -200,7 +219,7 @@ def status_check(slug: str) -> dict[str, Any]:
         settings.espn_reads_base,
         settings.season,
         cookies,
-        timeout=READ_BUDGET_SECONDS / 3,
+        timeout=READ_TIMEOUT,
         total_seconds=READ_BUDGET_SECONDS,
     ) as reads:
         payload = reads.league(league_id)
