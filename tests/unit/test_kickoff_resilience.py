@@ -149,15 +149,16 @@ def test_a_change_the_league_sync_saved_first_still_gets_its_card(team, monkeypa
     assert [c["name"] for c in calls[0]] == ["Runner Two"]
 
 
-def test_an_old_baseline_gives_way_to_the_latest_snapshot(team, monkeypatch):
-    """A record from last week's window is not the place to diff from: the latest snapshot is."""
+def test_a_new_window_starts_from_the_latest_snapshot(team, monkeypatch):
+    """Sunday windows are an hour or two apart: a change league sync carded in the gap (and the
+    owner already handled) must not come back as a fast card when the next window opens."""
     monkeypatch.setattr(kickoff, "EspnReadClient", FakeReads)
     with session_scope() as s:
         set_setting(
             s,
             f"status_baseline:{team}",
             {
-                "at": (datetime.now(UTC) - timedelta(hours=4)).isoformat(),
+                "at": (datetime.now(UTC) - timedelta(minutes=15)).isoformat(),
                 "players": {str(RUNNER): ["ACTIVE", 10.0]},
             },
         )
@@ -230,3 +231,67 @@ def test_a_failed_lease_renewal_is_retried_not_fatal(engine, monkeypatch):
     assert len(seen) >= 3, "renewed again after the failure"
     with session_scope() as s:
         s.execute(delete(Job))
+
+
+def test_a_card_posted_twice_is_one_message_and_its_thread_is_optional(monkeypatch):
+    from front_office.chat import cards
+
+    sent = []
+    monkeypatch.setattr(cards, "get_settings", lambda: type("S", (), {"discord_bot_token": "t"}))
+    monkeypatch.setattr(cards, "post_message", lambda *a, **k: sent.append(k["nonce"]) or 99)
+    monkeypatch.setattr(cards, "log_channel_post", lambda *a, **k: None)
+
+    def thread_down(*a, **k):
+        raise httpx.ReadTimeout("discord slow")
+
+    monkeypatch.setattr(cards, "create_thread", thread_down)
+    for _ in range(2):  # a failed run retries the same card
+        assert (
+            cards.post_decision_card(
+                1, "card", "detail", proposal_id=7, version=2, role="head_coach", thread_name="t"
+            )
+            == 99
+        )
+    assert sent == ["card-7-2", "card-7-2"], "Discord returns the first message for a repeat"
+
+
+def test_the_alert_goes_out_only_for_a_card_that_was_posted(team, monkeypatch):
+    from front_office.chat import cards, surface
+    from front_office.proposals import lineup
+
+    alerts = []
+    monkeypatch.setattr(kickoff, "EspnReadClient", FakeReads)
+    monkeypatch.setattr(
+        kickoff,
+        "get_settings",
+        lambda: type(
+            "S",
+            (),
+            {"discord_bot_token": "t", "secret_key": "k", "espn_reads_base": "x", "season": 2026},
+        ),
+    )
+    monkeypatch.setattr(kickoff, "Vault", lambda key: None)
+    monkeypatch.setattr(cards, "channel_id_for", lambda name: 5)
+    monkeypatch.setattr(surface, "post_message", lambda *a, **k: alerts.append(k.get("nonce")))
+    with session_scope() as s:
+        s.get(Team, team).discord_channel_id = 777
+    out = _with_status(RUNNER, "OUT")
+    results = iter(
+        [
+            {"proposal_id": 3, "version": 1, "posted": False},
+            {"proposal_id": 3, "version": 1, "posted": True},
+        ]
+    )
+    monkeypatch.setattr(lineup, "propose_lineup", lambda slug, **kw: next(results))
+    FakeReads.payloads = [copy.deepcopy(out)]
+    kickoff.status_check("mambas")
+    assert alerts == [], "an unchanged card that was already out: no second alert"
+    with session_scope() as s:  # a fresh window: the same change, and this time the card posts
+        s.execute(delete(Setting).where(Setting.key.like("status_baseline:%")))
+        for snap in s.execute(
+            select(LeagueSnapshot).where(LeagueSnapshot.team_id == team)
+        ).scalars():
+            snap.payload = copy.deepcopy(FIXTURE)
+    FakeReads.payloads = [copy.deepcopy(out)]
+    kickoff.status_check("mambas")
+    assert alerts == ["alert-3-1"]

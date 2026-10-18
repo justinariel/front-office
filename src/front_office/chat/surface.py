@@ -45,10 +45,16 @@ def post_message(
     *,
     role: str = "ops",
     components: list[dict] | None = None,
+    nonce: str | None = None,
 ) -> int:
+    """`nonce` (25 characters at most) makes a repeat of the same post within a few minutes
+    return the first message instead of creating a second, so a retried card is not doubled."""
     body: dict = {"content": _persona(role, content)}
     if components:
         body["components"] = components
+    if nonce:
+        body["nonce"] = nonce[:25]
+        body["enforce_nonce"] = True
     r = _request(token, "POST", f"/channels/{channel_id}/messages", json=body)
     if r.status_code >= 300:
         raise RuntimeError(f"discord post failed: {r.status_code} {r.text[:120]}")

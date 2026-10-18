@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -468,6 +469,7 @@ def propose_lineup(
             old = session.get(Proposal, proposal.supersedes_id)
             old_msg = old.discord_message_id if old else None
 
+    posted = False
     if post and channel_id and settings.discord_bot_token:
         from front_office.chat.cards import update_card
 
@@ -484,9 +486,18 @@ def propose_lineup(
         )
         from front_office.chat.cards import LAST_THREAD
 
+        posted = True
+        for attempt in range(3):  # the record of a posted card: worth a retry over a blip
+            try:
+                with session_scope() as session:
+                    session.get(Proposal, proposal_id).discord_message_id = message_id
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                time.sleep(1 + attempt)
         with session_scope() as session:
             prop = session.get(Proposal, proposal_id)
-            prop.discord_message_id = message_id
             prop.discord_thread_id = LAST_THREAD.get("id")
             if fast:
                 from front_office.execution.policy import schedule_policy_check
@@ -507,6 +518,7 @@ def propose_lineup(
         "moves": len(final.moves),
         "proposal_id": proposal_id,
         "version": version,
+        "posted": posted,
         "outcome": outcome,
         "gain": gain,
         "coach_calls": len(coach_calls),

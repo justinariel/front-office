@@ -90,16 +90,22 @@ def post_decision_card(
     token = get_settings().discord_bot_token
     if not token:
         raise RuntimeError("FO_DISCORD_BOT_TOKEN is not set")
+    # One card per proposal version, even when a failed run posts it again (D59).
     message_id = post_message(
-        token, channel_id, card, role=role, components=decision_buttons(proposal_id, version)
+        token,
+        channel_id,
+        card,
+        role=role,
+        components=decision_buttons(proposal_id, version),
+        nonce=f"card-{proposal_id}-{version}",
     )
     log_channel_post(channel_id, f"[card #{proposal_id}] {card}", role=role)
     thread_id = None
-    try:
+    try:  # the card is out; its detail thread is a bonus, and failing it must not repost it
         thread_id = create_thread(token, channel_id, message_id, thread_name)
         post_chunks(token, thread_id, detail, role=role)
-    except RuntimeError:
-        pass
+    except Exception as e:  # noqa: BLE001
+        log.warning("card %s posted, but its detail thread failed: %s", proposal_id, e)
     LAST_THREAD["id"] = thread_id
     return message_id
 

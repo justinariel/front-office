@@ -26,9 +26,11 @@ BAD = {"OUT", "INJURY_RESERVE", "SUSPENSION", "DOUBTFUL"}
 READ_BUDGET_SECONDS = 30
 # The check keeps its own record of the statuses it has acted on (D59). The latest snapshot is
 # not that record: league sync, lineup cards and the executor rewrite it, and a check that saved
-# a new snapshot and then failed before its card left every later check seeing no change. A
-# record older than this (the last window) is replaced by the latest snapshot when one opens.
-BASELINE_MAX_AGE = timedelta(hours=3)
+# a new snapshot and then failed before its card left every later check seeing no change. Checks
+# run every 30 seconds in a window, so a record older than this is from an earlier window (or
+# checks that kept failing, whose changes league sync's own card covers): the window starts
+# again from the latest snapshot, and a change the owner already handled is not asked again.
+BASELINE_MAX_AGE = timedelta(minutes=10)
 
 
 def cached_kickoffs(session, season: int, week: int) -> dict[str, datetime]:
@@ -205,7 +207,7 @@ def status_check(slug: str) -> dict[str, Any]:
         trigger=changes,
         payload=payload,
     )
-    if channel_id and settings.discord_bot_token and out.get("proposal_id"):
+    if channel_id and settings.discord_bot_token and out.get("posted"):
         from front_office.chat.cards import channel_id_for
         from front_office.chat.surface import post_message
 
@@ -216,6 +218,7 @@ def status_check(slug: str) -> dict[str, Any]:
                 channel_id_for("alerts"),
                 f"⚠️ {team_name}: {names}. Swap card posted in the team channel.",
                 role="head_coach",
+                nonce=f"alert-{out['proposal_id']}-{out.get('version')}",
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
