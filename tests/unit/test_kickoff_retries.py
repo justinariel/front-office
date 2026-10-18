@@ -337,6 +337,35 @@ def test_a_card_from_an_older_read_does_not_replace_one_from_a_newer_read(genera
     assert "policy_check" in _jobs()
 
 
+def test_a_check_that_defers_to_a_newer_card_leaves_the_change_if_that_card_never_went_out(
+    general_lane,
+):
+    """A general-lane card read after this check started, and its post failed. The check
+    defers to it ('stale') but must not mark the change acted on: the next check posts it."""
+    discord = general_lane
+    FakeReads.payloads = [_payload()]
+    kickoff.status_check("mambas")
+    discord.down = True
+    with pytest.raises(RuntimeError):
+        lineup.propose_lineup(
+            "mambas",
+            review_it=False,
+            payload=_payload("OUT", 0.0, fifth=9.0),
+            read_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+    discord.down = False
+    FakeReads.payloads = [_payload("OUT", 0.0, fifth=5.0)]
+    assert kickoff.status_check("mambas")["outcome"] == "stale"
+    with session_scope() as s:  # time passes: the next check reads after that card
+        card = s.execute(select(Proposal)).scalar_one()
+        card.sources = [{**card.sources[0], "read_at": _ago(minutes=1)}]
+    FakeReads.payloads = [_payload("OUT", 0.0, fifth=5.0)]
+    out = kickoff.status_check("mambas")
+    assert [c["name"] for c in out["changes"]] == ["Runner Two"]
+    assert len(discord.cards) == 1 and len(discord.alerts) == 1
+    assert "policy_check" in _jobs()
+
+
 def test_an_older_read_never_moves_the_record_back(discord):
     """A general-lane card can go out minutes after its read (the Head Coach), past a check
     that read later."""

@@ -259,5 +259,8 @@ def status_check(slug: str) -> dict[str, Any]:
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
-    _save_baseline(team_id, payload, espn_team_id, read_at)
+    # A card from a newer read stands ('stale'): it moved the record if it went out, and if it
+    # did not, the next check must still see the change, to post it or replace it.
+    if out.get("outcome") != "stale":
+        _save_baseline(team_id, payload, espn_team_id, read_at)
     return {"changes": changes, **{k: v for k, v in out.items() if k not in ("card", "detail")}}
