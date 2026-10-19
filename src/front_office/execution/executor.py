@@ -236,10 +236,11 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
         _set_state(execution_id, job_token, state="locked")
 
         # ---- recheck under the lock
+        recheck_at = datetime.now(UTC)  # snapshots are timed by when their read began (D59)
         payload = reads.league(league_id)
         with session_scope() as session:
             t = session.get(Team, team_db_id)
-            snap, _ = store_snapshot(session, t, payload)
+            snap, _ = store_snapshot(session, t, payload, recheck_at)
             fresh_settings = snap.settings_hash
             touched = {m.player_id for m in moves} | {i for i in (add_id, drop_id) if i}
             conflict = conflicting_execution(session, team_db_id, touched, execution_id)
@@ -365,6 +366,7 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
         )
 
         time.sleep(2)
+        after_at = datetime.now(UTC)
         after = reads.league(league_id)
         claim = None
         if kind == "lineup":
@@ -383,7 +385,7 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             )
         with session_scope() as session:
             t = session.get(Team, team_db_id)
-            snap_after, _ = store_snapshot(session, t, after)
+            snap_after, _ = store_snapshot(session, t, after, after_at)
             readback = {
                 "snapshot_id": snap_after.id,
                 "problems": problems,

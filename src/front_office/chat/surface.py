@@ -45,10 +45,16 @@ def post_message(
     *,
     role: str = "ops",
     components: list[dict] | None = None,
+    nonce: str | None = None,
 ) -> int:
+    """`nonce` (25 characters at most) makes a repeat of the same post within a few minutes
+    return the first message instead of creating a second, so a retried card is not doubled."""
     body: dict = {"content": _persona(role, content)}
     if components:
         body["components"] = components
+    if nonce:
+        body["nonce"] = nonce[:25]
+        body["enforce_nonce"] = True
     r = _request(token, "POST", f"/channels/{channel_id}/messages", json=body)
     if r.status_code >= 300:
         raise RuntimeError(f"discord post failed: {r.status_code} {r.text[:120]}")
@@ -87,6 +93,11 @@ def decision_buttons(proposal_id: int, version: int) -> list[dict]:
     return [{"type": 1, "components": [approve, reject]}]
 
 
+class ThreadExists(RuntimeError):
+    """The message already has its thread: an earlier post of the same card (a nonce repeat)
+    made it. A thread started from a message has the message's id."""
+
+
 def create_thread(token: str, channel_id: int, message_id: int, name: str) -> int:
     r = _request(
         token,
@@ -94,6 +105,8 @@ def create_thread(token: str, channel_id: int, message_id: int, name: str) -> in
         f"/channels/{channel_id}/messages/{message_id}/threads",
         json={"name": name[:100], "auto_archive_duration": 1440},
     )
+    if r.status_code == 400 and "160004" in r.text:
+        raise ThreadExists(f"message {message_id} already has a thread")
     if r.status_code >= 300:
         raise RuntimeError(f"discord thread failed: {r.status_code} {r.text[:120]}")
     return int(r.json()["id"])

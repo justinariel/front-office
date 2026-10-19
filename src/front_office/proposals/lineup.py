@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from front_office.agents.head_coach import explain
 from front_office.agents.reviewer import review
@@ -45,6 +46,19 @@ def _fmt_pt(dt: datetime | None, tz: str) -> str:
     )
 
 
+def _t20_check_if_out(session, proposal: Proposal, moved, trigger) -> None:
+    """A fast card that moves a starter just ruled out is checked again shortly before kickoff.
+    The standing rule covers that swap only: a card that leaves them where they are (no one can
+    take the slot) stays the owner's call."""
+    from front_office.execution.policy import schedule_policy_check
+
+    bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+    ruled_out = {c.get("player_id") for c in (trigger or []) if c.get("to") in bad}
+    kicks = [p.kickoff for p in moved if p.kickoff]
+    if ruled_out & {p.player_id for p in moved} and kicks:
+        schedule_policy_check(session, proposal, min(kicks))
+
+
 def propose_lineup(
     slug: str,
     scheduled: bool = False,
@@ -52,29 +66,45 @@ def propose_lineup(
     review_it: bool = True,
     fast: bool = False,
     trigger: list[dict[str, Any]] | None = None,
+    payload: dict[str, Any] | None = None,
+    read_at: datetime | None = None,
 ) -> dict[str, Any]:
+    """`payload` is a league read the caller just made at `read_at` (a kickoff status check), so
+    the fast path does not read ESPN twice at its busiest hour (D59)."""
     settings = get_settings()
+    read_at = read_at or datetime.now(UTC)
     vault = Vault(settings.secret_key)
     with session_scope() as session:
+        if fast:
+            # The kickoff lane never queues behind a general-lane job holding the snapshot row
+            # or the card lock: a failure here is retried by the next check, 30 seconds on.
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
         team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
-        account = session.get(EspnAccount, team.account_id)
-        cookies = espn_cookies(session, vault, account.name)
-        reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
-        payload = reads.league(team.league_id)
-        snap, _ = store_snapshot(session, team, payload)
+        if payload is None:
+            account = session.get(EspnAccount, team.account_id)
+            cookies = espn_cookies(session, vault, account.name)
+            with EspnReadClient(settings.espn_reads_base, settings.season, cookies) as reads:
+                payload = reads.league(team.league_id)
+        snap, _ = store_snapshot(session, team, payload, read_at)
         players = roster_players(payload, team.espn_team_id)
         from front_office.news.verdicts import apply_to_players
 
         research_overrides = apply_to_players(session, players)
         period = int(payload["scoringPeriodId"])
         season = int(payload["seasonId"])
-        ko = kickoffs(season, period)
+        if fast:
+            from front_office.news.kickoff import cached_kickoffs
+
+            ko = cached_kickoffs(session, season, period)
+        else:
+            ko = kickoffs(season, period)
         for p in players:
             p.kickoff = ko.get(p.nfl_team)
         slots = payload["settings"]["rosterSettings"]["lineupSlotCounts"]
         result = optimize(players, slots)
         projection_ids = store_projections(session, snap, players)
         team_id, channel_id, team_name = team.id, team.discord_channel_id, team.team_name
+        espn_team_id = team.espn_team_id
         snapshot_id, settings_hash = snap.id, snap.settings_hash
         intel = None if fast else Intel.load(session, season, period, env_hours=0.25)
         raw_players = {
@@ -385,6 +415,8 @@ def propose_lineup(
     detail = "\n".join(detail_lines)
 
     with session_scope() as session:
+        if fast:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
         existing = open_proposal(session, team_id, "lineup")
         was_veto = bool(existing) and (existing.confidence or {}).get("coach_hold") is not None
         proposal, outcome = create_or_supersede(
@@ -402,6 +434,7 @@ def propose_lineup(
                     "scoring_period": period,
                     "settings_hash": settings_hash,
                     "projection_ids": projection_ids,
+                    "read_at": read_at.isoformat(),
                 }
             ],
             expires_at=expires_at,
@@ -409,8 +442,16 @@ def propose_lineup(
             confidence=confidence,
             origin="fast_path" if fast else "agent",
             force=existing is not None and was_veto != vetoed,
+            read_at=read_at,
         )
+        if outcome == "stale":
+            log.info(
+                "lineup card for %s skipped: open card %s is from a newer read", slug, proposal.id
+            )
+            return {"moves": len(final.moves), "outcome": "stale"}
         if outcome == "unchanged" and proposal.discord_message_id:
+            if fast:  # the card is out, but its starter may only now be ruled out (D59)
+                _t20_check_if_out(session, proposal, moved, trigger)
             return {"moves": len(final.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
         # Re-posting an unchanged card (its first post failed) keeps its one record.
         if outcome != "unchanged":
@@ -469,25 +510,35 @@ def propose_lineup(
         )
         from front_office.chat.cards import LAST_THREAD
 
-        with session_scope() as session:
-            prop = session.get(Proposal, proposal_id)
-            prop.discord_message_id = message_id
-            prop.discord_thread_id = LAST_THREAD.get("id")
-            if fast:
-                from front_office.execution.policy import schedule_policy_check
-                from front_office.jobs.queue import NORMAL, enqueue
+        thread_id = getattr(LAST_THREAD, "id", None)
+        # The card's record, the statuses it acted on and its follow-ups commit together, tried
+        # again over a blip. If they still fail, none of it is kept: the next status check sees
+        # the change, posts the card again (its nonce returns the same message) and redoes them.
+        for attempt in range(3):
+            try:
+                with session_scope() as session:
+                    from front_office.news.kickoff import record_acted_on
 
-                bad = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
-                kicks = [p.kickoff for p in moved if p.kickoff]
-                if any(c.get("to") in bad for c in (trigger or [])) and kicks:
-                    schedule_policy_check(session, prop, min(kicks))
-                enqueue(
-                    session,
-                    "lineup_explain",
-                    {"proposal_id": proposal_id, "context": context},
-                    idempotency_key=f"lineup_explain:{proposal_id}",
-                    priority=NORMAL,
-                )
+                    prop = session.get(Proposal, proposal_id)
+                    prop.discord_message_id = message_id
+                    prop.discord_thread_id = thread_id
+                    record_acted_on(session, team_id, payload, espn_team_id, read_at)
+                    if fast:
+                        from front_office.jobs.queue import NORMAL, enqueue
+
+                        _t20_check_if_out(session, prop, moved, trigger)
+                        enqueue(
+                            session,
+                            "lineup_explain",
+                            {"proposal_id": proposal_id, "context": context},
+                            idempotency_key=f"lineup_explain:{proposal_id}",
+                            priority=NORMAL,
+                        )
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                time.sleep(1 + attempt)
     return {
         "moves": len(final.moves),
         "proposal_id": proposal_id,

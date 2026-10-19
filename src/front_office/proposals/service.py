@@ -41,11 +41,16 @@ def create_or_supersede(
     origin: str = "agent",
     confidence: dict[str, Any] | None = None,
     force: bool = False,
+    read_at: datetime | None = None,
 ) -> tuple[Proposal, str]:
-    """Return (proposal, outcome) where outcome is 'unchanged', 'created', or 'superseded'.
+    """Return (proposal, outcome) where outcome is 'unchanged', 'created', 'superseded' or
+    'stale'.
 
     force supersedes an open card even when the items match: the same moves can come with a
-    different recommendation (the Head Coach backing them, or dissenting)."""
+    different recommendation (the Head Coach backing them, or dissenting). `read_at` is when the
+    ESPN read behind these items was made: an open card from a newer read stands ('stale'), so a
+    general-lane card that spent a minute with the Head Coach cannot replace the kickoff card
+    that benched a starter ruled out meanwhile (D59)."""
     # Serialize creators for one team and kind until this transaction commits: a status check
     # and a note-triggered lineup run can land together, and each must see the other's card.
     # The two-key form keeps clear of the executor's single-key account locks.
@@ -54,8 +59,15 @@ def create_or_supersede(
         {"team": team_id, "kind": kind},
     )
     existing = open_proposal(session, team_id, kind)
-    if existing and not force and canonical_items(existing.items) == canonical_items(items):
+    # A card past its expiry is never the current one, even with the same moves (next week's,
+    # or a later window's): it is superseded and the new version posted (D59).
+    current = existing is not None and existing.expires_at > datetime.now(UTC)
+    if current and not force and canonical_items(existing.items) == canonical_items(items):
         return existing, "unchanged"
+    if current and read_at is not None:
+        newer = ((existing.sources or [{}])[0] or {}).get("read_at")
+        if newer and datetime.fromisoformat(newer) > read_at:
+            return existing, "stale"
     version = 1
     key = str(uuid.uuid4())
     supersedes = None

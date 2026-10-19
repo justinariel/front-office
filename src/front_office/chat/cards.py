@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import UTC, datetime
 
 from front_office.chat.surface import (
+    ThreadExists,
     create_thread,
     decision_buttons,
     edit_message,
@@ -73,7 +75,9 @@ def post_ops(text: str, *, role: str = "ops") -> int | None:
     return post_message(token, channel_id_for("ops"), text, role=role)
 
 
-LAST_THREAD: dict[str, int | None] = {"id": None}
+# The detail thread of the card this thread last posted (`.id`). Per thread: a kickoff card, a
+# general-lane card and GM chat can post at the same time.
+LAST_THREAD = threading.local()
 
 
 def post_decision_card(
@@ -90,17 +94,25 @@ def post_decision_card(
     token = get_settings().discord_bot_token
     if not token:
         raise RuntimeError("FO_DISCORD_BOT_TOKEN is not set")
+    # One card per proposal version, even when a failed run posts it again (D59).
     message_id = post_message(
-        token, channel_id, card, role=role, components=decision_buttons(proposal_id, version)
+        token,
+        channel_id,
+        card,
+        role=role,
+        components=decision_buttons(proposal_id, version),
+        nonce=f"card-{proposal_id}-{version}",
     )
     log_channel_post(channel_id, f"[card #{proposal_id}] {card}", role=role)
     thread_id = None
-    try:
+    try:  # the card is out; its detail thread is a bonus, and failing it must not repost it
         thread_id = create_thread(token, channel_id, message_id, thread_name)
         post_chunks(token, thread_id, detail, role=role)
-    except RuntimeError:
-        pass
-    LAST_THREAD["id"] = thread_id
+    except ThreadExists:  # a retried card: the first post made the thread and its detail
+        thread_id = message_id
+    except Exception as e:  # noqa: BLE001
+        log.warning("card %s posted, but its detail thread failed: %s", proposal_id, e)
+    LAST_THREAD.id = thread_id
     return message_id
 
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -34,13 +36,39 @@ class EspnReadClient:
         season: int,
         cookies: dict[str, str] | None = None,
         http: httpx.Client | None = None,
-        timeout: float = 20.0,
+        timeout: float | httpx.Timeout = 20.0,
+        total_seconds: float | None = None,
     ):
+        """`timeout` bounds each phase (connect, each read); `total_seconds`, when set, bounds a
+        whole league read, since a body that trickles in never trips a per-read timeout (D59)."""
         self.base_url = base_url.rstrip("/")
         self.season = season
         self.cookies = cookies or {}
+        self.total_seconds = total_seconds
         self.http = http or httpx.Client(timeout=timeout)
         self.http.cookies.update(self.cookies)
+
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> EspnReadClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _get_json(self, url: str, params: list[tuple[str, str]], headers: dict) -> tuple[int, Any]:
+        """(status, parsed body), streamed so a total time budget can cut a slow body off."""
+        deadline = time.monotonic() + self.total_seconds if self.total_seconds else None
+        with self.http.stream("GET", url, params=params, headers=headers) as r:
+            if r.status_code >= 400:
+                return r.status_code, None
+            body = bytearray()
+            for chunk in r.iter_bytes():
+                body += chunk
+                if deadline and time.monotonic() > deadline:
+                    raise EspnError(f"ESPN read took over {self.total_seconds:.0f}s")
+        return r.status_code, json.loads(body)
 
     def league_url(self, league_id: int) -> str:
         return f"{self.base_url}/seasons/{self.season}/segments/0/leagues/{league_id}"
@@ -54,18 +82,17 @@ class EspnReadClient:
         params: list[tuple[str, str]] = [("view", v) for v in views]
         if scoring_period is not None:
             params.append(("scoringPeriodId", str(scoring_period)))
-        r = self.http.get(
+        status, data = self._get_json(
             self.league_url(league_id),
-            params=params,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            params,
+            {"User-Agent": USER_AGENT, "Accept": "application/json"},
         )
-        if r.status_code in (401, 403):
-            raise CookieError(f"ESPN returned {r.status_code} for league {league_id}")
-        if r.status_code == 404:
+        if status in (401, 403):
+            raise CookieError(f"ESPN returned {status} for league {league_id}")
+        if status == 404:
             raise LeagueNotFound(f"league {league_id} not found for season {self.season}")
-        if r.status_code >= 400:
-            raise EspnError(f"ESPN returned {r.status_code} for league {league_id}")
-        data = r.json()
+        if status >= 400:
+            raise EspnError(f"ESPN returned {status} for league {league_id}")
         if isinstance(data, list):
             data = data[0] if data else {}
         if not isinstance(data, dict) or "settings" not in data:

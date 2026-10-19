@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
+from apscheduler.executors.pool import ThreadPoolExecutor as APThreadPoolExecutor
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -195,7 +196,13 @@ def build_scheduler() -> AsyncIOScheduler:
     tz = get_settings().timezone
     # Every CronTrigger takes tz itself: a trigger built without one uses the host zone, not the
     # scheduler's, so on Render (UTC) the 7:00 scan ran at midnight Pacific.
-    sched = AsyncIOScheduler(timezone=tz)
+    # Sync jobs on threads of their own, not the event loop's default executor; a job may start
+    # up to a minute late instead of being skipped when the worker is busy (D59).
+    sched = AsyncIOScheduler(
+        timezone=tz,
+        executors={"default": APThreadPoolExecutor(4)},
+        job_defaults={"coalesce": True, "misfire_grace_time": 60},
+    )
     sched.add_job(
         enqueue_league_sync_all,
         IntervalTrigger(minutes=10),

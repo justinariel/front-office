@@ -25,17 +25,26 @@ def latest_snapshot(session: Session, team_id: int) -> LeagueSnapshot | None:
 
 
 def store_snapshot(
-    session: Session, team: Team, payload: dict[str, Any]
+    session: Session, team: Team, payload: dict[str, Any], read_at: datetime | None = None
 ) -> tuple[LeagueSnapshot, bool]:
-    """Insert a new snapshot unless the payload is byte-identical to the latest one."""
+    """Insert a new snapshot unless the payload is byte-identical to the latest one.
+
+    `read_at`, when the caller knows it, is when the ESPN read began, and becomes the
+    snapshot's time: a slow read stored late must not pass for newer than a read that began
+    after it (D59). Without it the row takes the database's clock at the store."""
     chash = content_hash(payload)
     rhash = roster_hash(payload)
     last = latest_snapshot(session, team.id)
-    if last and (last.content_hash == chash or last.roster_hash == rhash):
+    if last and read_at is not None and last.taken_at > read_at:
+        if last.content_hash == chash or last.roster_hash == rhash:
+            return last, False  # the latest row is from a newer read: keep its payload
+    elif last and (last.content_hash == chash or last.roster_hash == rhash):
         # Nothing a decision depends on changed: refresh the payload in place, keep one row.
         last.payload = payload
         last.content_hash = chash
         last.last_seen_at = datetime.now(UTC)
+        if read_at is not None:  # the row now holds this read; it only moves forward (above)
+            last.taken_at = read_at
         session.flush()
         return last, False
     snap = LeagueSnapshot(
@@ -47,6 +56,7 @@ def store_snapshot(
         settings_hash=settings_hash(payload),
         roster_hash=rhash,
         last_seen_at=datetime.now(UTC),
+        **({"taken_at": read_at} if read_at is not None else {}),
     )
     session.add(snap)
     session.flush()
