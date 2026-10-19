@@ -10,11 +10,12 @@ import os
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.dialects.postgresql import insert
 
-from front_office import __version__
+from front_office import __version__, inflight
 from front_office.db.models import Heartbeat
 from front_office.db.session import (
     control_scope,
@@ -63,10 +64,12 @@ MEMORY_TRIM_MB = 360
 MEMORY_HOLD_MB = 420
 MEMORY_RESTART_AFTER = 15 * 60
 MEMORY_POLL_SECONDS = 10
+# Below the hold line a trim runs at most this often: one already follows every job (D61).
+TRIM_EVERY = 60
 # Restarts in a loop do not repeat the startup burst (syncs, lineup runs, news, research).
 STARTUP_BURST_EVERY = timedelta(minutes=30)
 DEFAULT_THREADS = 8
-KICKOFF_RUNNING = {"n": 0}
+RELEASED = {"at": 0.0}
 
 
 async def control(fn, *args, **kwargs):
@@ -111,6 +114,7 @@ def release_memory() -> None:
     libc = _libc()
     if libc is not None:
         libc.malloc_trim(0)
+    RELEASED["at"] = time.monotonic()
 
 
 def rss_mb() -> int | None:
@@ -135,6 +139,8 @@ async def memory_hold() -> None:
     rss = rss_mb()
     if rss is None or rss < MEMORY_TRIM_MB:
         return
+    if rss < MEMORY_HOLD_MB and time.monotonic() - RELEASED["at"] < TRIM_EVERY:
+        return  # trimmed a moment ago: an idle lane polling every second must not trim each time
     await asyncio.to_thread(release_memory)
     held_since = None
     while (rss := rss_mb() or 0) >= MEMORY_HOLD_MB:
@@ -142,11 +148,14 @@ async def memory_hold() -> None:
         if held_since is None:
             held_since = now
             log.warning("memory at %d MB after a trim; general jobs wait", rss)
-        elif now - held_since > MEMORY_RESTART_AFTER and not KICKOFF_RUNNING["n"]:
+        elif now - held_since > MEMORY_RESTART_AFTER and not inflight.busy():
             log.critical(
                 "memory stuck at %d MB for %d min; restarting", rss, (now - held_since) // 60
             )
+            inflight.DRAINING["on"] = True  # no new kickoff job, GM turn or hub request
             await asyncio.to_thread(_announce_restart, rss)
+            while inflight.busy():  # what started meanwhile ends, and is recorded, first
+                await asyncio.sleep(1)
             logging.shutdown()
             os._exit(70)
         await asyncio.sleep(MEMORY_POLL_SECONDS)
@@ -224,7 +233,6 @@ async def _run_job(job_id: int, kind: str, payload: dict, token: str, lease: int
     fast = kind in queue.FAST_KINDS
     pool = KICKOFF if fast else None
     started, rss_before = time.monotonic(), rss_mb()
-    KICKOFF_RUNNING["n"] += fast
     try:
         result = await asyncio.get_running_loop().run_in_executor(
             pool, handler, {**payload, "_job_token": token}
@@ -237,7 +245,6 @@ async def _run_job(job_id: int, kind: str, payload: dict, token: str, lease: int
         return
     finally:
         ka.cancel()
-        KICKOFF_RUNNING["n"] -= fast
         await asyncio.to_thread(release_memory)
     ok = await _finish(
         queue.complete, job_id, kind, token, result if isinstance(result, dict) else None
@@ -269,15 +276,21 @@ async def job_loop(
     kinds: frozenset[str] | None = None,
     exclude: frozenset[str] = frozenset(),
 ) -> None:
+    fast = kinds is not None
     while True:
         try:
-            if kinds is None:  # the general lane waits out high memory; kickoff jobs never do
+            if not fast:  # the general lane waits out high memory; kickoff jobs never do
                 await memory_hold()
-            job = await control(_claim, worker_id, lease, kinds, exclude)
-            if job is None:
+            elif inflight.draining():  # a restart is coming: leave it for the next worker
                 await asyncio.sleep(1)
                 continue
-            await _run_job(*job, lease)
+            # A kickoff job counts from its claim until its end is recorded.
+            with inflight.tracking("kickoff") if fast else nullcontext():
+                job = await control(_claim, worker_id, lease, kinds, exclude)
+                if job is not None:
+                    await _run_job(*job, lease)
+            if job is None:
+                await asyncio.sleep(1)
         except Exception:  # noqa: BLE001
             log.exception("job loop error")
             await asyncio.sleep(5)

@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 
+from front_office import inflight
 from front_office.db.session import CONNECT_ARGS
 from front_office.hub.process import process_next, reclaim_and_report
 from front_office.settings import get_settings
@@ -78,8 +79,10 @@ async def consume(kind: str, wake: asyncio.Event) -> None:
     while True:
         wake.clear()  # before draining, so a notification during the drain is not lost
         try:
-            while await loop.run_in_executor(HUB_POOL, process_next, kind):
-                pass
+            while not inflight.draining():  # a worker restarting itself leaves the rest
+                with inflight.tracking("turns"):
+                    if not await loop.run_in_executor(HUB_POOL, process_next, kind):
+                        break
         except Exception as e:  # noqa: BLE001
             # The type only: a database error can carry the statement's parameters.
             log.error("hub %s consumer failed: %s", kind, type(e).__name__)

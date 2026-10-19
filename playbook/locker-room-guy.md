@@ -6,7 +6,6 @@ This roster wins on RB and TE: Taylor (315.7 proj), Achane (292.8), Walker (273.
 
 ## Untouchables
 - **Jonathan Taylor**: ADP 6.32 and 362.3 points last season with top-10 back usage in routes, targets and catches — irreplaceable in full PPR.
-- **De'Von Achane**: Top-five among backs in targets and receiving yards in each of the past two years, which is the single most valuable profile in full PPR.
 - **Trey McBride**: Led all tight ends in every fantasy counting stat in 2025 with 15 top-12 weeks, six more than any other TE.
 - **Kenneth Walker III**: Projected 273.5 as the feature back in an Andy Reid offense, a bigger role than the committee that capped him at 11.3 PPG last year.
 

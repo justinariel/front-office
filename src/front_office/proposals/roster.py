@@ -90,8 +90,10 @@ def untouchables(slug: str) -> set[str]:
 def find_free_agent(
     reads: EspnReadClient, league_id: int, period: int, name: str
 ) -> dict[str, Any] | None:
-    pool = reads.free_agents(league_id, period, None, limit=300)
     wanted = name.strip().lower()
+    if not wanted:  # "" is a substring of every name: it would match the most-owned player
+        return None
+    pool = reads.free_agents(league_id, period, None, limit=300)
     for e in pool:
         if (e["player"].get("fullName") or "").lower() == wanted:
             return e
@@ -103,13 +105,21 @@ def find_free_agent(
 
 def propose_add_drop(
     slug: str,
-    add_name: str,
+    add_name: str | None,
     drop_name: str | None,
     why: list[str],
     staff_confidence: int | None = None,
     review_it: bool = True,
+    owner_named: bool = False,
 ) -> dict[str, Any]:
-    """Validate the move against live data and post a decision card. Returns what happened."""
+    """Validate the move against live data and post a decision card. Returns what happened.
+
+    `add_name` None is a drop-only card. `owner_named`: the owner named this move himself, so a
+    playbook untouchable is stated on the card rather than refused (the owner decides moves)."""
+    if add_name is not None and not add_name.strip():
+        return {"ok": False, "reason": "add_name is blank: name the add, or none for a drop alone"}
+    if add_name is None and not drop_name:
+        return {"ok": False, "reason": "name an add, a drop, or both"}
     settings = get_settings()
     vault = Vault(settings.secret_key)
     with session_scope() as session:
@@ -135,13 +145,16 @@ def propose_add_drop(
         owner_notes = get_setting(session, f"playbook_notes:{slug}", [])
         intel = Intel.load(session, season, period)
 
-    fa = find_free_agent(reads, league_id, period, add_name)
-    if fa is None:
-        return {"ok": False, "reason": f"{add_name} is not in the free-agent pool"}
-    kind = "waiver" if fa.get("status") == "WAIVERS" else "add_drop"
-    add_id = int(fa["player"]["id"])
-    add_wk, add_ssn = _proj(fa["player"], season, period)
-    add_owned = (fa["player"].get("ownership") or {}).get("percentOwned")
+    fa = None
+    if add_name is not None:
+        fa = find_free_agent(reads, league_id, period, add_name)
+        if fa is None:
+            return {"ok": False, "reason": f"{add_name} is not in the free-agent pool"}
+    kind = "waiver" if fa and fa.get("status") == "WAIVERS" else "add_drop"
+    add_wk = add_ssn = add_owned = None
+    if fa:
+        add_wk, add_ssn = _proj(fa["player"], season, period)
+        add_owned = (fa["player"].get("ownership") or {}).get("percentOwned")
 
     drop = None
     if drop_name:
@@ -152,10 +165,10 @@ def propose_add_drop(
         if drop is None:
             return {"ok": False, "reason": f"{drop_name} is not on {team_name}"}
         if drop.name.lower() in untouchables(slug):
-            return {
-                "ok": False,
-                "reason": f"{drop.name} is untouchable in the playbook; not proposing that drop",
-            }
+            if not owner_named:
+                reason = f"{drop.name} is untouchable in the playbook; not proposing that drop"
+                return {"ok": False, "reason": reason}
+            why = [f"{drop.name} is an untouchable in the playbook; you named this drop."] + why
         if drop.lineup_locked or drop.roster_locked:
             return {"ok": False, "reason": f"{drop.name} is locked (his game has started)"}
     elif roster_full:
@@ -176,7 +189,11 @@ def propose_add_drop(
         _, drop_ssn = _proj(entry["playerPoolEntry"]["player"], season, period)
         drop_profile = intel.profile(entry["playerPoolEntry"]["player"])
 
-    items = [{"type": "ADD", "player_id": add_id, "name": fa["player"]["fullName"]}]
+    items = (
+        [{"type": "ADD", "player_id": int(fa["player"]["id"]), "name": fa["player"]["fullName"]}]
+        if fa
+        else []
+    )
     if drop:
         # The status rides along so a refused drop can be re-proposed once it changes.
         items.append(
@@ -190,11 +207,11 @@ def propose_add_drop(
     expires_at = datetime.now(UTC) + timedelta(hours=24)
     gain = round((add_ssn or 0) - (drop_ssn or 0), 1)
     verb = "Claim" if kind == "waiver" else "Add"
-    headline = (
-        f"{verb} {fa['player']['fullName']}"
-        + (f", drop {drop.name}" if drop else "")
-        + f" ({'+' if gain >= 0 else ''}{gain} season)"
-    )
+    if fa:
+        move = f"{verb} {fa['player']['fullName']}" + (f", drop {drop.name}" if drop else "")
+    else:
+        move = f"Drop {drop.name}"
+    headline = move + f" ({'+' if gain >= 0 else ''}{gain} season)"
     confidence: dict[str, Any] = {"staff": staff_confidence}
     if review_it:
         try:
@@ -222,7 +239,9 @@ def propose_add_drop(
                         "pct_owned": add_owned,
                         "outlook": (fa["player"].get("seasonOutlook") or "")[:400],
                         "intel": intel.profile(fa["player"]),
-                    },
+                    }
+                    if fa
+                    else None,
                     "drop": {
                         "name": drop.name,
                         "proj_season": drop_ssn,
@@ -257,10 +276,11 @@ def propose_add_drop(
             f"• Drop cost: {drop.name} projects {drop_ssn or 0:.0f}, {drop_owned or 0:.0f}% owned, "
             f"{clears_waivers_likelihood(drop_owned)}."
         )
-    lines.append(
-        f"• {fa['player']['fullName']}: {add_ssn or 0:.0f} season, {add_wk or 0:.1f} this week, "
-        f"{add_owned or 0:.0f}% owned, status {fa['player'].get('injuryStatus')}."
-    )
+    if fa:
+        lines.append(
+            f"• {fa['player']['fullName']}: {add_ssn or 0:.0f} season, {add_wk or 0:.1f} this "
+            f"week, {add_owned or 0:.0f}% owned, status {fa['player'].get('injuryStatus')}."
+        )
     if kind == "waiver":
         lines.append(
             "• On waivers: the claim processes at the league's next waiver run, by priority."

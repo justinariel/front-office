@@ -246,9 +246,15 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         + "\n\nYou are in a live chat with the owner. Use tools for facts; never guess a roster, a "
         "projection, or a status. Keep replies short: lead with the answer, then at most five "
         "short lines. If the owner names a move, post the card in this same turn: propose_lineup "
-        "for lineup changes, propose_add_drop for adds, drops, and claims. If the staff or the "
-        "Reviewer prefers a different move, post the owner's card anyway with the dissent and its "
-        "cost on it — one tap decides it; never make the owner restate a move he already named. "
+        "for lineup changes, propose_add_drop for adds, drops, and claims (add_name null for a "
+        "drop alone; team_slug names the team when this channel has none). No tool moves a "
+        "player to IR: never offer an IR card; say IR is done in the ESPN app. Never ask the "
+        "owner to reply so you can post a card: if a tool can post it, post it now; if none "
+        "can, say so. Never promise a check, a habit or a change in how you work that the "
+        "system does not have ('from now on I will check...'): say what happened and what the "
+        "owner can do. If the staff or the Reviewer prefers a different move, post the owner's "
+        "card anyway with the dissent and its cost on it — one tap decides it; never make the "
+        "owner restate a move he already named. "
         "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
         "('never drop X', 'go live'), apply it with the tool and confirm in one line. "
         "Each owner message opens with a <situation> header from the harness: the current time, "
@@ -653,20 +659,27 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
     @agent.tool
     def propose_add_drop(
         ctx: RunContext[Deps],
-        add_name: str,
+        add_name: str | None,
         drop_name: str | None,
         reasons: list[str],
         confidence: int,
         team_slug: str | None = None,
     ) -> dict[str, Any]:
-        """Post a one-decision add/drop card. Only after the owner asks for the move."""
+        """Post a one-decision add/drop card, or a drop alone (add_name null). Only after the
+        owner asks for the move; the card goes to that team's channel."""
         from front_office.proposals.roster import propose_add_drop as run
 
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug = t.slug
         out = in_fresh_thread(
-            run, slug, add_name, drop_name, reasons[:3], staff_confidence=confidence
+            run,
+            slug,
+            add_name,
+            drop_name,
+            reasons[:3],
+            staff_confidence=confidence,
+            owner_named=True,
         )
         out.pop("card", None)
         return out

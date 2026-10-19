@@ -9,12 +9,13 @@ import math
 import weakref
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import discord
 from pydantic_ai import CancellationToken  # imported here: a first-message import blocks the loop
 from sqlalchemy import select
 
+from front_office import inflight
 from front_office.chat.conversation import ConversationBusy
 from front_office.chat.engage import Incoming, should_engage
 from front_office.chat.personas import STANDARD_CHANNELS, team_channel
@@ -60,6 +61,12 @@ MARKS_SINCE_KEY, OWNER_KEY, GUILD_KEY = (
 
 # Marks on the owner's message; watchdog/check.py reads them (keep the two in step).
 SEEN, ANSWERED, FAILED = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}", "\N{CROSS MARK}"
+
+# After a connect, owner messages from this far back with no answer are answered: sent while no
+# worker was connected, or taken by one that died mid-answer (D61). Discord replays neither.
+CATCH_UP_WINDOW = timedelta(minutes=15)
+CATCH_UP_LIMIT = 50  # messages read back per channel
+RESTARTED_NOTE = "I restarted before answering this; answering it now."
 
 
 def bot_permissions() -> discord.Permissions:
@@ -172,8 +179,9 @@ class FrontOfficeBot(discord.Client):
         else:
             self._ops(
                 "Discord gateway re-identified: owner messages sent during the gap were not "
-                "delivered to the GM. Anything unanswered needs a re-ask."
+                "delivered; the GM is answering any from the last 15 minutes."
             )
+        self._spawn(self._catch_up())
 
     async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
         import sys
@@ -188,10 +196,13 @@ class FrontOfficeBot(discord.Client):
             return
         if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
+        log.info("owner message %s received in %s", message.id, where_of(message))
+        await self._answer(message)
+
+    async def _answer(self, message: discord.Message, claimed: bool = False) -> None:
         where = getattr(message.channel, "name", "?")
-        log.info("owner message %s received in %s", message.id, where)
         try:
-            await self._handle_owner_message(message)
+            await self._handle_owner_message(message, claimed)
         except asyncio.CancelledError:
             log.warning("owner message %s in %s: handling cancelled (shutdown?)", message.id, where)
             raise
@@ -205,7 +216,54 @@ class FrontOfficeBot(discord.Client):
             self._react(message, FAILED)
             self._ops(f"GM chat: {type(e).__name__} handling a message in #{where}: {e}"[:500])
 
-    async def _handle_owner_message(self, message: discord.Message) -> None:
+    async def _catch_up(self) -> None:
+        """Answer owner messages from the last few minutes that no worker answered (D61)."""
+        try:
+            ids = await asyncio.get_running_loop().run_in_executor(OPS_POOL, _gm_channel_ids)
+        except Exception as e:  # noqa: BLE001
+            log.warning("catch-up: could not read the GM channels: %s", e)
+            return
+        since = datetime.now(UTC) - CATCH_UP_WINDOW
+        await asyncio.gather(*(self._catch_up_channel(cid, since) for cid in ids))
+
+    async def _catch_up_channel(self, channel_id: int, since: datetime) -> None:
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            missed = [
+                m
+                async for m in channel.history(after=since, oldest_first=True, limit=CATCH_UP_LIMIT)
+                if self._unanswered(m)
+            ]
+        except Exception as e:  # noqa: BLE001
+            log.warning("catch-up: could not read channel %s: %s", channel_id, e)
+            return
+        loop = asyncio.get_running_loop()
+        for message in missed:  # oldest first; the chat's lock keeps their replies in order
+            try:
+                took = await loop.run_in_executor(CONTROL_POOL, self.take_over_fn, message.id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("catch-up: could not claim message %s: %s", message.id, e)
+                continue
+            if not took:  # answered here already, or a live worker has it
+                continue
+            log.info("catch-up: answering owner message %s in %s", message.id, where_of(message))
+            try:
+                await message.reply(RESTARTED_NOTE, mention_author=False)
+            except Exception as e:  # noqa: BLE001
+                log.warning("catch-up: could not post the restart note: %s", e)
+            await self._answer(message, claimed=True)
+
+    def _unanswered(self, message: discord.Message) -> bool:
+        if message.author.bot or message.author.id != self.settings.discord_owner_id:
+            return False
+        if not should_engage(self._incoming(message), self.settings.discord_owner_id):
+            return False  # commands included: a late !reset or !kill is not wanted
+        return not any(
+            getattr(r, "me", False) and str(r.emoji) in (ANSWERED, FAILED)
+            for r in getattr(message, "reactions", [])
+        )
+
+    async def _handle_owner_message(self, message: discord.Message, claimed: bool = False) -> None:
         loop = asyncio.get_running_loop()
         is_command = message.content.startswith("!")
         incoming = self._incoming(message)
@@ -218,7 +276,11 @@ class FrontOfficeBot(discord.Client):
             log.info("not engaging: %s", incoming)
             return
         self._react(message, SEEN)  # proof of receipt, before any DB or thread work
-        claimed = await asyncio.wait_for(
+        if inflight.draining() and not is_command:
+            # Restarting to free memory: left unclaimed, the next worker's catch-up answers it.
+            log.info("message %s left for the next worker: restarting", message.id)
+            return
+        claimed = claimed or await asyncio.wait_for(
             loop.run_in_executor(CONTROL_POOL, self.claim_fn, message.id), CLAIM_TIMEOUT
         )
         if not claimed:
@@ -313,6 +375,8 @@ class FrontOfficeBot(discord.Client):
             self._turn_slots.release()
             raise
         fut.add_done_callback(lambda _: self._turn_slots.release())
+        inflight.begin("turns")  # a worker restarting itself waits for this turn (D61)
+        fut.add_done_callback(lambda _: inflight.end("turns"))
         async with _SafeTyping(message.channel):
             done = await self._await_turn(message, fut, waiting, acquired, told)
         if not done:
@@ -505,6 +569,12 @@ class FrontOfficeBot(discord.Client):
         return claim_message(message_id)
 
     @staticmethod
+    def take_over_fn(message_id: int) -> bool:
+        from front_office.chat.claims import take_over_message
+
+        return take_over_message(message_id)
+
+    @staticmethod
     def chat_fn(
         key: str,
         team_slug: str | None,
@@ -579,6 +649,20 @@ def _log_late_turn(fut) -> None:
 def _record_gateway_ok() -> None:
     with session_scope() as session:
         set_setting(session, GATEWAY_OK_KEY, datetime.now(UTC).isoformat())
+
+
+def _gm_channel_ids() -> list[int]:
+    """#front-office and the team channels: where the GM answers the owner."""
+    from front_office.db.models import Setting
+
+    with session_scope() as session:
+        rows = session.execute(
+            select(Setting).where(
+                (Setting.key == "discord:channel:front-office")
+                | Setting.key.like("discord:channel:team-%")
+            )
+        ).scalars()
+        return [int(r.value["v"]) for r in rows]
 
 
 def _record_marking(owner_id: int, guild_id: int | None = None) -> None:
