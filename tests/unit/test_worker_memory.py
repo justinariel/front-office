@@ -103,8 +103,10 @@ def test_work_that_starts_while_the_restart_is_announced_ends_first(monkeypatch)
     monkeypatch.setattr(worker.os, "_exit", fake_exit)
 
     async def turn_ends_later():
+        while not inflight.COUNTS["turns"]:  # the turn begins during the announce
+            await _real_sleep(0.001)
         for _ in range(50):
-            await asyncio.sleep(0)
+            await _real_sleep(0)
         assert not exits, "not while the turn runs"
         inflight.COUNTS["turns"] = 0
 
