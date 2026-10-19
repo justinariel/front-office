@@ -454,7 +454,7 @@ async def test_a_message_queued_behind_a_hub_turn_waits_without_spending_its_dea
     monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 2)
     ran: list[str] = []
 
-    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel, sent_at=None, hub=False):
         ran.append(text)
         if text.startswith("hub:"):
             time.sleep(3.0)  # longer than the Discord turn's whole 2 s budget
@@ -485,7 +485,7 @@ async def test_after_the_wait_the_turn_gets_the_full_clock_for_its_own_work(
     monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 2)
     began: list[float] = []
 
-    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel, sent_at=None, hub=False):
         if text.startswith("hub:"):
             time.sleep(1.2)
             return "hub done"
@@ -520,7 +520,7 @@ async def test_a_turn_that_hangs_after_waiting_is_still_cancelled_at_its_own_dea
     monkeypatch.setattr(discord_bot, "CHAT_DEADLINE", 1.0)
     began: list[float] = []
 
-    def fake_turn(key, team_slug, text, owner_id, images, *, cancel):
+    def fake_turn(key, team_slug, text, owner_id, images, *, cancel, sent_at=None, hub=False):
         if text.startswith("hub:"):
             time.sleep(0.8)
             return "hub done"

@@ -73,6 +73,20 @@ def test_a_job_whose_worker_died_waits_and_is_not_tried_a_third_time(db):
     assert job.status == "failed" and "died twice" in job.last_error
 
 
+def test_news_reactions_keep_their_tries_through_worker_deaths(db):
+    """Stored news is not queued again: a deploy and an unrelated death must not drop it."""
+    queue.enqueue(db, "scout_triage", {}, idempotency_key="triage")
+    for owner in ("w1", "w2"):
+        job = queue.claim(db, owner, 60)
+        job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.flush()
+        queue.reclaim_expired(db)
+        job = db.get(Job, job.id)
+        job.run_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.flush()
+    assert job.status == "queued", "a third try"
+
+
 def test_occurrence_key_is_minute_granular():
     t = datetime(2026, 9, 13, 14, 30, 45, tzinfo=UTC)
     assert queue.occurrence_key("league_sync", "x", t) == "league_sync:x:20260913T1430"

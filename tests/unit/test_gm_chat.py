@@ -345,3 +345,163 @@ def test_situation_carries_channel_context_and_round_trips(clean_db):
     assert "Now:" in s and "Claim X" in s
     stored = _strip_situation([ModelRequest(parts=[UserPromptPart(s + "\n\nyo")])])
     assert stored[0].parts[0].content == "yo"
+
+
+def test_a_late_answer_says_how_late_it_is():
+    """D61: a message answered after a restart is marked as such for the GM."""
+    from datetime import UTC, datetime, timedelta
+
+    from front_office.agents import gm_chat
+
+    sent = datetime.now(UTC) - timedelta(minutes=10)
+    deps = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=sent)
+    header = gm_chat._situation(deps)
+    assert "10 min ago; this turn began late" in header
+    fresh = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=None)
+    assert "began late" not in gm_chat._situation(fresh)
+
+
+def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engine, monkeypatch):
+    """D61: 'yes do it', answered after a restart, must not approve a card he never saw."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy import delete
+
+    from front_office.agents import gm_chat
+    from front_office.db.models import EspnAccount, Proposal, Team
+    from front_office.db.session import session_scope
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    agent, _, _ = gm_chat.build_gm_agent()
+    decide_card = agent._function_toolset.tools["decide_card"].function
+    with session_scope() as s:
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "late"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))
+        acct = EspnAccount(name="late", secret_ref="espn:late")
+        s.add(acct)
+        s.flush()
+        team = Team(slug="late", league_id=1, espn_team_id=1, team_name="L", account_id=acct.id)
+        s.add(team)
+        s.flush()
+        card = Proposal(
+            proposal_key="late-1",
+            team_id=team.id,
+            kind="lineup",
+            scoring_period=7,
+            version=1,
+            status="open",
+            items=[],
+            reasoning="r",
+            expected_gain=1.0,
+            sources=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            terms_hash="h",
+            discord_message_id=_snowflake(datetime.now(UTC) - timedelta(minutes=2)),
+        )
+        s.add(card)
+        s.flush()
+        card_id = card.id
+
+    def ctx(sent_ago: timedelta, posted=()):
+        deps = gm_chat.Deps(
+            owner_id=1,
+            team_slug="late",
+            conversation_key="1",
+            sent_at=datetime.now(UTC) - sent_ago,
+        )
+        deps.posted.update(posted)
+        return SimpleNamespace(deps=deps)
+
+    out = decide_card(ctx(timedelta(minutes=10)), card_id, "approve")
+    assert "not posted before the owner's message" in out
+    with session_scope() as s:
+        p = s.get(Proposal, card_id)
+        assert p.status == "open"
+        p.discord_message_id = None  # its post failed: in the database (and the hub) only
+        filed = p.created_at
+    before = datetime.now(UTC) - filed + timedelta(minutes=1)
+    out = decide_card(ctx(before), card_id, "approve")
+    assert "no Discord post on record" in out, "a Discord message about an unposted card"
+    out = decide_card(ctx(timedelta(minutes=10), posted={card_id}), card_id, "reject")
+    assert "not posted before" not in out, "'drop X and reject it': a card this turn posted"
+    with session_scope() as s:
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "late"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))
+
+
+def test_a_card_whose_post_failed_can_be_decided_in_the_hub_after_it_was_filed(engine, monkeypatch):
+    """D61: an open card whose Discord post failed is seen in the hub from its filing, so a hub
+    message after that may decide it; a Discord message may not."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy import delete
+
+    from front_office.agents import gm_chat
+    from front_office.db.models import Approval, EspnAccount, Proposal, Team
+    from front_office.db.session import session_scope
+    from front_office.proposals.binding import terms_hash
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    agent, _, _ = gm_chat.build_gm_agent()
+    decide_card = agent._function_toolset.tools["decide_card"].function
+    with session_scope() as s:
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "unposted"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "unposted"))
+        acct = EspnAccount(name="unposted", secret_ref="espn:unposted")
+        s.add(acct)
+        s.flush()
+        team = Team(slug="unposted", league_id=1, espn_team_id=1, team_name="U", account_id=acct.id)
+        s.add(team)
+        s.flush()
+        expires = datetime.now(UTC) + timedelta(hours=1)
+        card = Proposal(
+            proposal_key="unposted-1",
+            team_id=team.id,
+            kind="lineup",
+            scoring_period=7,
+            version=1,
+            status="open",
+            items=[],
+            reasoning="r",
+            expected_gain=1.0,
+            sources=[],
+            expires_at=expires,
+            terms_hash=terms_hash(team.id, 7, [], 1, expires),
+            discord_message_id=None,
+        )
+        s.add(card)
+        s.flush()
+        card_id, filed = card.id, card.created_at
+    deps = gm_chat.Deps(
+        owner_id=1,
+        team_slug="unposted",
+        conversation_key="1",
+        sent_at=filed + timedelta(seconds=5),
+    )
+    # In Discord a card no message shows is not seen: words there may be about an older version.
+    out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
+    assert "no Discord post on record" in out and "Post it again" in out and "hub" in out
+    with session_scope() as s:  # posted after the hub message: the hub listed it from filing
+        s.get(Proposal, card_id).discord_message_id = _snowflake(filed + timedelta(minutes=5))
+    deps.hub = True
+    out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
+    assert "not posted before" not in out and "no Discord post" not in out, out
+    with session_scope() as s:
+        assert s.get(Proposal, card_id).status == "rejected"
+        s.execute(delete(Approval))
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "unposted"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "unposted"))
+
+
+def _snowflake(when):
+    from front_office.agents.gm_chat import DISCORD_EPOCH_MS
+
+    return (int(when.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22

@@ -9,9 +9,18 @@ import json
 import pytest
 from sqlalchemy import delete
 
-from front_office import worker
+from front_office import inflight, worker
 from front_office.db.models import Setting
 from front_office.db.session import session_scope
+
+
+@pytest.fixture(autouse=True)
+def calm():
+    inflight.COUNTS.update(kickoff=0, turns=0)
+    inflight.DRAINING["on"] = False
+    yield
+    inflight.COUNTS.update(kickoff=0, turns=0)
+    inflight.DRAINING["on"] = False
 
 
 def test_the_allocator_helpers_never_raise(monkeypatch):
@@ -63,22 +72,91 @@ def test_memory_stuck_high_restarts_the_worker_between_kickoff_jobs(monkeypatch)
         raise Restarted(code)
 
     monkeypatch.setattr(worker.os, "_exit", fake_exit)
-    worker.KICKOFF_RUNNING["n"] = 1  # a kickoff job is running: keep waiting
+    inflight.COUNTS["kickoff"] = 1  # a kickoff job is running: keep waiting
 
     async def run():
         task = asyncio.create_task(worker.memory_hold())
         for _ in range(200):
             await asyncio.sleep(0)
         assert not exits, "never in the middle of a kickoff job"
-        worker.KICKOFF_RUNNING["n"] = 0
+        inflight.COUNTS["kickoff"] = 0
         with pytest.raises(Restarted):
             await task
 
     try:
         asyncio.run(run())
     finally:
-        worker.KICKOFF_RUNNING["n"] = 0
+        inflight.COUNTS.update(kickoff=0, turns=0)
+        inflight.DRAINING["on"] = False
     assert exits == [70] and announced == [450]
+
+
+def test_work_that_starts_while_the_restart_is_announced_ends_first(monkeypatch):
+    """The #ops post takes a moment; a GM turn already running then, or a kickoff job claimed
+    in it, is waited for, and nothing new starts once the restart is decided (D61)."""
+    _rss_sequence(monkeypatch, [450])
+    clock = itertools.count(0, 60)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(worker.logging, "shutdown", lambda: None)
+    exits = []
+
+    def announce(rss):
+        assert inflight.draining(), "nothing new starts while the post goes out"
+        inflight.COUNTS["turns"] = 1  # a GM turn that began a moment before
+
+    def fake_exit(code):
+        exits.append(code)
+        raise Restarted(code)
+
+    monkeypatch.setattr(worker, "_announce_restart", announce)
+    monkeypatch.setattr(worker.os, "_exit", fake_exit)
+
+    async def turn_ends_later():
+        while not inflight.COUNTS["turns"]:  # the turn begins during the announce
+            await _real_sleep(0.001)
+        for _ in range(50):
+            await _real_sleep(0)
+        assert not exits, "not while the turn runs"
+        inflight.COUNTS["turns"] = 0
+
+    async def run():
+        ender = asyncio.create_task(turn_ends_later())
+        with pytest.raises(Restarted):
+            await worker.memory_hold()
+        await ender
+
+    monkeypatch.setattr(worker.asyncio, "sleep", _fast_sleep)
+    try:
+        asyncio.run(run())
+    finally:
+        inflight.COUNTS.update(kickoff=0, turns=0)
+        inflight.DRAINING["on"] = False
+    assert exits == [70]
+
+
+_real_sleep = asyncio.sleep
+
+
+async def _fast_sleep(_seconds):
+    await _real_sleep(0)
+
+
+def test_an_idle_lane_in_the_trim_band_does_not_trim_every_second(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, "rss_mb", lambda: 380)
+    monkeypatch.setattr(
+        worker, "release_memory", lambda: calls.append(1) or worker.RELEASED.update(at=now[0])
+    )
+    now = [1000.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now[0])
+    worker.RELEASED["at"] = 0.0
+    for _ in range(30):  # a second apart
+        asyncio.run(worker.memory_hold())
+        now[0] += 1
+    assert len(calls) == 1
+    now[0] += worker.TRIM_EVERY
+    asyncio.run(worker.memory_hold())
+    assert len(calls) == 2
 
 
 def test_a_restart_loop_does_not_repeat_the_startup_burst(engine):

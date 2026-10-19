@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -49,6 +49,15 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 MAX_HISTORY = 40
+LATE_AFTER_SECONDS = 60
+DISCORD_EPOCH_MS = 1420070400000
+
+
+def discord_time(snowflake: int | None) -> datetime | None:
+    """When a Discord message was posted, from its id: Discord's clock, as the owner's is."""
+    if not snowflake:
+        return None
+    return datetime.fromtimestamp(((int(snowflake) >> 22) + DISCORD_EPOCH_MS) / 1000, UTC)
 
 
 @dataclass
@@ -56,6 +65,13 @@ class Deps:
     owner_id: int
     team_slug: str | None
     conversation_key: str
+    # When the owner sent the message: one answered late (after a restart, or queued) may
+    # predate cards the owner has not seen (D61).
+    sent_at: datetime | None = None
+    # Cards this turn posted itself, on the owner's words: "drop X and approve it" may decide them.
+    posted: set[int] = field(default_factory=set)
+    # A hub chat: the hub shows cards from the database, posted to Discord or not (D61).
+    hub: bool = False
 
 
 def _trim_history(messages: list, limit: int = MAX_HISTORY) -> list:
@@ -156,6 +172,13 @@ def _situation(deps: Deps) -> str:
     now = datetime.now(UTC).astimezone()
     team = deps.team_slug or "unspecified (ask, or use get_teams)"
     head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+    if deps.sent_at and (datetime.now(UTC) - deps.sent_at).total_seconds() > LATE_AFTER_SECONDS:
+        sent = deps.sent_at.astimezone()
+        minutes = int((datetime.now(UTC) - deps.sent_at).total_seconds() // 60)
+        head += (
+            f"\nOwner's message sent: {sent:%I:%M %p} ({minutes} min ago; this turn began late). "
+            "Cards posted since then are ones the owner has not seen."
+        )
     context = _channel_context(deps)
     body = f"{head}\n\n{context}" if context else head
     return f"<situation>\n{body}\n</situation>"
@@ -246,9 +269,15 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         + "\n\nYou are in a live chat with the owner. Use tools for facts; never guess a roster, a "
         "projection, or a status. Keep replies short: lead with the answer, then at most five "
         "short lines. If the owner names a move, post the card in this same turn: propose_lineup "
-        "for lineup changes, propose_add_drop for adds, drops, and claims. If the staff or the "
-        "Reviewer prefers a different move, post the owner's card anyway with the dissent and its "
-        "cost on it — one tap decides it; never make the owner restate a move he already named. "
+        "for lineup changes, propose_add_drop for adds, drops, and claims (add_name null for a "
+        "drop alone; team_slug names the team when this channel has none). No tool moves a "
+        "player to IR: never offer an IR card; say IR is done in the ESPN app. Never ask the "
+        "owner to reply so you can post a card: if a tool can post it, post it now; if none "
+        "can, say so. Never promise a check, a habit or a change in how you work that the "
+        "system does not have ('from now on I will check...'): say what happened and what the "
+        "owner can do. If the staff or the Reviewer prefers a different move, post the owner's "
+        "card anyway with the dissent and its cost on it — one tap decides it; never make the "
+        "owner restate a move already named. "
         "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
         "('never drop X', 'go live'), apply it with the tool and confirm in one line. "
         "Each owner message opens with a <situation> header from the harness: the current time, "
@@ -585,6 +614,31 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             p = s.get(Proposal, proposal_id)
             if not p:
                 return "no such card"
+            if ctx.deps.sent_at and p.id not in ctx.deps.posted:
+                # The owner's words were about what could be seen then (D61). In Discord a card
+                # is seen once it is posted, by Discord's own clock, the one the message's time
+                # is on. The hub lists cards from the database, posted or not, on the database's
+                # clock: there a card is seen from its filing.
+                if ctx.deps.hub:
+                    seen = p.created_at
+                else:
+                    seen = discord_time(p.discord_message_id)
+                    if seen is None:
+                        return (
+                            f"card #{p.id} has no Discord post on record (its post failed, is "
+                            "still going, or was not recorded), so no Discord message can decide "
+                            "it, and showing it in your reply does not change that. Post it again "
+                            "with the same propose_lineup or propose_add_drop call (an unchanged "
+                            "card is sent again as it is) and ask the owner to tap it or answer; "
+                            "the owner can also decide it in the hub. Do not decide it on these "
+                            "words."
+                        )
+                if seen > ctx.deps.sent_at:
+                    return (
+                        f"card #{p.id} was not posted before the owner's message "
+                        f"({ctx.deps.sent_at.astimezone():%I:%M %p}); the owner has not seen it. "
+                        "Show it and ask; do not decide it on those words."
+                    )
             out = decide(
                 s,
                 proposal_id=proposal_id,
@@ -615,6 +669,8 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             slug = t.slug
         out = in_fresh_thread(run, slug, scheduled=False, post=True)
         out.pop("detail", None)
+        if out.get("proposal_id"):
+            ctx.deps.posted.add(out["proposal_id"])
         return out
 
     @agent.tool
@@ -653,22 +709,31 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
     @agent.tool
     def propose_add_drop(
         ctx: RunContext[Deps],
-        add_name: str,
+        add_name: str | None,
         drop_name: str | None,
         reasons: list[str],
         confidence: int,
         team_slug: str | None = None,
     ) -> dict[str, Any]:
-        """Post a one-decision add/drop card. Only after the owner asks for the move."""
+        """Post a one-decision add/drop card, or a drop alone (add_name null). Only after the
+        owner asks for the move; the card goes to that team's channel."""
         from front_office.proposals.roster import propose_add_drop as run
 
         with session_scope() as s:
             t = _team(s, team_slug or ctx.deps.team_slug)
             slug = t.slug
         out = in_fresh_thread(
-            run, slug, add_name, drop_name, reasons[:3], staff_confidence=confidence
+            run,
+            slug,
+            add_name,
+            drop_name,
+            reasons[:3],
+            staff_confidence=confidence,
+            owner_named=True,
         )
         out.pop("card", None)
+        if out.get("proposal_id"):
+            ctx.deps.posted.add(out["proposal_id"])
         return out
 
     @agent.tool
@@ -759,6 +824,8 @@ def chat(
     on_wait=None,
     on_acquired=None,
     wait_seconds: float = LOCK_WAIT_SECONDS,
+    sent_at: datetime | None = None,
+    hub: bool = False,
 ) -> str:
     """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline.
 
@@ -771,7 +838,9 @@ def chat(
     with conversation_turn(
         key, cancel=cancel, wait_seconds=wait_seconds, on_wait=on_wait, on_acquired=on_acquired
     ):
-        return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel)
+        return _run_turn(
+            key, team_slug, text, owner_id, images, cancel=cancel, sent_at=sent_at, hub=hub
+        )
 
 
 def _run_turn(
@@ -782,6 +851,8 @@ def _run_turn(
     images: list[str] | None,
     *,
     cancel,
+    sent_at: datetime | None = None,
+    hub: bool = False,
 ) -> str:
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
@@ -796,7 +867,9 @@ def _run_turn(
         if team_slug:
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
-    deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
+    deps = Deps(
+        owner_id=owner_id, team_slug=team_slug, conversation_key=key, sent_at=sent_at, hub=hub
+    )
     lead = _situation(deps) + "\n\n" + (text or "(image attached)")
     prompt: Any = lead
     if images:

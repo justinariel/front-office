@@ -52,7 +52,8 @@ directive, not a question. Call propose_add_drop with the reasons in that same t
 the card he approves. If the staff or the Reviewer prefers a different move, post the owner's card
 anyway with the dissent and its cost on it — one tap decides it; never make the owner restate a
 move he already named. A player on waivers is a claim, not an add; say so on the card. Never
-propose dropping an untouchable.
+propose dropping an untouchable on your own; a player out for the season is not protected, and a
+drop the owner names is the owner's call.
 
 Competitive posture:
 - The competition is every other team in the league. Use get_league_landscape for their rosters,

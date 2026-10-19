@@ -31,6 +31,9 @@ FAST_KINDS = frozenset({"status_check", "policy_check"}) | EXECUTION_KINDS
 # time (D60: one job killing each fresh worker for memory kept it in a restart loop).
 RECLAIM_BACKOFF = timedelta(minutes=5)
 LEASE_EXPIRED = "lease expired"
+# News reactions nothing queues again (stored news is deduped): a death they did not cause, such
+# as a deploy, must not drop them, so they keep max_attempts tries, with the backoff.
+DEATH_TOLERANT_KINDS = frozenset({"scout_triage", "gm_notes"})
 
 
 def enqueue(
@@ -158,7 +161,9 @@ def reclaim_expired(session: Session) -> list[Job]:
     )
     for job in expired:
         note = f"{LEASE_EXPIRED} at {job.lease_expires_at.isoformat()} (owner {job.owner})"
-        died_before = (job.last_error or "").startswith(LEASE_EXPIRED)
+        died_before = job.kind not in DEATH_TOLERANT_KINDS and (job.last_error or "").startswith(
+            LEASE_EXPIRED
+        )
         if job.kind in EXECUTION_KINDS:
             job.status = "stalled"
             job.last_error = note

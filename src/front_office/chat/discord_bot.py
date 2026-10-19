@@ -9,12 +9,13 @@ import math
 import weakref
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import discord
 from pydantic_ai import CancellationToken  # imported here: a first-message import blocks the loop
 from sqlalchemy import select
 
+from front_office import inflight
 from front_office.chat.conversation import ConversationBusy
 from front_office.chat.engage import Incoming, should_engage
 from front_office.chat.personas import STANDARD_CHANNELS, team_channel
@@ -60,6 +61,13 @@ MARKS_SINCE_KEY, OWNER_KEY, GUILD_KEY = (
 
 # Marks on the owner's message; watchdog/check.py reads them (keep the two in step).
 SEEN, ANSWERED, FAILED = "\N{EYES}", "\N{WHITE HEAVY CHECK MARK}", "\N{CROSS MARK}"
+
+# After a connect, owner messages from this far back with no answer are answered: sent while no
+# worker was connected, or taken by one that died mid-answer (D61). Discord replays neither.
+CATCH_UP_WINDOW = timedelta(minutes=15)
+CATCH_UP_LIMIT = 50  # messages read back per channel
+RESTARTED_NOTE = "I restarted before answering this; answering it now."
+CATCH_UP_RETRY = 90  # seconds: as long as a dead worker's heartbeat takes to go stale
 
 
 def bot_permissions() -> discord.Permissions:
@@ -138,6 +146,13 @@ class FrontOfficeBot(discord.Client):
         self._ready_count = 0
         self._background: set[asyncio.Future] = set()
         self._turn_slots = asyncio.Semaphore(CHAT_THREADS)
+        # Per chat, how many turns have begun: a message queued in it restarts its wait on each,
+        # so it waits for the turn ahead, not for a whole catch-up queue (D61).
+        self._turns_begun: dict[str, int] = {}
+        # Clear from a connect until its catch-up has its place in the lock of every chat with
+        # missed messages: a live message waits for that, then queues behind them (D61).
+        self._looked = asyncio.Event()
+        self._looked.set()
         # One turn at a time per conversation, decided here before a message takes a slot. (The
         # database lock in chat() still orders turns from the hub and from other processes.)
         self._conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -154,6 +169,11 @@ class FrontOfficeBot(discord.Client):
         self.add_dynamic_items(DecisionButton)
         if self.listen:
             self._spawn(self._gateway_beat())
+
+    async def on_connect(self) -> None:
+        """READY: live messages arrive from here on, before the guild wait and on_ready."""
+        if self.listen:
+            self._looked.clear()
 
     async def on_ready(self) -> None:
         self._ready_count += 1
@@ -172,8 +192,9 @@ class FrontOfficeBot(discord.Client):
         else:
             self._ops(
                 "Discord gateway re-identified: owner messages sent during the gap were not "
-                "delivered to the GM. Anything unanswered needs a re-ask."
+                "delivered; the GM is answering any from the last 15 minutes."
             )
+        self._spawn(self._catch_up())
 
     async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
         import sys
@@ -188,10 +209,15 @@ class FrontOfficeBot(discord.Client):
             return
         if message.author.bot or message.author.id != self.settings.discord_owner_id:
             return
+        log.info("owner message %s received in %s", message.id, where_of(message))
+        await self._answer(message)
+
+    async def _answer(
+        self, message: discord.Message, claimed: bool = False, locked: bool = False
+    ) -> None:
         where = getattr(message.channel, "name", "?")
-        log.info("owner message %s received in %s", message.id, where)
         try:
-            await self._handle_owner_message(message)
+            await self._handle_owner_message(message, claimed, locked)
         except asyncio.CancelledError:
             log.warning("owner message %s in %s: handling cancelled (shutdown?)", message.id, where)
             raise
@@ -205,8 +231,140 @@ class FrontOfficeBot(discord.Client):
             self._react(message, FAILED)
             self._ops(f"GM chat: {type(e).__name__} handling a message in #{where}: {e}"[:500])
 
-    async def _handle_owner_message(self, message: discord.Message) -> None:
+    async def _catch_up(self) -> None:
+        """Answer owner messages from the last few minutes that no worker answered (D61). Every
+        connect runs its own: a reconnect's gap is read even while an earlier one is still
+        answering, and the claims keep two from answering one message. Live messages wait
+        until every chat with missed messages has its place in the chat's lock, so they queue
+        behind those."""
         loop = asyncio.get_running_loop()
+        try:
+            try:
+                places = await self._catch_up_places()
+            except Exception as e:  # noqa: BLE001
+                log.warning("catch-up: could not read the GM channels: %s", e)
+                return
+            looked = [loop.create_future() for _ in places]
+            runs = asyncio.gather(
+                *(self._catch_up_place(c, f) for c, f in zip(places, looked, strict=True))
+            )
+            await asyncio.wait([runs, asyncio.gather(*looked)], return_when=asyncio.FIRST_COMPLETED)
+            self._looked.set()  # every chat with missed messages has its place in the lock now
+            await runs
+        finally:
+            self._looked.set()
+
+    async def _catch_up_place(self, channel_id: int, looked: asyncio.Future | None = None) -> None:
+        """One chat, on its own schedule: looked at again while another worker holds one of its
+        messages (a deploy or a restart may be about to cut that turn off) or its history could
+        not be read, until the window has passed. `looked` resolves once the first look has its
+        place in the chat's lock or found nothing to answer."""
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + CATCH_UP_WINDOW.total_seconds()
+        try:
+            while await self._catch_up_channel(
+                channel_id, datetime.now(UTC) - CATCH_UP_WINDOW, looked
+            ):
+                _resolve(looked)
+                if loop.time() >= give_up:
+                    return
+                await asyncio.sleep(CATCH_UP_RETRY)  # its holder's heartbeat goes stale by then
+        finally:
+            _resolve(looked)
+
+    async def _catch_up_places(self) -> list[int]:
+        """The GM channels and their recently active threads (card threads included): a
+        channel's history leaves out what was said in its threads."""
+        ids = await asyncio.get_running_loop().run_in_executor(OPS_POOL, _gm_channel_ids)
+        since = datetime.now(UTC) - CATCH_UP_WINDOW
+        places = list(ids)
+        for cid in ids:
+            for thread in getattr(self.get_channel(cid), "threads", []):
+                last = getattr(thread, "last_message_id", None)
+                if last and discord.utils.snowflake_time(last) >= since:
+                    places.append(thread.id)
+        return places
+
+    async def _catch_up_channel(
+        self, channel_id: int, since: datetime, looked: asyncio.Future | None = None
+    ) -> int:
+        """Answer one chat's missed messages, oldest first. Returns how many are still to look
+        at again: held by another worker, or unknown because the read failed."""
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            missed = [
+                m
+                async for m in channel.history(after=since, oldest_first=True, limit=CATCH_UP_LIMIT)
+                if self._unanswered(m)
+            ]
+        except (discord.Forbidden, discord.NotFound) as e:
+            log.warning("catch-up: cannot read channel %s: %s", channel_id, e)
+            return 0  # trying again cannot fix it
+        except Exception as e:  # noqa: BLE001
+            log.warning("catch-up: could not read channel %s: %s", channel_id, e)
+            return 1  # unknown: looked at again
+        if not missed:
+            return 0
+        loop = asyncio.get_running_loop()
+        held = 0
+        # The chat's lock is held across them all: a live message waits behind the missed ones
+        # instead of slipping in between two of them.
+        lock = self._conversation_lock(str(channel_id))
+        acquiring = asyncio.ensure_future(lock.acquire())
+        try:
+            # One step: the acquire holds the lock or has its place in the lock's queue (FIFO),
+            # so a live message may queue now, behind these, even while a turn holds the lock.
+            await asyncio.sleep(0)
+            _resolve(looked)
+            await acquiring
+        except BaseException:
+            if acquiring.done() and not acquiring.cancelled():
+                lock.release()
+            acquiring.cancel()
+            raise
+        try:
+            for message in missed:
+                if inflight.draining():
+                    return held  # restarting: left for the next worker's catch-up
+                with inflight.tracking("turns"):  # a restart decided now waits for this answer
+                    try:
+                        took = await loop.run_in_executor(
+                            CONTROL_POOL, self.take_over_fn, message.id
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("catch-up: could not claim message %s: %s", message.id, e)
+                        held += 1
+                        continue
+                    if not took:  # a live worker, or this one, is still answering it
+                        held += 1
+                        continue
+                    log.info(
+                        "catch-up: answering owner message %s in %s", message.id, where_of(message)
+                    )
+                    try:
+                        await message.reply(RESTARTED_NOTE, mention_author=False)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("catch-up: could not post the restart note: %s", e)
+                    await self._answer(message, claimed=True, locked=True)
+        finally:
+            lock.release()
+        return held
+
+    def _unanswered(self, message: discord.Message) -> bool:
+        if message.author.bot or message.author.id != self.settings.discord_owner_id:
+            return False
+        if not should_engage(self._incoming(message), self.settings.discord_owner_id):
+            return False  # commands included: a late !reset or !kill is not wanted
+        return not any(
+            getattr(r, "me", False) and str(r.emoji) in (ANSWERED, FAILED)
+            for r in getattr(message, "reactions", [])
+        )
+
+    async def _handle_owner_message(
+        self, message: discord.Message, claimed: bool = False, locked: bool = False
+    ) -> None:
+        """`claimed`: the catch-up took it over already. `locked`: the catch-up holds the chat's
+        lock across its missed messages."""
         is_command = message.content.startswith("!")
         incoming = self._incoming(message)
         if incoming.channel_name is None and not isinstance(message.channel, discord.DMChannel):
@@ -218,11 +376,32 @@ class FrontOfficeBot(discord.Client):
             log.info("not engaging: %s", incoming)
             return
         self._react(message, SEEN)  # proof of receipt, before any DB or thread work
-        claimed = await asyncio.wait_for(
+        if inflight.draining() and not is_command:
+            # Restarting to free memory: left unclaimed, the next worker's catch-up answers it.
+            log.info("message %s left for the next worker: restarting", message.id)
+            return
+        # Counted from its claim until its last mark lands: a restart waits for all of it (D61).
+        with inflight.tracking("turns"):
+            await self._respond(message, claimed, locked, is_command, incoming)
+
+    async def _respond(
+        self,
+        message: discord.Message,
+        claimed: bool,
+        locked: bool,
+        is_command: bool,
+        incoming: Incoming,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        claimed = claimed or await asyncio.wait_for(
             loop.run_in_executor(CONTROL_POOL, self.claim_fn, message.id), CLAIM_TIMEOUT
         )
         if not claimed:
             log.info("message %s already claimed by another instance", message.id)
+            if not is_command:
+                # Its holder may be an old worker a deploy is about to cut off (D61): this chat
+                # is looked at again until the message is answered or its holder is gone.
+                self._spawn(self._catch_up_place(message.channel.id))
             return
         log.info(
             "owner message in %s: %d chars",
@@ -259,21 +438,46 @@ class FrontOfficeBot(discord.Client):
             self._react(message, ANSWERED)
             return
         key = str(message.channel.id)
+        if locked:
+            await self._take_turn(message, key, team_slug, text, images, False)
+            return
+        if not self._looked.is_set():  # just connected: missed messages in this chat go first
+            try:
+                await asyncio.wait_for(self._looked.wait(), CLAIM_TIMEOUT)
+            except TimeoutError:
+                log.warning("message %s: catch-up still reading; answering it now", message.id)
         lock = self._conversation_lock(key)
         told = lock.locked()
         if told:
             # His earlier message in this chat is still being answered. This one waits here,
             # holding no slot and no thread, and its clock has not started.
             await self._say(message.channel, WAITING_NOTE)
-        try:
-            await asyncio.wait_for(lock.acquire(), QUEUE_WAIT)
-        except TimeoutError:
+        if not await self._wait_for_chat(lock, key):
             await self._gave_up_waiting(message)
             return
         try:
             await self._take_turn(message, key, team_slug, text, images, told)
         finally:
             lock.release()
+
+    async def _wait_for_chat(self, lock: asyncio.Lock, key: str) -> bool:
+        """Take the chat's lock, giving up only when no turn has begun in it for QUEUE_WAIT: the
+        wait is for the turn ahead, however many are queued (a catch-up's missed messages)."""
+        acquiring = asyncio.ensure_future(lock.acquire())  # keeps its place in the lock's queue
+        try:
+            while True:
+                begun = self._turns_begun.get(key, 0)
+                done, _ = await asyncio.wait({acquiring}, timeout=QUEUE_WAIT)
+                if done:
+                    return True
+                if self._turns_begun.get(key, 0) == begun:  # the turn ahead ran QUEUE_WAIT
+                    acquiring.cancel()
+                    return False
+        except BaseException:
+            if acquiring.done() and not acquiring.cancelled():
+                lock.release()
+            acquiring.cancel()
+            raise
 
     async def _take_turn(
         self,
@@ -287,6 +491,7 @@ class FrontOfficeBot(discord.Client):
         """One GM turn, in a chat whose earlier turns are done here. It holds a slot and a thread
         while it runs; the chat's lock stays held until the reply is out, so replies keep order."""
         loop = asyncio.get_running_loop()
+        self._turns_begun[key] = self._turns_begun.get(key, 0) + 1
         if self._turn_slots.locked():
             await self._say(
                 message.channel, "Queued behind answers already in progress; I'll get to this."
@@ -294,22 +499,23 @@ class FrontOfficeBot(discord.Client):
         await self._turn_slots.acquire()  # the deadline below starts when a thread is free
         cancel = CancellationToken()
         waiting, acquired = loop.create_future(), loop.create_future()
+        call = functools.partial(
+            self.chat_fn,
+            key,
+            team_slug,
+            text,
+            message.author.id,
+            images,
+            cancel=cancel,
+            on_wait=_signal(loop, waiting),
+            on_acquired=_signal(loop, acquired),
+            sent_at=getattr(message, "created_at", None),
+        )
+        inflight.begin("turns")  # a worker restarting itself waits for this turn (D61)
         try:
-            fut = loop.run_in_executor(
-                CHAT_POOL,
-                functools.partial(
-                    self.chat_fn,
-                    key,
-                    team_slug,
-                    text,
-                    message.author.id,
-                    images,
-                    cancel=cancel,
-                    on_wait=_signal(loop, waiting),
-                    on_acquired=_signal(loop, acquired),
-                ),
-            )
+            fut = loop.run_in_executor(CHAT_POOL, inflight.ending("turns", call))
         except BaseException:
+            inflight.end("turns")
             self._turn_slots.release()
             raise
         fut.add_done_callback(lambda _: self._turn_slots.release())
@@ -434,8 +640,11 @@ class FrontOfficeBot(discord.Client):
                 await message.add_reaction(emoji)
             except Exception as e:  # noqa: BLE001
                 log.warning("could not react %s on %s: %s", emoji, message.id, e)
+            finally:
+                inflight.end("turns")
 
-        self._spawn(go())
+        inflight.begin("turns")  # a restart waits for the mark too: without it, the next
+        self._spawn(go())  # worker's catch-up answers the message again
 
     def _ops(self, text: str) -> None:
         """Post to #ops off the event loop (post_ops is sync REST with retries)."""
@@ -505,6 +714,12 @@ class FrontOfficeBot(discord.Client):
         return claim_message(message_id)
 
     @staticmethod
+    def take_over_fn(message_id: int) -> bool:
+        from front_office.chat.claims import take_over_message
+
+        return take_over_message(message_id)
+
+    @staticmethod
     def chat_fn(
         key: str,
         team_slug: str | None,
@@ -515,6 +730,7 @@ class FrontOfficeBot(discord.Client):
         cancel=None,
         on_wait=None,
         on_acquired=None,
+        sent_at=None,
     ) -> str:
         from front_office.agents.gm_chat import chat
 
@@ -527,6 +743,7 @@ class FrontOfficeBot(discord.Client):
             cancel=cancel,
             on_wait=on_wait,
             on_acquired=on_acquired,
+            sent_at=sent_at,
         )
 
 
@@ -568,6 +785,11 @@ def _signal(loop: asyncio.AbstractEventLoop, fut: asyncio.Future):
     return lambda: loop.call_soon_threadsafe(resolve)
 
 
+def _resolve(fut: asyncio.Future | None) -> None:
+    if fut is not None and not fut.done():
+        fut.set_result(None)
+
+
 def _log_late_turn(fut) -> None:
     try:
         fut.result()
@@ -579,6 +801,20 @@ def _log_late_turn(fut) -> None:
 def _record_gateway_ok() -> None:
     with session_scope() as session:
         set_setting(session, GATEWAY_OK_KEY, datetime.now(UTC).isoformat())
+
+
+def _gm_channel_ids() -> list[int]:
+    """#front-office and the team channels: where the GM answers the owner."""
+    from front_office.db.models import Setting
+
+    with session_scope() as session:
+        rows = session.execute(
+            select(Setting).where(
+                (Setting.key == "discord:channel:front-office")
+                | Setting.key.like("discord:channel:team-%")
+            )
+        ).scalars()
+        return [int(r.value["v"]) for r in rows]
 
 
 def _record_marking(owner_id: int, guild_id: int | None = None) -> None:
