@@ -356,9 +356,9 @@ def test_a_late_answer_says_how_late_it_is():
     sent = datetime.now(UTC) - timedelta(minutes=10)
     deps = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=sent)
     header = gm_chat._situation(deps)
-    assert "answered late after a restart" in header and "10 min ago" in header
+    assert "10 min ago; this turn began late" in header
     fresh = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=None)
-    assert "answered late" not in gm_chat._situation(fresh)
+    assert "began late" not in gm_chat._situation(fresh)
 
 
 def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engine, monkeypatch):
@@ -399,22 +399,38 @@ def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engi
             sources=[],
             expires_at=datetime.now(UTC) + timedelta(hours=1),
             terms_hash="h",
+            discord_message_id=_snowflake(datetime.now(UTC) - timedelta(minutes=2)),
         )
         s.add(card)
         s.flush()
         card_id = card.id
-    ctx = SimpleNamespace(
-        deps=gm_chat.Deps(
+
+    def ctx(sent_ago: timedelta, posted=()):
+        deps = gm_chat.Deps(
             owner_id=1,
             team_slug="late",
             conversation_key="1",
-            sent_at=datetime.now(UTC) - timedelta(minutes=10),
+            sent_at=datetime.now(UTC) - sent_ago,
         )
-    )
-    out = decide_card(ctx, card_id, "approve")
-    assert "posted after the owner's message" in out
+        deps.posted.update(posted)
+        return SimpleNamespace(deps=deps)
+
+    out = decide_card(ctx(timedelta(minutes=10)), card_id, "approve")
+    assert "not posted before the owner's message" in out
     with session_scope() as s:
         assert s.get(Proposal, card_id).status == "open"
+        s.get(Proposal, card_id).discord_message_id = None  # in the database, never in Discord
+    out = decide_card(ctx(timedelta(seconds=1)), card_id, "approve")
+    assert "not posted before" in out, "a card he could not see"
+    out = decide_card(ctx(timedelta(seconds=1), posted={card_id}), card_id, "reject")
+    assert "not posted before" not in out, "'drop X and reject it': a card this turn posted"
+    with session_scope() as s:
         s.execute(delete(Proposal))
         s.execute(delete(Team).where(Team.slug == "late"))
         s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))
+
+
+def _snowflake(when):
+    from front_office.agents.gm_chat import DISCORD_EPOCH_MS
+
+    return (int(when.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22

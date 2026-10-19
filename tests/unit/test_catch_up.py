@@ -107,9 +107,11 @@ class History:
 
 def _message(channel, mid, content, ago, reactions=()):
     marks: list[str] = []
+    reactions = [SimpleNamespace(emoji=e, me=True) for e in reactions]
 
-    async def add_reaction(emoji):
+    async def add_reaction(emoji):  # as on Discord, the bot's own mark shows on the message
         marks.append(emoji)
+        reactions.append(SimpleNamespace(emoji=emoji, me=True))
 
     async def reply(content, mention_author=False):
         channel.sent.append(content)
@@ -123,7 +125,7 @@ def _message(channel, mid, content, ago, reactions=()):
         mentions=[],
         reference=None,
         attachments=[],
-        reactions=[SimpleNamespace(emoji=e, me=True) for e in reactions],
+        reactions=reactions,
         add_reaction=add_reaction,
         reply=reply,
         marks=marks,
@@ -140,8 +142,11 @@ def bot(monkeypatch):
     monkeypatch.setattr(b, "_ops", lambda text: b.ops_posts.append(text))
     monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555])
     b.took, b.chats = [], []
+    # As the claims table does: a message this worker took already is not taken again.
     monkeypatch.setattr(
-        FrontOfficeBot, "take_over_fn", staticmethod(lambda mid: b.took.append(mid) or True)
+        FrontOfficeBot,
+        "take_over_fn",
+        staticmethod(lambda mid: mid not in b.took and (b.took.append(mid) or True)),
     )
     monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: True))
     monkeypatch.setattr(
@@ -309,3 +314,119 @@ def test_a_turn_ends_its_count_in_its_own_thread_even_with_no_loop_left():
     gate.set()
     thread.join()
     assert inflight.COUNTS["turns"] == before
+
+
+async def test_a_reconnect_during_a_catch_up_reads_its_own_gap(bot, monkeypatch):
+    """The first catch-up is busy in one chat; the gateway re-identifies and the owner writes in
+    another chat in the gap. That message must still be answered."""
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr(
+        FrontOfficeBot,
+        "chat_fn",
+        staticmethod(
+            lambda key, slug, text, *a, **k: (
+                (text != "drop X" or release.wait(5)) and bot.chats.append(text) or f"On it: {text}"
+            )
+        ),
+    )
+    a, b = History([]), History([])
+    b.id = 556
+    a.messages = [_message(a, 51, "drop X", timedelta(minutes=3))]
+    monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555, 556])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: {555: a, 556: b}[cid])
+    first = asyncio.create_task(bot._catch_up())
+    await asyncio.sleep(0.1)  # busy answering "drop X"
+    b.messages = [_message(b, 52, "start Bijan", timedelta(seconds=1))]  # sent in the gap
+    second = asyncio.create_task(bot._catch_up())  # the re-identify's own catch-up
+    await asyncio.sleep(0.1)
+    release.set()
+    await asyncio.gather(first, second)
+    await _settle()
+    assert sorted(bot.chats) == ["drop X", "start Bijan"]
+
+
+async def test_a_live_message_behind_two_missed_ones_does_not_give_up(bot, monkeypatch):
+    """Its wait is for the turn ahead, not for the whole catch-up."""
+    monkeypatch.setattr(discord_bot, "QUEUE_WAIT", 0.3)
+
+    def slow_chat(key, slug, text, *a, **k):
+        import time
+
+        time.sleep(0.2)
+        bot.chats.append(text)
+        return f"On it: {text}"
+
+    monkeypatch.setattr(FrontOfficeBot, "chat_fn", staticmethod(slow_chat))
+    ch = History([])
+    ch.messages = [
+        _message(ch, 61, "drop X", timedelta(minutes=3)),
+        _message(ch, 62, "add Y", timedelta(minutes=2)),
+    ]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    catching = asyncio.create_task(bot._catch_up())
+    await asyncio.sleep(0.05)
+    live = _message(ch, 63, "never mind", timedelta(seconds=0))
+    await bot.on_message(live)
+    await catching
+    await _settle()
+    assert bot.chats == ["drop X", "add Y", "never mind"]
+    assert discord_bot.GAVE_UP_WAITING not in ch.sent
+
+
+async def test_a_held_message_is_looked_at_again_while_another_chat_is_slow(bot, monkeypatch):
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr(
+        FrontOfficeBot,
+        "chat_fn",
+        staticmethod(
+            lambda key, slug, text, *a, **k: (
+                (text != "slow" or release.wait(5)) and bot.chats.append(text) or "ok"
+            )
+        ),
+    )
+    slow, held = History([]), History([])
+    held.id = 556
+    slow.messages = [_message(slow, 71, "slow", timedelta(minutes=2))]
+    held.messages = [_message(held, 72, "drop", timedelta(minutes=2))]
+    looks = []
+
+    def take_over(mid):
+        if mid == 72:
+            looks.append(mid)
+            return len(looks) > 1  # its holder is gone by the second look
+        return True
+
+    monkeypatch.setattr(FrontOfficeBot, "take_over_fn", staticmethod(take_over))
+    monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555, 556])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: {555: slow, 556: held}[cid])
+    catching = asyncio.create_task(bot._catch_up())
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if "drop" in bot.chats:
+            break
+    assert "drop" in bot.chats, "answered while the other chat is still busy"
+    release.set()
+    await catching
+
+
+async def test_a_failed_read_is_looked_at_again(bot, monkeypatch):
+    ch = History([])
+    ch.messages = [_message(ch, 81, "drop", timedelta(minutes=2))]
+    reads = []
+    real_history = ch.history
+
+    def flaky_history(**kw):
+        reads.append(1)
+        if len(reads) == 1:
+            raise RuntimeError("discord 503")
+        return real_history(**kw)
+
+    ch.history = flaky_history
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    await bot._catch_up()
+    await _settle()
+    assert len(reads) >= 2 and bot.chats == ["drop"]

@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -50,6 +50,14 @@ log = logging.getLogger(__name__)
 
 MAX_HISTORY = 40
 LATE_AFTER_SECONDS = 60
+DISCORD_EPOCH_MS = 1420070400000
+
+
+def discord_time(snowflake: int | None) -> datetime | None:
+    """When a Discord message was posted, from its id: Discord's clock, as the owner's is."""
+    if not snowflake:
+        return None
+    return datetime.fromtimestamp(((int(snowflake) >> 22) + DISCORD_EPOCH_MS) / 1000, UTC)
 
 
 @dataclass
@@ -57,9 +65,11 @@ class Deps:
     owner_id: int
     team_slug: str | None
     conversation_key: str
-    # When the owner sent the message: one answered late, after a restart, may predate cards
-    # he has not seen (D61).
+    # When the owner sent the message: one answered late (after a restart, or queued) may
+    # predate cards he has not seen (D61).
     sent_at: datetime | None = None
+    # Cards this turn posted itself, on his words: "drop X and approve it" may decide them.
+    posted: set[int] = field(default_factory=set)
 
 
 def _trim_history(messages: list, limit: int = MAX_HISTORY) -> list:
@@ -164,8 +174,8 @@ def _situation(deps: Deps) -> str:
         sent = deps.sent_at.astimezone()
         minutes = int((datetime.now(UTC) - deps.sent_at).total_seconds() // 60)
         head += (
-            f"\nOwner's message sent: {sent:%I:%M %p} ({minutes} min ago, answered late after a "
-            "restart). Cards posted since then are ones he has not seen."
+            f"\nOwner's message sent: {sent:%I:%M %p} ({minutes} min ago; this turn began late). "
+            "Cards posted since then are ones he has not seen."
         )
     context = _channel_context(deps)
     body = f"{head}\n\n{context}" if context else head
@@ -602,13 +612,16 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             p = s.get(Proposal, proposal_id)
             if not p:
                 return "no such card"
-            if ctx.deps.sent_at and p.created_at > ctx.deps.sent_at:
-                # His words were about what he saw then (D61: a late answer after a restart).
-                return (
-                    f"card #{p.id} was posted after the owner's message "
-                    f"({ctx.deps.sent_at.astimezone():%I:%M %p}); he has not seen it. Show it to "
-                    "him and ask; do not decide it on those words."
-                )
+            if ctx.deps.sent_at and p.id not in ctx.deps.posted:
+                # His words were about what he could see then (D61): a card is seen once it is
+                # in Discord, by Discord's own clock, the one his message's time is on.
+                seen = discord_time(p.discord_message_id)
+                if seen is None or seen > ctx.deps.sent_at:
+                    return (
+                        f"card #{p.id} was not posted before the owner's message "
+                        f"({ctx.deps.sent_at.astimezone():%I:%M %p}); he has not seen it. Show "
+                        "it to him and ask; do not decide it on those words."
+                    )
             out = decide(
                 s,
                 proposal_id=proposal_id,
@@ -639,6 +652,8 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             slug = t.slug
         out = in_fresh_thread(run, slug, scheduled=False, post=True)
         out.pop("detail", None)
+        if out.get("proposal_id"):
+            ctx.deps.posted.add(out["proposal_id"])
         return out
 
     @agent.tool
@@ -700,6 +715,8 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             owner_named=True,
         )
         out.pop("card", None)
+        if out.get("proposal_id"):
+            ctx.deps.posted.add(out["proposal_id"])
         return out
 
     @agent.tool

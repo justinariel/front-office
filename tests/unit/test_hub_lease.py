@@ -63,6 +63,7 @@ class SlowGM:
         on_wait=None,
         on_acquired=None,
         wait_seconds=None,
+        sent_at=None,
     ):
         if on_acquired:  # as chat() does once the conversation is this turn's
             on_acquired()
