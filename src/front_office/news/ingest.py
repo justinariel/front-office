@@ -137,10 +137,18 @@ META_KEYS = (
 
 
 def refresh_sleeper_dump(session: Session, http: httpx.Client) -> int:
-    """Daily: identity map, depth chart, and injury fields into `players`."""
+    """Daily: identity map, depth chart, and injury fields into `players`. Its 15 MB download is
+    the biggest single read the worker makes, so an attempt is recorded before it starts: a
+    worker that dies in the middle does not try again on every restart (D60)."""
+    now = datetime.now(UTC)
     last = get_setting(session, "sleeper_dump_at")
-    if last and datetime.fromisoformat(last) > datetime.now(UTC) - timedelta(hours=20):
+    if last and datetime.fromisoformat(last) > now - timedelta(hours=20):
         return 0
+    tried = get_setting(session, "sleeper_dump_tried_at")
+    if tried and datetime.fromisoformat(tried) > now - timedelta(hours=2):
+        return 0
+    with session_scope() as attempt:  # its own transaction, committed before the download
+        set_setting(attempt, "sleeper_dump_tried_at", now.isoformat())
     data = sleeper_players(http)
     log.info("sleeper dump: %d entries", len(data))
     n = 0
@@ -288,11 +296,12 @@ def ingest_all(kickoff_window: bool = False) -> dict[str, Any]:
     settings = get_settings()
     http = httpx.Client(timeout=20)
     stats: dict[str, Any] = {"new": 0, "in_scope": 0}
-    with session_scope() as session:
-        try:
+    try:  # its own transaction, so its thousands of rows are released before the news pass
+        with session_scope() as session:
             stats["sleeper_dump"] = refresh_sleeper_dump(session, http)
-        except Exception as e:  # noqa: BLE001
-            log.warning("sleeper dump failed: %s", e)
+    except Exception as e:  # noqa: BLE001
+        log.warning("sleeper dump failed: %s", e)
+    with session_scope() as session:
         try:
             stats["trending_new"] = trending_candidates(session, http)
         except Exception as e:  # noqa: BLE001

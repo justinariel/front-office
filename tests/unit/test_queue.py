@@ -53,6 +53,26 @@ def test_reclaim_expired_requeues_research_and_stalls_execution(db):
     assert db.get(Job, [j for j in reclaimed if j.kind == "league_sync"][0].id).owner_token is None
 
 
+def test_a_job_whose_worker_died_waits_and_is_not_tried_a_third_time(db):
+    """D60: one job killing each fresh worker for memory kept it in a restart loop."""
+    queue.enqueue(db, "lineup_proposal", {}, idempotency_key="oom")
+    job = queue.claim(db, "w1", 60)
+    job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    db.flush()
+    queue.reclaim_expired(db)
+    job = db.get(Job, job.id)
+    assert job.status == "queued" and job.run_at > datetime.now(UTC) + timedelta(minutes=4)
+    assert queue.claim(db, "w2", 60) is None, "not straight back into the new worker"
+    job.run_at = datetime.now(UTC) - timedelta(seconds=1)
+    db.flush()
+    job = queue.claim(db, "w2", 60)
+    job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    db.flush()
+    queue.reclaim_expired(db)
+    job = db.get(Job, job.id)
+    assert job.status == "failed" and "died twice" in job.last_error
+
+
 def test_occurrence_key_is_minute_granular():
     t = datetime(2026, 9, 13, 14, 30, 45, tzinfo=UTC)
     assert queue.occurrence_key("league_sync", "x", t) == "league_sync:x:20260913T1430"

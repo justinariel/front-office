@@ -26,6 +26,12 @@ EXECUTION_KINDS = frozenset({"execute", "reconcile"})
 # approved swap has the kickoff lock. None of them calls a model.
 FAST_KINDS = frozenset({"status_check", "policy_check"}) | EXECUTION_KINDS
 
+# A job whose lease ran out mostly means its worker died running it, perhaps of it: the retry
+# waits for the new worker to settle, and a job that outlives two workers is not tried a third
+# time (D60: one job killing each fresh worker for memory kept it in a restart loop).
+RECLAIM_BACKOFF = timedelta(minutes=5)
+LEASE_EXPIRED = "lease expired"
+
 
 def enqueue(
     session: Session,
@@ -151,20 +157,24 @@ def reclaim_expired(session: Session) -> list[Job]:
         ).scalars()
     )
     for job in expired:
-        note = f"lease expired at {job.lease_expires_at.isoformat()} (owner {job.owner})"
+        note = f"{LEASE_EXPIRED} at {job.lease_expires_at.isoformat()} (owner {job.owner})"
+        died_before = (job.last_error or "").startswith(LEASE_EXPIRED)
         if job.kind in EXECUTION_KINDS:
             job.status = "stalled"
             job.last_error = note
-        elif job.attempts < job.max_attempts:
+        elif job.attempts < job.max_attempts and not died_before:
             job.status = "queued"
             job.owner = None
             job.owner_token = None
             job.lease_expires_at = None
+            job.run_at = now + RECLAIM_BACKOFF
             job.last_error = note
         else:
             job.status = "failed"
             job.finished_at = now
-            job.last_error = note + "; attempts exhausted"
+            job.last_error = note + (
+                "; its worker died twice running it" if died_before else "; attempts exhausted"
+            )
         log.warning("reclaimed job %s kind=%s -> %s", job.id, job.kind, job.status)
     session.flush()
     return expired
