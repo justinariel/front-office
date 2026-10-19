@@ -345,3 +345,76 @@ def test_situation_carries_channel_context_and_round_trips(clean_db):
     assert "Now:" in s and "Claim X" in s
     stored = _strip_situation([ModelRequest(parts=[UserPromptPart(s + "\n\nyo")])])
     assert stored[0].parts[0].content == "yo"
+
+
+def test_a_late_answer_says_how_late_it_is():
+    """D61: a message answered after a restart is marked as such for the GM."""
+    from datetime import UTC, datetime, timedelta
+
+    from front_office.agents import gm_chat
+
+    sent = datetime.now(UTC) - timedelta(minutes=10)
+    deps = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=sent)
+    header = gm_chat._situation(deps)
+    assert "answered late after a restart" in header and "10 min ago" in header
+    fresh = gm_chat.Deps(owner_id=1, team_slug=None, conversation_key="1", sent_at=None)
+    assert "answered late" not in gm_chat._situation(fresh)
+
+
+def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engine, monkeypatch):
+    """D61: 'yes do it', answered after a restart, must not approve a card he never saw."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy import delete
+
+    from front_office.agents import gm_chat
+    from front_office.db.models import EspnAccount, Proposal, Team
+    from front_office.db.session import session_scope
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    agent, _, _ = gm_chat.build_gm_agent()
+    decide_card = agent._function_toolset.tools["decide_card"].function
+    with session_scope() as s:
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "late"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))
+        acct = EspnAccount(name="late", secret_ref="espn:late")
+        s.add(acct)
+        s.flush()
+        team = Team(slug="late", league_id=1, espn_team_id=1, team_name="L", account_id=acct.id)
+        s.add(team)
+        s.flush()
+        card = Proposal(
+            proposal_key="late-1",
+            team_id=team.id,
+            kind="lineup",
+            scoring_period=7,
+            version=1,
+            status="open",
+            items=[],
+            reasoning="r",
+            expected_gain=1.0,
+            sources=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            terms_hash="h",
+        )
+        s.add(card)
+        s.flush()
+        card_id = card.id
+    ctx = SimpleNamespace(
+        deps=gm_chat.Deps(
+            owner_id=1,
+            team_slug="late",
+            conversation_key="1",
+            sent_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+    )
+    out = decide_card(ctx, card_id, "approve")
+    assert "posted after the owner's message" in out
+    with session_scope() as s:
+        assert s.get(Proposal, card_id).status == "open"
+        s.execute(delete(Proposal))
+        s.execute(delete(Team).where(Team.slug == "late"))
+        s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))

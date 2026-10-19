@@ -58,6 +58,17 @@ def test_a_message_held_by_a_worker_that_stopped_beating_is_taken_over(me):
     assert claims.take_over_message(4)
 
 
+def test_a_message_held_by_an_earlier_boot_with_the_same_pid_is_taken_over(me, monkeypatch):
+    """A container restarted in place can reuse the pid; the boot suffix tells them apart."""
+    monkeypatch.setattr(
+        claims, "get_settings", lambda: SimpleNamespace(worker_id="host-a-7.a1b2c3")
+    )
+    _claimed_by("host-a-7.ffee00", 7, beat_ago=timedelta(seconds=5))
+    assert claims.take_over_message(7)
+    _claimed_by("host-a-7", 8, beat_ago=timedelta(seconds=5))  # written before the suffix
+    assert claims.take_over_message(8)
+
+
 def test_a_message_this_worker_holds_is_not_taken_again(me):
     _claimed_by("host-a-200", 5)
     assert not claims.take_over_message(5)
@@ -124,6 +135,7 @@ def bot(monkeypatch):
     settings = Settings(_env_file=None, discord_owner_id=OWNER, discord_bot_token="x")
     b = FrontOfficeBot(settings)
     monkeypatch.setattr(type(b), "user", property(lambda self: SimpleNamespace(id=42)))
+    monkeypatch.setattr(discord_bot, "CATCH_UP_RETRY", 0)
     b.ops_posts = []
     monkeypatch.setattr(b, "_ops", lambda text: b.ops_posts.append(text))
     monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555])
@@ -173,12 +185,102 @@ async def test_unanswered_messages_are_answered_oldest_first_with_a_note(bot, mo
 
 async def test_a_message_a_live_worker_holds_is_not_answered_twice(bot, monkeypatch):
     ch = History([])
-    ch.messages = [_message(ch, 7, "drop", timedelta(minutes=2))]
+    msg = _message(ch, 7, "drop", timedelta(minutes=2))
+    ch.messages = [msg]
     monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
-    monkeypatch.setattr(FrontOfficeBot, "take_over_fn", staticmethod(lambda mid: False))
+
+    def live_worker_answers(mid):  # it holds the message, then answers it before the next look
+        msg.reactions.append(SimpleNamespace(emoji=ANSWERED, me=True))
+        return False
+
+    monkeypatch.setattr(FrontOfficeBot, "take_over_fn", staticmethod(live_worker_answers))
     await bot._catch_up()
     await _settle()
     assert bot.chats == [] and ch.sent == []
+
+
+async def test_a_message_whose_holder_dies_after_the_connect_is_answered(bot, monkeypatch):
+    """A deploy: the old worker still beats when the new one connects, then dies mid-turn."""
+    ch = History([])
+    ch.messages = [_message(ch, 9, "drop Achane", timedelta(minutes=1))]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    looks = []
+    monkeypatch.setattr(
+        FrontOfficeBot,
+        "take_over_fn",
+        staticmethod(lambda mid: looks.append(mid) or len(looks) > 1),
+    )
+    await bot._catch_up()
+    await _settle()
+    assert looks == [9, 9] and bot.chats == ["drop Achane"]
+
+
+async def test_missed_messages_in_card_threads_are_answered_too(bot, monkeypatch):
+    import discord
+
+    ch = History([])
+    thread = History([])
+    thread.id = 777
+    thread.messages = [_message(thread, 11, "drop him instead", timedelta(minutes=2))]
+    thread.last_message_id = discord.utils.time_snowflake(datetime.now(UTC))
+    ch.threads = [thread]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: {555: ch, 777: thread}[cid])
+    await bot._catch_up()
+    await _settle()
+    assert bot.took == [11] and bot.chats == ["drop him instead"]
+
+
+async def test_a_live_message_waits_behind_the_missed_ones(bot, monkeypatch):
+    """Missed 'drop X' and 'add Y', then a live 'never mind': answered in that order."""
+    ch = History([])
+    ch.messages = [
+        _message(ch, 21, "drop X", timedelta(minutes=3)),
+        _message(ch, 22, "add Y", timedelta(minutes=2)),
+    ]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    live = _message(ch, 23, "never mind", timedelta(seconds=0))
+    catching = asyncio.create_task(bot._catch_up())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    await bot.on_message(live)
+    await catching
+    await _settle()
+    assert bot.chats == ["drop X", "add Y", "never mind"]
+
+
+async def test_a_draining_worker_does_not_take_over_missed_messages(bot, monkeypatch):
+    ch = History([])
+    ch.messages = [_message(ch, 31, "drop", timedelta(minutes=2))]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    inflight.DRAINING["on"] = True
+    try:
+        await bot._catch_up()
+        await _settle()
+    finally:
+        inflight.DRAINING["on"] = False
+    assert bot.took == [] and ch.sent == []
+
+
+async def test_a_claimed_message_waiting_for_the_chat_counts_as_in_flight(bot, monkeypatch):
+    """A restart must not cut off a message queued behind an earlier one in the same chat."""
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr(
+        FrontOfficeBot,
+        "chat_fn",
+        staticmethod(lambda key, slug, text, *a, **k: release.wait(5) and f"On it: {text}"),
+    )
+    ch = History([])
+    first = asyncio.create_task(bot.on_message(_message(ch, 41, "one", timedelta(0))))
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(bot.on_message(_message(ch, 42, "two", timedelta(0))))
+    await asyncio.sleep(0.05)
+    assert inflight.COUNTS["turns"] >= 2, "the queued one is counted, not only the running one"
+    release.set()
+    await asyncio.gather(first, second)
+    await _settle()
+    assert inflight.COUNTS["turns"] == 0, "and the count ends once both are marked"
 
 
 async def test_a_worker_restarting_itself_leaves_new_messages_to_the_next(bot, monkeypatch):

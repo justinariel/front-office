@@ -29,7 +29,7 @@ DEAD_AFTER_SECONDS = 90
 def take_over_message(message_id: int) -> bool:
     """Claim a message a dead worker claimed and never answered (D61). The claim moves to this
     worker only if the one holding it is gone: an earlier process in this same container (one
-    worker per container, so a different pid there is a dead one), or a worker whose heartbeat
+    worker per container, so another process there is a dead one), or a worker whose heartbeat
     stopped. A live worker still answering it, as in a deploy's overlap, keeps it."""
     me = get_settings().worker_id
     host = me.rsplit("-", 1)[0]
@@ -48,7 +48,7 @@ def take_over_message(message_id: int) -> bool:
             {
                 "id": message_id,
                 "me": me,
-                "same_host": f"^{re.escape(host)}-[0-9]+$",
+                "same_host": f"^{re.escape(host)}-[0-9]+(\\.[0-9a-f]+)?$",
                 "dead": DEAD_AFTER_SECONDS,
             },
         ).first()

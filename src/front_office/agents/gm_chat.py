@@ -49,6 +49,7 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 MAX_HISTORY = 40
+LATE_AFTER_SECONDS = 60
 
 
 @dataclass
@@ -56,6 +57,9 @@ class Deps:
     owner_id: int
     team_slug: str | None
     conversation_key: str
+    # When the owner sent the message: one answered late, after a restart, may predate cards
+    # he has not seen (D61).
+    sent_at: datetime | None = None
 
 
 def _trim_history(messages: list, limit: int = MAX_HISTORY) -> list:
@@ -156,6 +160,13 @@ def _situation(deps: Deps) -> str:
     now = datetime.now(UTC).astimezone()
     team = deps.team_slug or "unspecified (ask, or use get_teams)"
     head = f"Now: {now:%a %b %d %I:%M %p %Z}. Team in this channel: {team}."
+    if deps.sent_at and (datetime.now(UTC) - deps.sent_at).total_seconds() > LATE_AFTER_SECONDS:
+        sent = deps.sent_at.astimezone()
+        minutes = int((datetime.now(UTC) - deps.sent_at).total_seconds() // 60)
+        head += (
+            f"\nOwner's message sent: {sent:%I:%M %p} ({minutes} min ago, answered late after a "
+            "restart). Cards posted since then are ones he has not seen."
+        )
     context = _channel_context(deps)
     body = f"{head}\n\n{context}" if context else head
     return f"<situation>\n{body}\n</situation>"
@@ -591,6 +602,13 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             p = s.get(Proposal, proposal_id)
             if not p:
                 return "no such card"
+            if ctx.deps.sent_at and p.created_at > ctx.deps.sent_at:
+                # His words were about what he saw then (D61: a late answer after a restart).
+                return (
+                    f"card #{p.id} was posted after the owner's message "
+                    f"({ctx.deps.sent_at.astimezone():%I:%M %p}); he has not seen it. Show it to "
+                    "him and ask; do not decide it on those words."
+                )
             out = decide(
                 s,
                 proposal_id=proposal_id,
@@ -772,6 +790,7 @@ def chat(
     on_wait=None,
     on_acquired=None,
     wait_seconds: float = LOCK_WAIT_SECONDS,
+    sent_at: datetime | None = None,
 ) -> str:
     """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline.
 
@@ -784,7 +803,7 @@ def chat(
     with conversation_turn(
         key, cancel=cancel, wait_seconds=wait_seconds, on_wait=on_wait, on_acquired=on_acquired
     ):
-        return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel)
+        return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel, sent_at=sent_at)
 
 
 def _run_turn(
@@ -795,6 +814,7 @@ def _run_turn(
     images: list[str] | None,
     *,
     cancel,
+    sent_at: datetime | None = None,
 ) -> str:
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
@@ -809,7 +829,7 @@ def _run_turn(
         if team_slug:
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
-    deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key)
+    deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key, sent_at=sent_at)
     lead = _situation(deps) + "\n\n" + (text or "(image attached)")
     prompt: Any = lead
     if images:

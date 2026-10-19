@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 from functools import lru_cache
 
@@ -40,7 +41,9 @@ class Settings(BaseSettings):
     season: int = 2026
     espn_reads_base: str = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl"
     teams_config: str = "config/teams.yaml"
-    worker_id: str = f"{socket.gethostname()}-{os.getpid()}"
+    # host-pid.boot: a container restarted in place can reuse its pid, and a dead process's
+    # claims must not read as this one's (D61).
+    worker_id: str = f"{socket.gethostname()}-{os.getpid()}.{secrets.token_hex(3)}"
     job_lease_seconds: int = 120
     heartbeat_seconds: int = 30
 
