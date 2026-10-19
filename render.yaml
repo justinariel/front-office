@@ -6,7 +6,9 @@ services:
     region: ohio
     plan: starter
     buildCommand: pip install uv && uv sync --frozen --no-dev
-    startCommand: uv run fo db upgrade && uv run fo worker
+    # The worker runs straight from the venv the build made, with no `uv run` parent resident
+    # beside it (about 37 MB of the 512) and no dev-group sync on every start (D60).
+    startCommand: if [ -x .venv/bin/fo ]; then .venv/bin/fo db upgrade && exec .venv/bin/fo worker; else uv run --frozen --no-dev fo db upgrade && exec uv run --frozen --no-dev fo worker; fi
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
