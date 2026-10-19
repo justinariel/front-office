@@ -433,9 +433,9 @@ def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engi
         s.execute(delete(EspnAccount).where(EspnAccount.name == "late"))
 
 
-def test_a_card_whose_post_failed_can_be_decided_after_it_was_filed(engine, monkeypatch):
-    """D61: an open card whose Discord post failed is seen in the hub from its filing; a later
-    message may decide it (the refusal's 'show it and ask' must be able to succeed)."""
+def test_a_card_whose_post_failed_can_be_decided_in_the_hub_after_it_was_filed(engine, monkeypatch):
+    """D61: an open card whose Discord post failed is seen in the hub from its filing, so a hub
+    message after that may decide it; a Discord message may not."""
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
 
@@ -485,6 +485,10 @@ def test_a_card_whose_post_failed_can_be_decided_after_it_was_filed(engine, monk
         conversation_key="1",
         sent_at=filed + timedelta(seconds=5),
     )
+    # In Discord a card no message shows is not seen: words there may be about an older version.
+    out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
+    assert "not posted before" in out
+    deps.hub = True  # the hub lists it from the database
     out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
     assert "not posted before" not in out, out
     with session_scope() as s:

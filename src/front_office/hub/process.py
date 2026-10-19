@@ -278,6 +278,7 @@ def run_chat(request: Request) -> Result:
             on_acquired=turn_began,
             wait_seconds=CHAT_WAIT_SECONDS,
             sent_at=request.created_at,  # a late answer cannot decide a newer card (D61)
+            hub=True,
         )
     except Exception as e:  # noqa: BLE001
         log.error("hub chat %s failed: %s at %s", request.id, type(e).__name__, _where(e))

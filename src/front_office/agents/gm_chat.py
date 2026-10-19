@@ -70,6 +70,8 @@ class Deps:
     sent_at: datetime | None = None
     # Cards this turn posted itself, on the owner's words: "drop X and approve it" may decide them.
     posted: set[int] = field(default_factory=set)
+    # A hub chat: the hub shows cards from the database, posted to Discord or not (D61).
+    hub: bool = False
 
 
 def _trim_history(messages: list, limit: int = MAX_HISTORY) -> list:
@@ -614,10 +616,13 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
                 return "no such card"
             if ctx.deps.sent_at and p.id not in ctx.deps.posted:
                 # The owner's words were about what could be seen then (D61): a card is seen once
-                # it is in Discord, by Discord's own clock, the one the message's time is on. One
-                # whose post failed is seen from its filing, in the hub or in the GM's reply.
-                seen = discord_time(p.discord_message_id) or p.created_at
-                if seen > ctx.deps.sent_at:
+                # it is in Discord, by Discord's own clock, the one the message's time is on. In
+                # the hub, which lists cards from the database, one whose post failed is seen
+                # from its filing.
+                seen = discord_time(p.discord_message_id)
+                if seen is None and ctx.deps.hub:
+                    seen = p.created_at
+                if seen is None or seen > ctx.deps.sent_at:
                     return (
                         f"card #{p.id} was not posted before the owner's message "
                         f"({ctx.deps.sent_at.astimezone():%I:%M %p}); the owner has not seen it. "
@@ -809,6 +814,7 @@ def chat(
     on_acquired=None,
     wait_seconds: float = LOCK_WAIT_SECONDS,
     sent_at: datetime | None = None,
+    hub: bool = False,
 ) -> str:
     """One GM turn. `cancel` (a pydantic_ai.CancellationToken) lets the bot enforce its deadline.
 
@@ -821,7 +827,9 @@ def chat(
     with conversation_turn(
         key, cancel=cancel, wait_seconds=wait_seconds, on_wait=on_wait, on_acquired=on_acquired
     ):
-        return _run_turn(key, team_slug, text, owner_id, images, cancel=cancel, sent_at=sent_at)
+        return _run_turn(
+            key, team_slug, text, owner_id, images, cancel=cancel, sent_at=sent_at, hub=hub
+        )
 
 
 def _run_turn(
@@ -833,6 +841,7 @@ def _run_turn(
     *,
     cancel,
     sent_at: datetime | None = None,
+    hub: bool = False,
 ) -> str:
     agent, settings, prompt_hash = gm_agent()
     with session_scope() as s:
@@ -847,7 +856,9 @@ def _run_turn(
         if team_slug:
             t = s.execute(select(Team).where(Team.slug == team_slug)).scalar_one_or_none()
             team_id = t.id if t else None
-    deps = Deps(owner_id=owner_id, team_slug=team_slug, conversation_key=key, sent_at=sent_at)
+    deps = Deps(
+        owner_id=owner_id, team_slug=team_slug, conversation_key=key, sent_at=sent_at, hub=hub
+    )
     lead = _situation(deps) + "\n\n" + (text or "(image attached)")
     prompt: Any = lead
     if images:

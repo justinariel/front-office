@@ -528,3 +528,55 @@ async def test_a_live_message_at_connect_is_not_held_with_nothing_missed(
     await bot._catch_up()
     await asyncio.wait_for(t, 2)
     assert bot.chats == ["hi"]
+
+
+async def test_a_turn_running_at_reconnect_does_not_hold_other_chats_or_break_order(
+    bot, monkeypatch
+):
+    """D61: a re-identify while a turn runs in chat A. The catch-up queues for A's lock behind
+    the turn, which is enough: a live message in B is not held, and A keeps its order."""
+    import threading
+    import time
+
+    monkeypatch.setattr(discord_bot, "CLAIM_TIMEOUT", 1.0)
+    _one_claims_table(bot, monkeypatch)
+    release = threading.Event()
+
+    def chat(key, slug, text, *a, **k):
+        if text == "long one":
+            release.wait(10)
+        bot.chats.append(text)
+        return f"On it: {text}"
+
+    monkeypatch.setattr(FrontOfficeBot, "chat_fn", staticmethod(chat))
+    a, b = History([]), History([])
+    b.id, b.name = 556, "team-x"
+    monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555, 556])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: {555: a, 556: b}[cid])
+    monkeypatch.setattr(bot, "_spawn", lambda aw: bot._background.add(asyncio.ensure_future(aw)))
+    long_msg = _message(a, 1, "long one", timedelta(seconds=30))
+    a.messages = [long_msg]
+    running = asyncio.create_task(bot.on_message(long_msg))
+    await asyncio.sleep(0.1)
+    a.messages.append(_message(a, 2, "gap in A", timedelta(seconds=10)))  # while disconnected
+    bot._ready_count = 1
+    await bot.on_connect()
+    await bot.on_ready()
+    await asyncio.sleep(0.1)
+    live_a = _message(a, 3, "live in A", timedelta(seconds=0))
+    a.messages.append(live_a)
+    in_a = asyncio.create_task(bot.on_message(live_a))
+    await asyncio.sleep(0.05)
+    live_b = _message(b, 4, "quick one in B", timedelta(seconds=0))
+    b.messages = [live_b]
+    started = time.monotonic()
+    await bot.on_message(live_b)
+    waited = time.monotonic() - started
+    release.set()
+    await running
+    await in_a
+    await asyncio.sleep(0.3)
+    for t in list(bot._background):
+        t.cancel()
+    assert bot.chats == ["quick one in B", "long one", "gap in A", "live in A"]
+    assert waited < 0.5

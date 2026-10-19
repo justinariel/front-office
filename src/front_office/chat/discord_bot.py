@@ -149,8 +149,8 @@ class FrontOfficeBot(discord.Client):
         # Per chat, how many turns have begun: a message queued in it restarts its wait on each,
         # so it waits for the turn ahead, not for a whole catch-up queue (D61).
         self._turns_begun: dict[str, int] = {}
-        # Clear from a connect until its catch-up holds the lock of every chat with missed
-        # messages: a live message waits for that, then queues behind them (D61).
+        # Clear from a connect until its catch-up has its place in the lock of every chat with
+        # missed messages: a live message waits for that, then queues behind them (D61).
         self._looked = asyncio.Event()
         self._looked.set()
         # One turn at a time per conversation, decided here before a message takes a slot. (The
@@ -235,7 +235,8 @@ class FrontOfficeBot(discord.Client):
         """Answer owner messages from the last few minutes that no worker answered (D61). Every
         connect runs its own: a reconnect's gap is read even while an earlier one is still
         answering, and the claims keep two from answering one message. Live messages wait
-        until every chat with missed messages holds its lock, so they queue behind those."""
+        until every chat with missed messages has its place in the chat's lock, so they queue
+        behind those."""
         loop = asyncio.get_running_loop()
         try:
             try:
@@ -248,7 +249,7 @@ class FrontOfficeBot(discord.Client):
                 *(self._catch_up_place(c, f) for c, f in zip(places, looked, strict=True))
             )
             await asyncio.wait([runs, asyncio.gather(*looked)], return_when=asyncio.FIRST_COMPLETED)
-            self._looked.set()  # every chat with missed messages holds its lock now
+            self._looked.set()  # every chat with missed messages has its place in the lock now
             await runs
         finally:
             self._looked.set()
@@ -256,8 +257,8 @@ class FrontOfficeBot(discord.Client):
     async def _catch_up_place(self, channel_id: int, looked: asyncio.Future | None = None) -> None:
         """One chat, on its own schedule: looked at again while another worker holds one of its
         messages (a deploy or a restart may be about to cut that turn off) or its history could
-        not be read, until the window has passed. `looked` resolves once the first look holds
-        the chat's lock or found nothing to answer."""
+        not be read, until the window has passed. `looked` resolves once the first look has its
+        place in the chat's lock or found nothing to answer."""
         loop = asyncio.get_running_loop()
         give_up = loop.time() + CATCH_UP_WINDOW.total_seconds()
         try:
@@ -308,8 +309,20 @@ class FrontOfficeBot(discord.Client):
         held = 0
         # The chat's lock is held across them all: a live message waits behind the missed ones
         # instead of slipping in between two of them.
-        async with self._conversation_lock(str(channel_id)):
-            _resolve(looked)  # live messages may queue now: behind these
+        lock = self._conversation_lock(str(channel_id))
+        acquiring = asyncio.ensure_future(lock.acquire())
+        try:
+            # One step: the acquire holds the lock or has its place in the lock's queue (FIFO),
+            # so a live message may queue now, behind these, even while a turn holds the lock.
+            await asyncio.sleep(0)
+            _resolve(looked)
+            await acquiring
+        except BaseException:
+            if acquiring.done() and not acquiring.cancelled():
+                lock.release()
+            acquiring.cancel()
+            raise
+        try:
             for message in missed:
                 if inflight.draining():
                     return held  # restarting: left for the next worker's catch-up
@@ -333,6 +346,8 @@ class FrontOfficeBot(discord.Client):
                     except Exception as e:  # noqa: BLE001
                         log.warning("catch-up: could not post the restart note: %s", e)
                     await self._answer(message, claimed=True, locked=True)
+        finally:
+            lock.release()
         return held
 
     def _unanswered(self, message: discord.Message) -> bool:

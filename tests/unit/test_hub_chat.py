@@ -67,6 +67,7 @@ class FakeGM:
         on_acquired=None,
         wait_seconds=None,
         sent_at=None,
+        hub=False,
     ):
         call = SimpleNamespace(
             key=key,
