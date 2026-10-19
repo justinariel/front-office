@@ -356,27 +356,25 @@ class FrontOfficeBot(discord.Client):
         await self._turn_slots.acquire()  # the deadline below starts when a thread is free
         cancel = CancellationToken()
         waiting, acquired = loop.create_future(), loop.create_future()
+        call = functools.partial(
+            self.chat_fn,
+            key,
+            team_slug,
+            text,
+            message.author.id,
+            images,
+            cancel=cancel,
+            on_wait=_signal(loop, waiting),
+            on_acquired=_signal(loop, acquired),
+        )
+        inflight.begin("turns")  # a worker restarting itself waits for this turn (D61)
         try:
-            fut = loop.run_in_executor(
-                CHAT_POOL,
-                functools.partial(
-                    self.chat_fn,
-                    key,
-                    team_slug,
-                    text,
-                    message.author.id,
-                    images,
-                    cancel=cancel,
-                    on_wait=_signal(loop, waiting),
-                    on_acquired=_signal(loop, acquired),
-                ),
-            )
+            fut = loop.run_in_executor(CHAT_POOL, inflight.ending("turns", call))
         except BaseException:
+            inflight.end("turns")
             self._turn_slots.release()
             raise
         fut.add_done_callback(lambda _: self._turn_slots.release())
-        inflight.begin("turns")  # a worker restarting itself waits for this turn (D61)
-        fut.add_done_callback(lambda _: inflight.end("turns"))
         async with _SafeTyping(message.channel):
             done = await self._await_turn(message, fut, waiting, acquired, told)
         if not done:

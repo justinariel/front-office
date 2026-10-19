@@ -14,6 +14,15 @@ from front_office.db.models import Setting
 from front_office.db.session import session_scope
 
 
+@pytest.fixture(autouse=True)
+def calm():
+    inflight.COUNTS.update(kickoff=0, turns=0)
+    inflight.DRAINING["on"] = False
+    yield
+    inflight.COUNTS.update(kickoff=0, turns=0)
+    inflight.DRAINING["on"] = False
+
+
 def test_the_allocator_helpers_never_raise(monkeypatch):
     worker.cap_malloc_arenas()
     worker.release_memory()

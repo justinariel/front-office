@@ -193,3 +193,17 @@ async def test_a_worker_restarting_itself_leaves_new_messages_to_the_next(bot, m
     finally:
         inflight.DRAINING["on"] = False
     assert claimed == [] and bot.chats == [] and msg.marks == [SEEN]
+
+
+def test_a_turn_ends_its_count_in_its_own_thread_even_with_no_loop_left():
+    """The drain waits for turns; a count left behind by a closed loop would wait forever."""
+    import threading
+
+    before = inflight.COUNTS["turns"]
+    inflight.begin("turns")
+    gate = threading.Event()
+    thread = threading.Thread(target=inflight.ending("turns", lambda: gate.wait(1)))
+    thread.start()
+    gate.set()
+    thread.join()
+    assert inflight.COUNTS["turns"] == before
