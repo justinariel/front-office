@@ -582,6 +582,8 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
                     "summary": (p.reasoning or "").split("\n")[0],
                     "expires_at": p.expires_at.isoformat(),
                     "gain": float(p.expected_gain or 0),
+                    # A zero-slot card (D62) fills this week's slot, beside any Personnel card.
+                    **({"fills_zero_slot": True} if p.origin == "zero_slot" else {}),
                 }
                 for p in rows
             ]

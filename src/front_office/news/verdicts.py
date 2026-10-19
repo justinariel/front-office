@@ -96,6 +96,12 @@ def apply_to_players(session: Session, players: list[Any]) -> list[dict[str, Any
         v = verdicts.get(p.player_id)
         if p.injury_status not in ("ACTIVE", "DAY_TO_DAY") or not ruled_out(v, p.injury_status):
             continue
+        # The zero-slot check says where the OUT came from, and what ESPN says instead (D62).
+        p.research_out = {
+            "reason": v.get("reason"),
+            "as_of": v.get("as_of"),
+            "espn_status": p.injury_status,
+        }
         p.injury_status = "OUT"
         changed.append({"player": p.name, "reason": v.get("reason")})
     return changed

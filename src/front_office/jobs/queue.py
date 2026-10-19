@@ -23,8 +23,12 @@ EXECUTION_KINDS = frozenset({"execute", "reconcile"})
 
 # Kickoff-critical jobs run in their own lane so a long model call never holds them up (D53):
 # a status check has 90 seconds, a policy check fires at once for a late scratch, and an
-# approved swap has the kickoff lock. None of them calls a model.
-FAST_KINDS = frozenset({"status_check", "policy_check"}) | EXECUTION_KINDS
+# approved swap has the kickoff lock. The free-agent check for a starter ruled out with no one
+# behind him, and the start card after a hole's add, race the same lock (D62). None of them
+# calls a model.
+FAST_KINDS = (
+    frozenset({"status_check", "policy_check", "slot_fill_fast", "lineup_start"}) | EXECUTION_KINDS
+)
 
 # A job whose lease ran out mostly means its worker died running it, perhaps of it: the retry
 # waits for the new worker to settle, and a job that outlives two workers is not tried a third

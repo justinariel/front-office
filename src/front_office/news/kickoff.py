@@ -259,6 +259,28 @@ def status_check(slug: str) -> dict[str, Any]:
             )
         except Exception as e:  # noqa: BLE001
             log.warning("alert post failed: %r", e)
+    # A starter ruled out with no one on the bench for his slot is not a quiet zero: #alerts
+    # says so while the free-agent check runs in the kickoff lane (D62).
+    for h in out.get("holes_queued") or []:
+        if not settings.discord_bot_token:
+            break
+        from front_office.chat.cards import channel_id_for
+        from front_office.chat.surface import post_message
+
+        line = (
+            f"⚠️ {team_name}: {h['starter']} {h['to']}; no one on the bench can play "
+            f"{h['label']}. Free-agent check running."
+        )
+        try:
+            post_message(
+                settings.discord_bot_token,
+                channel_id_for("alerts"),
+                line,
+                role="head_coach",
+                nonce=f"hole-{team_id}-{zlib.crc32((h['key'] + h['to']).encode()):x}",
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("hole alert post failed: %r", e)
     # A card from a newer read stands ('stale'): it moved the record if it went out, and if it
     # did not, the next check must still see the change, to post it or replace it.
     if out.get("outcome") != "stale":

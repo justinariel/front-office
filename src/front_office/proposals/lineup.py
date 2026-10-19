@@ -13,7 +13,8 @@ from sqlalchemy import select, text
 from front_office.agents.head_coach import explain
 from front_office.agents.reviewer import review
 from front_office.analysis.confidence import confidence_line, lineup_odds
-from front_office.analysis.intel import Intel
+from front_office.analysis.holes import Hole, holes
+from front_office.analysis.intel import Intel, teams_on_bye
 from front_office.chat.cards import log_channel_post, post_decision_card
 from front_office.chat.surface import post_message
 from front_office.db.models import DecisionRecord, EspnAccount, Proposal, Team
@@ -30,7 +31,13 @@ from front_office.optimizer.judgment import (
     starters,
 )
 from front_office.optimizer.lineup import describe_moves, optimize
-from front_office.projections.ingest import BENCH, IR, roster_players, store_projections
+from front_office.projections.ingest import (
+    BENCH,
+    IR,
+    mark_byes,
+    roster_players,
+    store_projections,
+)
 from front_office.proposals.service import create_or_supersede, open_proposal
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
@@ -57,6 +64,87 @@ def _t20_check_if_out(session, proposal: Proposal, moved, trigger) -> None:
     kicks = [p.kickoff for p in moved if p.kickoff]
     if ruled_out & {p.player_id for p in moved} and kicks:
         schedule_policy_check(session, proposal, min(kicks))
+
+
+def _queue_fast_fill(
+    slug: str, season: int, period: int, found: list[Hole], trigger, read_at: datetime
+) -> list[dict[str, Any]]:
+    """A starter just ruled out with no one on the bench to take his slot: the free-agent check
+    runs in the kickoff lane now, and the caller says so in #alerts (D62)."""
+    from front_office.jobs.queue import URGENT, enqueue
+
+    to = {c.get("player_id"): c.get("to") for c in (trigger or []) if c.get("player_id")}
+    hit = [h for h in found if h.fixable and h.starter_id in to]
+    if not hit:
+        return []
+    with session_scope() as session:
+        session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        for h in hit:
+            enqueue(
+                session,
+                "slot_fill_fast",
+                {"slug": slug},
+                idempotency_key=f"slot_fill_fast:{slug}:{season}-{period}:{h.key}:{to[h.starter_id]}",
+                priority=URGENT,
+                deadline=read_at + timedelta(minutes=5),
+                max_attempts=2,
+            )
+    return [
+        {"key": h.key, "starter": h.starter, "label": h.label, "to": to[h.starter_id]} for h in hit
+    ]
+
+
+def _fill_inline(slug: str, payload: dict[str, Any], read_at: datetime) -> list[dict[str, Any]]:
+    """The zero-slot fill on this run's own read, before the Head Coach (D62). A failure here
+    must not cost the lineup card; the post says the check failed."""
+    from front_office.proposals.slot_fill import fill_zero_slots
+
+    try:
+        return fill_zero_slots(slug, payload, read_at)["holes"]
+    except Exception as e:  # noqa: BLE001
+        log.warning("zero-slot fill for %s failed: %r", slug, e)
+        _retry_fill(slug, read_at)
+        return []
+
+
+def _retry_fill(slug: str, read_at: datetime) -> None:
+    """The failed inline check runs again as a job, so a card it filed but could not post is
+    posted then: no snapshot may come to queue one (D62)."""
+    from front_office.jobs.queue import URGENT, enqueue
+
+    try:
+        with session_scope() as session:
+            enqueue(
+                session,
+                "slot_fill",
+                {"slug": slug},
+                idempotency_key=f"slot_fill:{slug}:inline-{read_at:%Y%m%dT%H%M}",
+                priority=URGENT,
+                deadline=read_at + timedelta(minutes=30),
+                max_attempts=2,
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("zero-slot fill retry for %s not queued: %r", slug, e)
+
+
+def _hole_lines(
+    found: list[Hole], fills: list[dict[str, Any]], queued: list[dict[str, Any]], ran: bool
+) -> list[tuple[str, str]]:
+    """(the zero, what became of it) per hole: the inline fill's outcomes when it ran, the
+    holes the kickoff lane is checking now, and otherwise the zero alone. Never a promise."""
+    from front_office.proposals.slot_fill import outcome_line
+
+    def head(o) -> str:
+        return f"{o['label']} scores 0: {o['why']}; no one on the bench can play {o['label']}."
+
+    if fills:
+        return [(head(o), outcome_line(o)) for o in fills]
+    if queued:
+        keys = {q["key"] for q in queued}
+        rows = [{"label": h.label, "why": h.why()} for h in found if h.key in keys]
+        return [(head(o), "Free-agent check running.") for o in rows]
+    tail = "The free-agent check failed this run." if ran else ""
+    return [(head({"label": h.label, "why": h.why()}), tail) for h in found]
 
 
 def propose_lineup(
@@ -98,15 +186,24 @@ def propose_lineup(
             ko = cached_kickoffs(session, season, period)
         else:
             ko = kickoffs(season, period)
+            if ko:  # the zero-slot fill below reuses this read (D62)
+                from front_office.db.session import set_setting
+
+                at = datetime.now(UTC).isoformat()
+                ko_map = {k: v.isoformat() for k, v in ko.items()}
+                set_setting(session, f"kickoffs:{season}:{period}", {"at": at, "map": ko_map})
         for p in players:
             p.kickoff = ko.get(p.nfl_team)
+        # Intel.load refreshes the season schedule; byes are then read from that cache alone.
+        intel = None if fast else Intel.load(session, season, period, env_hours=0.25)
+        # A starter on bye is a sure zero, not a missing projection (D62).
+        mark_byes(players, teams_on_bye(session, season, period, fetch=False))
         slots = payload["settings"]["rosterSettings"]["lineupSlotCounts"]
         result = optimize(players, slots)
         projection_ids = store_projections(session, snap, players)
         team_id, channel_id, team_name = team.id, team.discord_channel_id, team.team_name
         espn_team_id = team.espn_team_id
         snapshot_id, settings_hash = snap.id, snap.settings_hash
-        intel = None if fast else Intel.load(session, season, period, env_hours=0.25)
         raw_players = {
             int(e["playerId"]): e["playerPoolEntry"]["player"]
             for t in payload["teams"]
@@ -117,17 +214,38 @@ def propose_lineup(
     pure = result
     original = {p.player_id: p.projection for p in players}
     near = [] if fast else near_tie_options(result, players)
+    # Zero slots: the free-agent card is checked for here, on this read and before the Head
+    # Coach, so the post can say what became of it (D62).
+    found = holes(pure, datetime.now(UTC))
+    queued = _queue_fast_fill(slug, season, period, found, trigger, read_at) if fast else []
+    # A run that posts nothing (post=False) posts no hole card either.
+    ran = bool(found) and post and not fast
+    fills = _fill_inline(slug, payload, read_at) if ran else []
+    hole_lines = _hole_lines(found, fills, queued, ran) if not fast or queued else []
+    extra = {"zero_slots": fills, **({"holes_queued": queued} if queued else {})}
 
     def no_action(note: str = "") -> dict[str, Any]:
         if post and scheduled and channel_id and settings.discord_bot_token:
-            text = (
-                f"**No action needed.** Lineup already optimal: {pure.total_projected} projected."
-                + (f" {note}" if note else "")
-                + (" Flags: " + "; ".join(pure.flags) if pure.flags else "")
-            )
+            if hole_lines:
+                # A slot at 0 is never "no action needed": say it, and what became of it.
+                rest = [f for f in pure.flags if "no playable replacement" not in f]
+                lines = [f"**{head}** {tail}".rstrip() for head, tail in hole_lines]
+                lines.append(
+                    f"Rest of the lineup is set: {pure.total_projected} projected."
+                    + (f" {note}" if note else "")
+                    + (" Flags: " + "; ".join(rest) if rest else "")
+                )
+                text = "\n".join(lines)
+            else:
+                text = (
+                    f"**No action needed.** Lineup already optimal: {pure.total_projected} "
+                    "projected."
+                    + (f" {note}" if note else "")
+                    + (" Flags: " + "; ".join(pure.flags) if pure.flags else "")
+                )
             post_message(settings.discord_bot_token, channel_id, text, role="head_coach")
             log_channel_post(channel_id, text, role="head_coach")
-        return {"moves": 0, "projected": pure.total_projected, "flags": pure.flags}
+        return {"moves": 0, "projected": pure.total_projected, "flags": pure.flags, **extra}
 
     if not result.moves and not near:
         return no_action()
@@ -180,6 +298,7 @@ def propose_lineup(
         "flags": pure.flags
         + [f"{o['player']}: OUT per research ({o['reason']})" for o in research_overrides],
         "expires_pt": _fmt_pt(expiry(pure), settings.timezone),
+        "zero_slots": [{"zero": head, "done": tail} for head, tail in hole_lines],
     }
     coach_calls: list[dict[str, Any]] = []
     rejected: list[str] = []
@@ -365,9 +484,12 @@ def propose_lineup(
         if so.get("verdict") in ("concur", "dissent"):
             side = "the Coach" if so["verdict"] == "concur" else "the optimizer"
             card_lines.append(f"• Reviewer backs {side}: {so.get('one_line')}")
+        card_lines += [f"• {head} {tail}".rstrip() for head, tail in hole_lines[:1]]
     else:
         card_lines = [f"**Decision: {explanation.headline}**"]
-        card_lines += [f"• {b}" for b in explanation.bullets[: 2 if coach_calls else 3]]
+        keep = (2 if coach_calls else 3) - (1 if hole_lines else 0)  # five bullets at most
+        card_lines += [f"• {b}" for b in explanation.bullets[:keep]]
+        card_lines += [f"• {head} {tail}".rstrip() for head, tail in hole_lines[:1]]
         if coach_calls:
             c = coach_calls[0]
             card_lines.append(f"• Coach call: {c['player']} {c['delta']:+.1f}: {c['reason']}")
@@ -452,7 +574,12 @@ def propose_lineup(
         if outcome == "unchanged" and proposal.discord_message_id:
             if fast:  # the card is out, but its starter may only now be ruled out (D59)
                 _t20_check_if_out(session, proposal, moved, trigger)
-            return {"moves": len(final.moves), "proposal_id": proposal.id, "outcome": "unchanged"}
+            return {
+                "moves": len(final.moves),
+                "proposal_id": proposal.id,
+                "outcome": "unchanged",
+                **extra,
+            }
         # Re-posting an unchanged card (its first post failed) keeps its one record.
         if outcome != "unchanged":
             session.add(
@@ -546,6 +673,7 @@ def propose_lineup(
         "outcome": outcome,
         "gain": gain,
         "coach_calls": len(coach_calls),
+        **extra,
     }
 
 

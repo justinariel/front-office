@@ -84,6 +84,19 @@ def enqueue_claim_pass() -> None:
         )
 
 
+def enqueue_slot_fill_all() -> None:
+    """Wednesday 10:00 PT, after the league's waiver run: the zero-slot pass for every team, the
+    backstop for holes already there at the period flip (D62). Snapshots are not hourly, so this
+    is the one run each week that is sure to come."""
+    with session_scope() as session:
+        slugs = [
+            t.slug
+            for t in session.execute(select(Team).where(Team.validated_at.is_not(None))).scalars()
+        ]
+    for slug in slugs:
+        _enqueue_occurrence("slot_fill", slug, {"slug": slug}, URGENT)
+
+
 def enqueue_status_check(session, slug: str, now: datetime):
     """Queue a status check unless one for the team is already waiting: that one reads fresh data
     when it runs, so a second only adds to the line. It keeps its own deadline, so a stuck lane
@@ -286,6 +299,12 @@ def build_scheduler() -> AsyncIOScheduler:
         enqueue_roster_scans,
         CronTrigger(timezone=tz, hour=7, minute=0),
         id="roster_scan",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_slot_fill_all,
+        CronTrigger(timezone=tz, day_of_week="wed", hour=10, minute=0),
+        id="slot_fill_all",
         replace_existing=True,
     )
     sched.add_job(

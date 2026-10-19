@@ -32,6 +32,7 @@ from front_office.espn.writes import (
 from front_office.execution.guards import conflicting_execution, guard_reason
 from front_office.jobs.queue import URGENT, enqueue
 from front_office.projections.ingest import roster_players
+from front_office.proposals.service import ZERO_SLOT
 from front_office.secrets_store import Vault, espn_cookies
 from front_office.settings import get_settings
 
@@ -173,6 +174,101 @@ def _bid(proposal: Proposal) -> int | None:
     return next((i.get("bid") for i in proposal.items if i.get("type") == "ADD"), None)
 
 
+def _after_add(session, proposal: Proposal, team: Team, execution_id: int) -> None:
+    """A verified add sits on the bench until a lineup card starts him. After a zero-slot card
+    the start card is deterministic and comes in the kickoff lane at once; after any other add
+    the usual lineup run follows (D62)."""
+    if proposal.kind != "add_drop":
+        return
+    if proposal.origin == ZERO_SLOT:
+        add = next((i.get("name") for i in proposal.items if i.get("type") == "ADD"), None)
+        enqueue(
+            session,
+            "lineup_start",
+            {"slug": team.slug, "added": add},
+            idempotency_key=f"lineup_start:{team.slug}:after-add-{execution_id}",
+            priority=URGENT,
+            deadline=datetime.now(UTC) + timedelta(minutes=5),
+            max_attempts=2,
+        )
+    else:
+        enqueue(
+            session,
+            "lineup_proposal",
+            {"slug": team.slug, "scheduled": False},
+            idempotency_key=f"lineup_proposal:{team.slug}:after-add-{execution_id}",
+            priority=URGENT,
+        )
+
+
+def _refill(session, proposal: Proposal, team: Team, execution_id: int) -> None:
+    """A zero-slot card that ESPN or the market voided (the add was taken, nothing applied, a
+    refusal): the hole is checked again, and gets one more card or an info line (D62)."""
+    if proposal.origin != ZERO_SLOT:
+        return
+    enqueue(
+        session,
+        "slot_fill",
+        {"slug": team.slug},
+        idempotency_key=f"slot_fill:{team.slug}:retry-{execution_id}",
+        priority=URGENT,
+        deadline=datetime.now(UTC) + timedelta(minutes=30),
+        max_attempts=2,
+    )
+
+
+class NotNeeded(str):
+    """Why a zero-slot card was not sent; `reason` goes in the execution's record. One not sent
+    for an add ESPN would refuse ('add_blocked') keeps its add for the next card (D62)."""
+
+    def __new__(cls, text: str, reason: str = "no_longer_needed"):
+        out = super().__new__(cls, text)
+        out.reason = reason
+        return out
+
+
+def _not_needed(team_db_id: int, payload: dict[str, Any], proposal_id: int) -> NotNeeded | None:
+    """Why a zero-slot card must not be sent, from the read just made under the account lock,
+    or None to send it. Its hole is gone (the owner may have filled it in the app since he
+    approved), or its add no longer fills it: a starter the fill moved has locked since, say.
+    With no source for this week's byes, a bye card is taken as still needed: missing data is
+    not a filled slot, and the owner approved the move."""
+    from front_office.analysis.holes import evaluate
+    from front_office.proposals.slot_fill import (
+        add_from_need,
+        card_drop,
+        card_key,
+        card_need,
+        hole_state,
+        keyed_cards,
+    )
+
+    with session_scope() as session:
+        t = session.get(Team, team_db_id)
+        p = session.get(Proposal, proposal_id)
+        need = card_need(p)
+        state = hole_state(session, t.espn_team_id, payload, datetime.now(UTC))
+        if state.byes is None and need.get("reason") == "on bye":
+            return None
+        keyed_cards(session, t.id, state)
+        hole = next((h for h in state.holes if h.key == card_key(p)), None)
+        label = need.get("label") or "the slot"
+        if hole is None:
+            return NotNeeded(f"No longer needed: {label} is filled.")
+        from front_office.analysis.holes import add_blocked
+        from front_office.proposals.slot_fill import blocked_line
+
+        blocked = add_blocked(payload, t.espn_team_id, state.players)
+        if blocked:  # ESPN would refuse it: not sent, and the hole is checked again
+            return NotNeeded(f"Not sent: {blocked_line(blocked)}", "add_blocked")
+        add = add_from_need(need, state.kickoffs)
+        if add is None:
+            return None
+        if not evaluate(state.players, state.slots, add, drop=card_drop(p), hole=hole).fills:
+            return NotNeeded(f"Not sent: {add.name} can no longer fill {label} in time.")
+        return None
+
+
 def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
     settings = get_settings()
     vault = Vault(settings.secret_key)
@@ -212,6 +308,7 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             snap = session.get(LeagueSnapshot, int(src["snapshot_id"]))
             snap_settings = snap.settings_hash if snap else None
         team_db_id, proposal_id = team.id, proposal.id
+        origin = proposal.origin
 
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     writes = EspnWriteClient(settings.season, cookies)
@@ -264,6 +361,29 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             problems.append(f"execution {conflict.id} on this team is unsettled ({conflict.state})")
         if int(payload.get("scoringPeriodId", period)) != period:
             problems.append("scoring period changed")
+        why_not = (
+            _not_needed(team_db_id, payload, proposal_id)
+            if not problems and origin == ZERO_SLOT
+            else None
+        )
+        if why_not:
+            # The slot was filled since the card went out, or the add no longer fills it:
+            # nothing to send. A hole still there is checked again for another free agent.
+            _set_state(
+                execution_id,
+                job_token,
+                state="failed",
+                reconciliation={"reason": why_not.reason, "detail": str(why_not)},
+                finished_at=datetime.now(UTC),
+            )
+            with session_scope() as session:
+                p = session.get(Proposal, proposal_id)
+                p.status = "stale"
+                t = session.get(Team, team_db_id)
+                _card(t, p, why_not)
+                if why_not.startswith("Not sent"):
+                    _refill(session, p, t, execution_id)
+            return {"failed": "no_longer_needed"}
         if problems:
             _set_state(
                 execution_id,
@@ -285,6 +405,7 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                         idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
                         priority=URGENT,
                     )
+                _refill(session, p, t, execution_id)
             return {"failed": "state_changed", "problems": problems}
 
         # ---- persist intent before any network call
@@ -430,7 +551,9 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             with session_scope() as session:
                 p = session.get(Proposal, proposal_id)
                 p.status = "executed"
-                _card(session.get(Team, team_db_id), p, "✅ Executed and verified on ESPN.")
+                t = session.get(Team, team_db_id)
+                _card(t, p, "✅ Executed and verified on ESPN.")
+                _after_add(session, p, t, execution_id)
             return {"verified": True}
         if not result.executed and result.status_code < 500 and still_before:
             msg = refusal_messages(result.body) or None
@@ -445,12 +568,14 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             with session_scope() as session:
                 p = session.get(Proposal, proposal_id)
                 p.status = "rejected_by_espn"
+                t = session.get(Team, team_db_id)
                 _card(
-                    session.get(Team, team_db_id),
+                    t,
                     p,
                     f"ESPN refused the move: {msg or result.status_code}. "
                     "A fresh card will follow if still useful.",
                 )
+                _refill(session, p, t, execution_id)
             post_ops(f"Execution {execution_id}: ESPN refused ({msg or result.status_code}).")
             return {"failed": "espn_rejected"}
         _set_state(
@@ -541,6 +666,7 @@ def reconcile(execution_id: int) -> dict[str, Any]:
         elif verdict == "applied":
             ex.state, ex.finished_at, p.status = "verified", datetime.now(UTC), "executed"
             _card(t, p, "✅ Executed and verified on ESPN (confirmed by reconciliation).")
+            _after_add(session, p, t, execution_id)
         elif verdict == "not_applied":
             ex.state, ex.finished_at, p.status = "not_applied", datetime.now(UTC), "not_applied"
             _card(
@@ -557,6 +683,7 @@ def reconcile(execution_id: int) -> dict[str, Any]:
                     idempotency_key=f"lineup_proposal:{t.slug}:after-exec-{execution_id}",
                     priority=URGENT,
                 )
+            _refill(session, p, t, execution_id)
         else:
             ex.state = "uncertain"
             post_ops(
