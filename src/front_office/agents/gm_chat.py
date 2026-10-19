@@ -615,14 +615,25 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             if not p:
                 return "no such card"
             if ctx.deps.sent_at and p.id not in ctx.deps.posted:
-                # The owner's words were about what could be seen then (D61): a card is seen once
-                # it is in Discord, by Discord's own clock, the one the message's time is on. In
-                # the hub, which lists cards from the database, one whose post failed is seen
-                # from its filing.
-                seen = discord_time(p.discord_message_id)
-                if seen is None and ctx.deps.hub:
+                # The owner's words were about what could be seen then (D61). In Discord a card
+                # is seen once it is posted, by Discord's own clock, the one the message's time
+                # is on. The hub lists cards from the database, posted or not, on the database's
+                # clock: there a card is seen from its filing.
+                if ctx.deps.hub:
                     seen = p.created_at
-                if seen is None or seen > ctx.deps.sent_at:
+                else:
+                    seen = discord_time(p.discord_message_id)
+                    if seen is None:
+                        return (
+                            f"card #{p.id} has no Discord post on record (its post failed, is "
+                            "still going, or was not recorded), so no Discord message can decide "
+                            "it, and showing it in your reply does not change that. Post it again "
+                            "with the same propose_lineup or propose_add_drop call (an unchanged "
+                            "card is sent again as it is) and ask the owner to tap it or answer; "
+                            "the owner can also decide it in the hub. Do not decide it on these "
+                            "words."
+                        )
+                if seen > ctx.deps.sent_at:
                     return (
                         f"card #{p.id} was not posted before the owner's message "
                         f"({ctx.deps.sent_at.astimezone():%I:%M %p}); the owner has not seen it. "

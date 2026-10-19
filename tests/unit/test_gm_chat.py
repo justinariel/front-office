@@ -424,7 +424,7 @@ def test_a_late_answer_cannot_decide_a_card_posted_after_the_owners_message(engi
         filed = p.created_at
     before = datetime.now(UTC) - filed + timedelta(minutes=1)
     out = decide_card(ctx(before), card_id, "approve")
-    assert "not posted before" in out, "a message from before the card was filed"
+    assert "no Discord post on record" in out, "a Discord message about an unposted card"
     out = decide_card(ctx(timedelta(minutes=10), posted={card_id}), card_id, "reject")
     assert "not posted before" not in out, "'drop X and reject it': a card this turn posted"
     with session_scope() as s:
@@ -487,10 +487,12 @@ def test_a_card_whose_post_failed_can_be_decided_in_the_hub_after_it_was_filed(e
     )
     # In Discord a card no message shows is not seen: words there may be about an older version.
     out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
-    assert "not posted before" in out
-    deps.hub = True  # the hub lists it from the database
+    assert "no Discord post on record" in out and "Post it again" in out and "hub" in out
+    with session_scope() as s:  # posted after the hub message: the hub listed it from filing
+        s.get(Proposal, card_id).discord_message_id = _snowflake(filed + timedelta(minutes=5))
+    deps.hub = True
     out = decide_card(SimpleNamespace(deps=deps), card_id, "reject")
-    assert "not posted before" not in out, out
+    assert "not posted before" not in out and "no Discord post" not in out, out
     with session_scope() as s:
         assert s.get(Proposal, card_id).status == "rejected"
         s.execute(delete(Approval))
