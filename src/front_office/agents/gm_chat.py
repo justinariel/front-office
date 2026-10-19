@@ -66,9 +66,9 @@ class Deps:
     team_slug: str | None
     conversation_key: str
     # When the owner sent the message: one answered late (after a restart, or queued) may
-    # predate cards he has not seen (D61).
+    # predate cards the owner has not seen (D61).
     sent_at: datetime | None = None
-    # Cards this turn posted itself, on his words: "drop X and approve it" may decide them.
+    # Cards this turn posted itself, on the owner's words: "drop X and approve it" may decide them.
     posted: set[int] = field(default_factory=set)
 
 
@@ -175,7 +175,7 @@ def _situation(deps: Deps) -> str:
         minutes = int((datetime.now(UTC) - deps.sent_at).total_seconds() // 60)
         head += (
             f"\nOwner's message sent: {sent:%I:%M %p} ({minutes} min ago; this turn began late). "
-            "Cards posted since then are ones he has not seen."
+            "Cards posted since then are ones the owner has not seen."
         )
     context = _channel_context(deps)
     body = f"{head}\n\n{context}" if context else head
@@ -275,7 +275,7 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
         "system does not have ('from now on I will check...'): say what happened and what the "
         "owner can do. If the staff or the Reviewer prefers a different move, post the owner's "
         "card anyway with the dissent and its cost on it — one tap decides it; never make the "
-        "owner restate a move he already named. "
+        "owner restate a move already named. "
         "If the owner approves or rejects a card in words, use decide_card. If the owner steers "
         "('never drop X', 'go live'), apply it with the tool and confirm in one line. "
         "Each owner message opens with a <situation> header from the harness: the current time, "
@@ -613,14 +613,15 @@ def build_gm_agent() -> tuple[Agent, Any, str]:
             if not p:
                 return "no such card"
             if ctx.deps.sent_at and p.id not in ctx.deps.posted:
-                # His words were about what he could see then (D61): a card is seen once it is
-                # in Discord, by Discord's own clock, the one his message's time is on.
-                seen = discord_time(p.discord_message_id)
-                if seen is None or seen > ctx.deps.sent_at:
+                # The owner's words were about what could be seen then (D61): a card is seen once
+                # it is in Discord, by Discord's own clock, the one the message's time is on. One
+                # whose post failed is seen from its filing, in the hub or in the GM's reply.
+                seen = discord_time(p.discord_message_id) or p.created_at
+                if seen > ctx.deps.sent_at:
                     return (
                         f"card #{p.id} was not posted before the owner's message "
-                        f"({ctx.deps.sent_at.astimezone():%I:%M %p}); he has not seen it. Show "
-                        "it to him and ask; do not decide it on those words."
+                        f"({ctx.deps.sent_at.astimezone():%I:%M %p}); the owner has not seen it. "
+                        "Show it and ask; do not decide it on those words."
                     )
             out = decide(
                 s,

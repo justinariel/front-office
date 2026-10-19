@@ -430,3 +430,101 @@ async def test_a_failed_read_is_looked_at_again(bot, monkeypatch):
     await bot._catch_up()
     await _settle()
     assert len(reads) >= 2 and bot.chats == ["drop"]
+
+
+def _x_holds(bot, monkeypatch, alive):
+    """Deploy overlap: the old worker X won every live claim, and this worker may take one over
+    only once X is gone."""
+    monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(lambda mid: False))
+    monkeypatch.setattr(FrontOfficeBot, "take_over_fn", staticmethod(lambda mid: not alive["v"]))
+    monkeypatch.setattr(discord_bot, "CATCH_UP_RETRY", 0.05)
+    monkeypatch.setattr(discord_bot, "CATCH_UP_WINDOW", timedelta(seconds=3))
+
+
+@pytest.mark.parametrize("held_elsewhere", [False, True])
+async def test_a_message_the_old_worker_took_and_died_on_is_answered(
+    bot, monkeypatch, held_elsewhere
+):
+    """D61: X claims a live message during the overlap and the deploy kills X mid-turn. The
+    chat is looked at again until the message is answered, whether or not another chat had a
+    held message at connect."""
+    a, b = History([]), History([])
+    b.id = 556
+    if held_elsewhere:
+        a.messages = [_message(a, 91, "how is the waiver run?", timedelta(seconds=1))]
+    monkeypatch.setattr(discord_bot, "_gm_channel_ids", lambda: [555, 556])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: {555: a, 556: b}[cid])
+    alive = {"v": True}
+    _x_holds(bot, monkeypatch, alive)
+    catching = asyncio.create_task(bot._catch_up())
+    await asyncio.sleep(0.1)  # B had nothing: its first look ended
+    live = _message(b, 92, "drop Achane", timedelta(seconds=0))
+    b.messages.append(live)
+    await bot.on_message(live)  # X claimed it
+    alive["v"] = False  # killed by the deploy; its heartbeat goes stale
+    await asyncio.sleep(0.5)
+    catching.cancel()
+    await _settle()
+    assert "drop Achane" in bot.chats
+
+
+def _one_claims_table(bot, monkeypatch):
+    def claim(mid):
+        if mid in bot.took:
+            return False
+        bot.took.append(mid)
+        return True
+
+    monkeypatch.setattr(FrontOfficeBot, "claim_fn", staticmethod(claim))
+    monkeypatch.setattr(FrontOfficeBot, "take_over_fn", staticmethod(claim))
+
+
+async def test_a_live_message_at_connect_waits_behind_the_missed_ones(bot, monkeypatch):
+    """D61: READY (on_connect), a live message during discord.py's guild wait, then on_ready,
+    whose catch-up waits behind the #ops post. The missed message is still answered first."""
+    import time
+
+    _one_claims_table(bot, monkeypatch)
+    bot._ready_count = 1  # a re-identify
+
+    def slow_ids():
+        time.sleep(0.2)
+        return [555]
+
+    monkeypatch.setattr(discord_bot, "_gm_channel_ids", slow_ids)
+    ch = History([])
+    ch.messages = [_message(ch, 21, "drop Achane", timedelta(seconds=40))]
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    monkeypatch.setattr(bot, "_spawn", lambda aw: bot._background.add(asyncio.ensure_future(aw)))
+    await bot.on_connect()
+    live = _message(ch, 23, "never mind, keep Achane", timedelta(seconds=0))
+    ch.messages.append(live)
+    live_task = asyncio.create_task(bot.on_message(live))
+    await asyncio.sleep(0.05)
+    await bot.on_ready()
+    await asyncio.sleep(0.5)
+    await asyncio.gather(live_task, *bot._background)
+    await _settle()
+    assert bot.chats == ["drop Achane", "never mind, keep Achane"]
+
+
+@pytest.mark.parametrize("ids_fail", [False, True])
+async def test_a_live_message_at_connect_is_not_held_with_nothing_missed(
+    bot, monkeypatch, ids_fail
+):
+    _one_claims_table(bot, monkeypatch)
+    if ids_fail:
+
+        def boom():
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(discord_bot, "_gm_channel_ids", boom)
+    ch = History([])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch)
+    await bot.on_connect()
+    live = _message(ch, 30, "hi", timedelta(seconds=0))
+    ch.messages.append(live)
+    t = asyncio.create_task(bot.on_message(live))
+    await bot._catch_up()
+    await asyncio.wait_for(t, 2)
+    assert bot.chats == ["hi"]
