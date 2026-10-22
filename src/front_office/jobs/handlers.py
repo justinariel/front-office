@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -18,11 +19,20 @@ from front_office.settings import get_settings
 log = logging.getLogger(__name__)
 
 
-def _client_for(session, account: EspnAccount) -> EspnReadClient:
+def _client_for(session, account: EspnAccount, fast: bool = False) -> EspnReadClient:
+    """`fast`: a kickoff-lane read, with the status check's time budget (D59)."""
     settings = get_settings()
     vault = Vault(settings.secret_key)
+    budget = {}
+    if fast:
+        from front_office.news.kickoff import READ_BUDGET_SECONDS, READ_TIMEOUT
+
+        budget = {"timeout": READ_TIMEOUT, "total_seconds": READ_BUDGET_SECONDS}
     return EspnReadClient(
-        settings.espn_reads_base, settings.season, espn_cookies(session, vault, account.name)
+        settings.espn_reads_base,
+        settings.season,
+        espn_cookies(session, vault, account.name),
+        **budget,
     )
 
 
@@ -32,44 +42,53 @@ def league_sync(payload: dict[str, Any]) -> dict[str, Any]:
         team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
         account = session.get(EspnAccount, team.account_id)
         client = _client_for(session, account)
+        read_at = datetime.now(UTC)
         try:
             data = client.league(team.league_id)
         except CookieError as e:
             mark_account(session, account, ok=False, error=str(e))
             raise
         mark_account(session, account, ok=True)
-        snap, inserted = store_snapshot(session, team, data)
+        snap, inserted = store_snapshot(session, team, data, read_at)
         summary = summarize(data, team.team_name)
-        if inserted:
-            _maybe_propose(session, team, data)
-        return {
+        edits = _maybe_propose(session, team, data, read_at) if inserted else []
+        out = {
             "snapshot_id": snap.id,
             "inserted": inserted,
             "scoring_period": snap.scoring_period,
             "settings_hash": snap.settings_hash,
             "my_team": (summary.get("my_team") or {}).get("name"),
         }
+    if edits:  # withdrawn hole cards, edited once their status is committed (D62)
+        from front_office.proposals.slot_fill import apply_edits
+
+        apply_edits(edits)
+    return out
 
 
 MIN_GAIN = 1.0
 
 
-def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
-    """Event-driven cards: when a fresh snapshot shows a worthwhile move, queue a proposal."""
-    from datetime import UTC, datetime
-
+def _maybe_propose(
+    session, team: Team, payload: dict[str, Any], read_at: datetime | None = None
+) -> list:
+    """Event-driven cards. A starting slot that will score 0 with no one to fill it queues the
+    free-agent check first (D62); then a worthwhile lineup move queues a proposal, and so does
+    any move that takes a sure zero out of the lineup, whatever it gains on paper. Returns the
+    card edits to make once the caller commits."""
     from front_office.jobs.queue import NORMAL, enqueue
     from front_office.optimizer.lineup import optimize
-    from front_office.projections.ingest import roster_players
     from front_office.proposals.binding import canonical_items
     from front_office.proposals.service import open_proposal
+    from front_office.proposals.slot_fill import enqueue_slot_fill
 
     if not team.espn_team_id:
-        return
-    players = roster_players(payload, team.espn_team_id)
-    result = optimize(players, payload["settings"]["rosterSettings"]["lineupSlotCounts"])
-    if not result.moves or result.gain < MIN_GAIN:
-        return
+        return []
+    state, edits = enqueue_slot_fill(session, team, payload, read_at=read_at)
+    result = optimize(state.players, state.slots)  # byes and research verdicts marked
+    fewer_zeros = len(result.zero_slots) < result.current_zero
+    if not result.moves or (result.gain < MIN_GAIN and not fewer_zeros):
+        return edits
     items = [
         {"player_id": m.player_id, "from_slot": m.from_slot, "to_slot": m.to_slot}
         for m in result.moves
@@ -80,7 +99,7 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
         and current.expires_at > datetime.now(UTC)
         and canonical_items(current.items) == canonical_items(items)
     ):
-        return
+        return edits
     import hashlib
 
     digest = hashlib.sha256(str(canonical_items(items)).encode()).hexdigest()[:12]
@@ -93,6 +112,7 @@ def _maybe_propose(session, team: Team, payload: dict[str, Any]) -> None:
         priority=NORMAL,
     )
     log.info("lineup change worth %.1f for %s; proposal queued", result.gain, team.slug)
+    return edits
 
 
 def prune_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
@@ -151,6 +171,45 @@ def lineup_proposal(payload: dict[str, Any]) -> dict[str, Any]:
     from front_office.proposals.lineup import propose_lineup
 
     return propose_lineup(payload["slug"], scheduled=bool(payload.get("scheduled")))
+
+
+def slot_fill_job(payload: dict[str, Any]) -> dict[str, Any]:
+    from front_office.proposals.slot_fill import fill_zero_slots
+
+    return fill_zero_slots(payload["slug"])
+
+
+def slot_fill_fast_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """The kickoff lane's free-agent check for a starter ruled out with no one behind him: no
+    model, no Reviewer (D62)."""
+    from front_office.proposals.slot_fill import fill_zero_slots
+
+    return fill_zero_slots(payload["slug"], fast=True)
+
+
+def lineup_start_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """After a hole card's add is verified: the deterministic card that starts him, in the
+    kickoff lane, from a read made with no session held; the Head Coach's explanation follows
+    in its thread (D62)."""
+    from front_office.proposals.lineup import propose_lineup
+
+    slug = payload["slug"]
+    with session_scope() as session:
+        team = session.execute(select(Team).where(Team.slug == slug)).scalar_one()
+        account = session.get(EspnAccount, team.account_id)
+        client = _client_for(session, account, fast=True)
+        league_id = team.league_id
+    read_at = datetime.now(UTC)
+    with client:
+        data = client.league(league_id)
+    return propose_lineup(
+        slug,
+        review_it=False,
+        fast=True,
+        trigger=[{"name": payload.get("added") or "the new player", "to": "ADDED"}],
+        payload=data,
+        read_at=read_at,
+    )
 
 
 def execute(payload: dict[str, Any]) -> dict[str, Any]:
@@ -260,6 +319,9 @@ HANDLERS = {
     "prune_snapshots": prune_snapshots,
     "cookie_health": cookie_health,
     "lineup_proposal": lineup_proposal,
+    "slot_fill": slot_fill_job,
+    "slot_fill_fast": slot_fill_fast_job,
+    "lineup_start": lineup_start_job,
     "execute": execute,
     "reconcile": reconcile_job,
     "waiver_result": waiver_result_job,

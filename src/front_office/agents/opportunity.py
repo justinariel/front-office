@@ -83,12 +83,31 @@ def personnel_context(slug: str) -> dict[str, Any]:
         roster = roster_context(payload, espn_team_id, session=s, intel=intel)["roster"]
         watch = watchlist(s)
         refused = refused_moves(s, team.id)
+        # The zero-slot cards are the deterministic answer for this week's holes (D62): the
+        # Personnel Director sees them, and does not chase an add already on a card of ours.
+        from front_office.proposals.slot_fill import (
+            in_flight,
+            league_teams,
+            open_hole_cards,
+            zero_slots_view,
+        )
+
+        zero_slots = zero_slots_view(s, team, payload)
+        hole_cards = open_hole_cards(s, team.id)
+        on_cards = {
+            (i.get("name") or "").lower()
+            for c in in_flight(s, league_teams(s, team.league_id), datetime.now(UTC))
+            if c.status == "open"
+            for i in c.items
+            if i.get("type") == "ADD"
+        }
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     result = scan(reads, payload, league_id, espn_team_id, intel=intel, extra=watch)
+    fresh = [o for o in result["opportunities"] if (o.get("add") or "").lower() not in on_cards]
     return {
         "team": team_name,
         "week": result["week"],
-        "opportunities": result["opportunities"][:10],
+        "opportunities": fresh[:10],
         "scan_note": result.get("note"),
         "drop_candidates": result.get("drop_candidates", []),
         "roster": roster,
@@ -99,6 +118,8 @@ def personnel_context(slug: str) -> dict[str, Any]:
         "playbook": playbook,
         "owner_notes": notes,
         "owner_refused": refused,
+        "zero_slots": zero_slots,
+        "open_hole_cards": hole_cards,
     }
 
 
@@ -159,8 +180,27 @@ def roster_scan(slug: str, trigger: str | None = None) -> dict[str, Any]:
         }
     # Checked before the add is marked seen, so it can return with another drop.
     refusal = refused_drop(decision.drop, ctx["owner_refused"], ctx["roster"])
-    if refusal:
-        reason = f"the owner refused dropping {decision.drop} on {refusal['refused']}"
+    held = None
+    if decision.drop and not refusal:
+        from front_office.proposals.slot_fill import open_hole_cards
+
+        # Every open hole card, posted or not (one whose post failed goes out again as filed),
+        # read again now: one may have been filed while the Personnel Director decided.
+        with session_scope() as s:
+            wanted = decision.drop.strip().lower()
+            held = next(
+                (
+                    c
+                    for c in open_hole_cards(s, team_id, posted_only=False)
+                    if (c.get("drop") or "").lower() == wanted
+                ),
+                None,
+            )
+    if refusal or held:
+        if refusal:
+            reason = f"the owner refused dropping {decision.drop} on {refusal['refused']}"
+        else:  # one player is never the drop on two open cards (D62)
+            reason = f"{decision.drop} is the drop on open card #{held['proposal_id']}"
         record_personnel(
             slug,
             {

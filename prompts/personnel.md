@@ -30,6 +30,11 @@ the dropped player's injury status at the time. A rejection is the owner's answe
 card that drops a player listed there is not posted unless that injury status has changed since, so
 pick another drop or hold, and do not re-propose a rejected add without new evidence.
 
+`zero_slots` lists this week's starting slots that will score 0 (a bye, a ruling, an empty slot)
+with no one on our bench to fill them; `open_hole_cards` are the free-agent cards the system already
+posted for them, by rule. Those weeks are handled: your move is for the season. A card that drops a
+player named on a hole card is not posted, and an add already on one of our cards is not in the scan.
+
 Output: the decision, the horizon it serves, a confidence (0-100) that the move improves our chance
 to win the league, reasons as one line each with numbers, and one line per lens under `lenses`
 ("Role: ...", "Situation: ...", "Health: ...", "Schedule: ...", "Market: ...", "Fit: ..."). If you

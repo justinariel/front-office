@@ -13,6 +13,7 @@ from front_office.db.models import LeagueSnapshot, Projection
 from front_office.espn.snapshot import POSITION_LABELS
 
 BENCH, IR = 20, 21
+UNPLAYABLE_TAGS = ("OUT", "INJURY_RESERVE", "SUSPENSION")
 
 
 @dataclass
@@ -28,10 +29,34 @@ class RosterPlayer:
     lineup_locked: bool
     kickoff: datetime | None = None
     roster_locked: bool = False
+    # (D62) His NFL team has no game this period (mark_byes). A bye is a sure zero, not a
+    # missing number: the projection stays as ESPN sent it, and he is not playable.
+    on_bye: bool = False
+    # (D62) Set by news.verdicts.apply_to_players when the research, not ESPN, has him OUT:
+    # {"reason", "as_of"}, so a card can say where the OUT came from.
+    research_out: dict[str, Any] | None = None
 
     @property
     def playable(self) -> bool:
-        return self.injury_status not in ("OUT", "INJURY_RESERVE", "SUSPENSION") and self.slot != IR
+        return (
+            self.injury_status not in UNPLAYABLE_TAGS
+            and self.slot != IR
+            and not self.on_bye
+            and self.nfl_team != "FA"
+        )
+
+
+def mark_byes(players: list[RosterPlayer], bye_teams: set[str]) -> list[RosterPlayer]:
+    """Mark the players whose NFL team is on bye (D62) and return them. Only a player ESPN gives
+    no positive projection this week: a wrong schedule or a scoreboard abbreviation that does
+    not match can then never bench a player ESPN projects. The projection is left alone, so a
+    missing one is still stored as missing (DESIGN 7)."""
+    marked = []
+    for p in players:
+        if p.nfl_team in bye_teams and not (p.projection or 0) > 0:
+            p.on_bye = True
+            marked.append(p)
+    return marked
 
 
 def _weekly_projection(player: dict[str, Any], season: int, period: int) -> float | None:

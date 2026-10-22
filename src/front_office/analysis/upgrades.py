@@ -45,6 +45,16 @@ def clears_waivers_likelihood(pct_owned: float | None) -> str:
     return "will be claimed"
 
 
+# A drop a rival is likely to claim costs more than his projection: he is not coming back.
+CLAIM_PREMIUM = {"will be claimed": 30, "coin flip": 15}
+
+
+def drop_cost(season: float, pct_owned: float | None) -> float:
+    """What dropping a player gives up: his season projection, plus a premium when he is
+    unlikely to clear waivers back to us. The scan and the zero-slot drop share it (D62)."""
+    return season + CLAIM_PREMIUM.get(clears_waivers_likelihood(pct_owned), 0)
+
+
 def scan(
     reads: EspnReadClient,
     payload: dict[str, Any],
@@ -98,11 +108,10 @@ def scan(
         # drop candidate: lowest season value on the bench, preferring one we could get back
         drop_pool = [p for p in ours if p.slot == BENCH and p.position not in ("K", "D/ST")]
 
-        def drop_cost(p):
-            band = clears_waivers_likelihood(my_owned(p.player_id))
-            return my_season(p.player_id) + {"will be claimed": 30, "coin flip": 15}.get(band, 0)
+        def cost(p):
+            return drop_cost(my_season(p.player_id), my_owned(p.player_id))
 
-        drop = min(drop_pool, key=drop_cost, default=None)
+        drop = min(drop_pool, key=cost, default=None)
         starter_season = max((my_season(p.player_id) for p in starters), default=0.0)
         for e in pool:
             q = e["player"]

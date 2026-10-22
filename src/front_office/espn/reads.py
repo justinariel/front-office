@@ -39,8 +39,8 @@ class EspnReadClient:
         timeout: float | httpx.Timeout = 20.0,
         total_seconds: float | None = None,
     ):
-        """`timeout` bounds each phase (connect, each read); `total_seconds`, when set, bounds a
-        whole league read, since a body that trickles in never trips a per-read timeout (D59)."""
+        """`timeout` bounds each phase (connect, each read); `total_seconds`, when set, bounds
+        each whole read, since a body that trickles in never trips a per-read timeout (D59)."""
         self.base_url = base_url.rstrip("/")
         self.season = season
         self.cookies = cookies or {}
@@ -107,8 +107,6 @@ class EspnReadClient:
         limit: int = 40,
     ) -> list[dict[str, Any]]:
         """Free agents and waiver-pending players, most owned first (the kona_player_info view)."""
-        import json
-
         players: dict[str, Any] = {
             "filterStatus": {"value": ["FREEAGENT", "WAIVERS"]},
             "limit": limit,
@@ -116,39 +114,33 @@ class EspnReadClient:
         }
         if slot_ids:
             players["filterSlotIds"] = {"value": slot_ids}
-        r = self.http.get(
-            self.league_url(league_id),
-            params=[("view", "kona_player_info"), ("scoringPeriodId", str(scoring_period))],
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "application/json",
-                "X-Fantasy-Filter": json.dumps({"players": players}),
-            },
-        )
-        if r.status_code in (401, 403):
-            raise CookieError(f"ESPN returned {r.status_code} for free agents")
-        r.raise_for_status()
-        return r.json().get("players", [])
+        return self._players(league_id, scoring_period, players, "free agents")
 
     def player_entries(
         self, league_id: int, scoring_period: int, player_ids: list[int]
     ) -> list[dict[str, Any]]:
         """Current status for specific players: ONTEAM (with onTeamId), FREEAGENT, or WAIVERS."""
-        import json
+        flt = {"filterIds": {"value": player_ids}}
+        return self._players(league_id, scoring_period, flt, "player lookup")
 
-        r = self.http.get(
+    def _players(
+        self, league_id: int, scoring_period: int, flt: dict[str, Any], what: str
+    ) -> list[dict[str, Any]]:
+        """A kona_player_info read, streamed like the league read so its budget holds (D62)."""
+        status, data = self._get_json(
             self.league_url(league_id),
-            params=[("view", "kona_player_info"), ("scoringPeriodId", str(scoring_period))],
-            headers={
+            [("view", "kona_player_info"), ("scoringPeriodId", str(scoring_period))],
+            {
                 "User-Agent": USER_AGENT,
                 "Accept": "application/json",
-                "X-Fantasy-Filter": json.dumps({"players": {"filterIds": {"value": player_ids}}}),
+                "X-Fantasy-Filter": json.dumps({"players": flt}),
             },
         )
-        if r.status_code in (401, 403):
-            raise CookieError(f"ESPN returned {r.status_code} for player lookup")
-        r.raise_for_status()
-        return r.json().get("players", [])
+        if status in (401, 403):
+            raise CookieError(f"ESPN returned {status} for {what}")
+        if status >= 400:
+            raise EspnError(f"ESPN returned {status} for {what}")
+        return (data or {}).get("players", [])
 
     def probe(self, league_id: int) -> dict[str, Any]:
         """Cheapest authenticated read: settings only."""

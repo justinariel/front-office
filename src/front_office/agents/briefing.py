@@ -123,6 +123,12 @@ def _team_context(session, team: Team, since: datetime, tz: str) -> dict[str, An
         for p in roster
         if p.injury_status != "ACTIVE"
     ]
+    # Starting slots that will score 0 (a bye, a ruling, an empty slot), from the snapshot and
+    # the cached schedule, with the cards that fill them (D62). A bye is in no other list here.
+    from front_office.proposals.slot_fill import open_hole_cards, zero_slots_view
+
+    zero_slots = zero_slots_view(session, team, payload)
+    hole_cards = [c["proposal_id"] for c in open_hole_cards(session, team.id)]
     return {
         "team": team.team_name,
         "week": week,
@@ -142,6 +148,8 @@ def _team_context(session, team: Team, since: datetime, tz: str) -> dict[str, An
             for p in roster
         ],
         "flagged_players": flagged,
+        "zero_slots": zero_slots,
+        "hole_card_ids": hole_cards,
         "kickoffs_next_36h": today[:6],
         "news_since_last_briefing": news,
         "personnel_today": personnel_today(session, team.slug, tz),

@@ -284,3 +284,30 @@ def test_first_seen_line_survives_refreshes_so_a_move_is_visible():
     # A team whose first read had no line picks one up once the line appears.
     late = carry_first_seen({"NE": {"spread": 2.0, "over_under": 41.0}}, {"NE": {"spread": None}})
     assert late["NE"]["spread_first_seen"] == 2.0
+
+
+def test_byes_come_from_the_schedule_then_a_nearly_whole_kickoff_map(db, monkeypatch):
+    """D62: the bye week, or a filled-in game map with no game this week; without a schedule,
+    the teams missing from a kickoff map that holds most of the league; else unknown."""
+    from datetime import UTC, datetime
+
+    from front_office.agents.context import PRO_TEAMS
+    from front_office.analysis import intel
+    from front_office.db.session import set_setting
+
+    now = datetime.now(UTC).isoformat()
+    assert intel.bye_teams_or_none(db, 2026, 7, fetch=False) is None
+    league = [a for a in PRO_TEAMS.values() if a != "FA"]
+    set_setting(db, "kickoffs:2026:7", {"at": now, "map": {a: now for a in league[:20]}})
+    assert intel.bye_teams_or_none(db, 2026, 7, fetch=False) is None, "20 teams is not a week"
+    most = {a: now for a in league if a not in ("DET", "LAR")}
+    set_setting(db, "kickoffs:2026:7", {"at": now, "map": most})
+    assert intel.teams_on_bye(db, 2026, 7, fetch=False) == {"DET", "LAR"}
+    schedule = {
+        "DET": {"bye": 7, "opponents": {}},
+        "SEA": {"bye": 8, "opponents": {"6": "vs KC", "8": "@ LAR"}},  # no week-7 game
+        "KC": {"bye": 10, "opponents": {}},  # nothing filled in: not read as a bye
+        "GB": {"bye": 5, "opponents": {"6": "vs KC", "7": "@ DET"}},
+    }
+    set_setting(db, "pro_schedule:v2:2026", {"at": now, "value": schedule})
+    assert intel.teams_on_bye(db, 2026, 7, fetch=False) == {"DET", "SEA"}

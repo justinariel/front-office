@@ -24,6 +24,7 @@ SEASON_URL = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{s
 SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 PLAYOFF_WEEKS = (15, 16, 17)
 LAST_REGULAR_WEEK = 17
+NFL_REGULAR_WEEKS = 18  # a week with no game for a team inside these is its bye
 SLEEPER_TEAM = {"WAS": "WSH"}  # Sleeper abbreviations that differ from ESPN's
 _SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 
@@ -178,6 +179,50 @@ def pro_schedule(session: Any, season: int) -> dict[str, dict[str, Any]]:
     """The season's NFL schedule (fetch_pro_schedule), cached for a day. The key's v2 marks the
     PRO_TEAMS keying; entries stored before it used ESPN's mixed-case abbreviations."""
     return cached(session, f"pro_schedule:v2:{season}", 24, lambda: fetch_pro_schedule(season))
+
+
+# Kickoffs are the fallback for byes only when the week's map is nearly whole: a scoreboard read
+# that lists a few games would otherwise put most of the league on bye.
+MIN_KICKOFF_TEAMS = 26
+
+
+def bye_teams_or_none(
+    session: Any, season: int, period: int, *, fetch: bool = True
+) -> set[str] | None:
+    """NFL teams with no game this scoring period (D62), or None when no source can say.
+
+    From the season's schedule: the team's bye week, or a filled-in game map with no game this
+    week. Without a schedule, the teams missing from this week's cached kickoffs, when that map
+    holds most of the league. A team named here benches only players ESPN gives no positive
+    projection (projections.ingest.mark_byes), so a wrong entry cannot cost a real start.
+    `fetch=False` reads only what is cached, for a caller that must not wait on ESPN."""
+    from front_office.agents.context import PRO_TEAMS
+    from front_office.db.session import get_setting
+
+    if fetch:
+        schedule = pro_schedule(session, season)
+    else:
+        schedule = (get_setting(session, f"pro_schedule:v2:{season}") or {}).get("value") or {}
+    if schedule:
+        out = set()
+        for abbr, t in schedule.items():
+            weeks = {int(w) for w in (t.get("opponents") or {})}
+            if t.get("bye") == period or (
+                weeks and 1 <= period <= NFL_REGULAR_WEEKS and period not in weeks
+            ):
+                out.add(abbr)
+        return out
+    cached_ko = (get_setting(session, f"kickoffs:{season}:{period}") or {}).get("map") or {}
+    league = {abbr for abbr in PRO_TEAMS.values() if abbr != "FA"}
+    playing = league & {k.upper() for k in cached_ko}
+    if len(playing) >= MIN_KICKOFF_TEAMS:
+        return league - playing
+    return None
+
+
+def teams_on_bye(session: Any, season: int, period: int, *, fetch: bool = True) -> set[str]:
+    """bye_teams_or_none, with unknown read as no byes (the behaviour before D62)."""
+    return bye_teams_or_none(session, season, period, fetch=fetch) or set()
 
 
 def schedule_view(

@@ -6,6 +6,8 @@ import logging
 import threading
 from datetime import UTC, datetime
 
+import httpx
+
 from front_office.chat.surface import (
     ThreadExists,
     create_thread,
@@ -95,14 +97,15 @@ def post_decision_card(
     if not token:
         raise RuntimeError("FO_DISCORD_BOT_TOKEN is not set")
     # One card per proposal version, even when a failed run posts it again (D59).
-    message_id = post_message(
-        token,
-        channel_id,
-        card,
-        role=role,
-        components=decision_buttons(proposal_id, version),
-        nonce=f"card-{proposal_id}-{version}",
-    )
+    post = {
+        "role": role,
+        "components": decision_buttons(proposal_id, version),
+        "nonce": f"card-{proposal_id}-{version}",
+    }
+    try:
+        message_id = post_message(token, channel_id, card, **post)
+    except httpx.TransportError:  # it may have landed: its nonce returns that message (D62)
+        message_id = post_message(token, channel_id, card, **post)
     log_channel_post(channel_id, f"[card #{proposal_id}] {card}", role=role)
     thread_id = None
     try:  # the card is out; its detail thread is a bonus, and failing it must not repost it

@@ -17,6 +17,7 @@ from pydantic_ai import Agent
 from sqlalchemy import select
 
 from front_office.agents.base import load_prompt, role_model, run_recorded, web_search
+from front_office.analysis.intel import teams_on_bye
 from front_office.db.models import LeagueSnapshot, NewsItem, Team
 from front_office.db.session import session_scope
 from front_office.news.verdicts import UNAVAILABLE, latest_verdicts
@@ -48,14 +49,6 @@ def _agent() -> tuple[Agent, Any, str]:
     return agent, settings, prompt_hash
 
 
-def _teams_on_bye(session, season: int, period: int) -> set[str]:
-    """NFL teams on bye this scoring period, from the cached ESPN schedule; empty if unknown."""
-    from front_office.analysis.intel import pro_schedule
-
-    schedule = pro_schedule(session, season)
-    return {abbr for abbr, t in (schedule or {}).items() if t.get("bye") == period}
-
-
 def flagged_players(session) -> list[tuple[int, str, str, str, int]]:
     """(player_id, name, nfl_team, status, team_id) for rostered players worth a look: a status
     tag, or no projection, unless the player is healthy and the team is on bye (no game is why
@@ -74,7 +67,7 @@ def flagged_players(session) -> list[tuple[int, str, str, str, int]]:
             continue
         key = (int(snap.payload["seasonId"]), int(snap.payload["scoringPeriodId"]))
         if key not in byes:
-            byes[key] = _teams_on_bye(session, *key)
+            byes[key] = teams_on_bye(session, *key)
         rows += [(p, team.id, byes[key]) for p in roster_players(snap.payload, team.espn_team_id)]
     verdicts = latest_verdicts(session, [p.player_id for p, _, _ in rows])
     out = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -16,14 +17,26 @@ from front_office.db.session import get_setting
 from front_office.jobs.queue import URGENT, enqueue
 from front_office.proposals.binding import canonical_items, terms_hash
 
+ZERO_SLOT = "zero_slot"
 
-def open_proposal(session: Session, team_id: int, kind: str) -> Proposal | None:
-    return session.execute(
-        select(Proposal)
-        .where(Proposal.team_id == team_id, Proposal.kind == kind, Proposal.status == "open")
-        .order_by(Proposal.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+
+def open_proposal(
+    session: Session, team_id: int, kind: str, *, origin: str | None = None, key: str | None = None
+) -> Proposal | None:
+    """The team's open card of this kind. A zero-slot card (D62) is its own line: it is found
+    only by its hole's key, and every other caller sees past it, so a hole card and the
+    Personnel Director's add/drop never supersede each other."""
+    query = select(Proposal).where(
+        Proposal.team_id == team_id, Proposal.kind == kind, Proposal.status == "open"
+    )
+    if origin == ZERO_SLOT:
+        query = query.where(
+            Proposal.origin == ZERO_SLOT,
+            Proposal.sources[0]["zero_slot"]["key"].astext == key,
+        )
+    else:
+        query = query.where(Proposal.origin != ZERO_SLOT)
+    return session.execute(query.order_by(Proposal.id.desc()).limit(1)).scalar_one_or_none()
 
 
 def create_or_supersede(
@@ -42,15 +55,20 @@ def create_or_supersede(
     confidence: dict[str, Any] | None = None,
     force: bool = False,
     read_at: datetime | None = None,
-) -> tuple[Proposal, str]:
-    """Return (proposal, outcome) where outcome is 'unchanged', 'created', 'superseded' or
-    'stale'.
+    supersede_key: str | None = None,
+    settled: Callable[[Session], bool] | None = None,
+) -> tuple[Proposal | None, str]:
+    """Return (proposal, outcome) where outcome is 'unchanged', 'created', 'superseded',
+    'stale' or 'settled'.
 
     force supersedes an open card even when the items match: the same moves can come with a
     different recommendation (the Head Coach backing them, or dissenting). `read_at` is when the
     ESPN read behind these items was made: an open card from a newer read stands ('stale'), so a
     general-lane card that spent a minute with the Head Coach cannot replace the kickoff card
-    that benched a starter ruled out meanwhile (D59)."""
+    that benched a starter ruled out meanwhile (D59). `supersede_key` names the hole a
+    zero-slot card is for; `settled`, run under the lock in this transaction, returns True when
+    the card must not be made after all (another worker carded the hole first, or the owner
+    decided meanwhile): then (None, 'settled') (D62)."""
     # Serialize creators for one team and kind until this transaction commits: a status check
     # and a note-triggered lineup run can land together, and each must see the other's card.
     # The two-key form keeps clear of the executor's single-key account locks.
@@ -58,7 +76,9 @@ def create_or_supersede(
         text("select pg_advisory_xact_lock(:team, hashtext(:kind))"),
         {"team": team_id, "kind": kind},
     )
-    existing = open_proposal(session, team_id, kind)
+    if settled is not None and settled(session):
+        return None, "settled"
+    existing = open_proposal(session, team_id, kind, origin=origin, key=supersede_key)
     # A card past its expiry is never the current one, even with the same moves (next week's,
     # or a later window's): it is superseded and the new version posted (D59).
     current = existing is not None and existing.expires_at > datetime.now(UTC)
