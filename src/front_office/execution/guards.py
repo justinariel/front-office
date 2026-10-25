@@ -10,6 +10,12 @@ from sqlalchemy.orm import Session
 from front_office.db.models import Execution
 from front_office.db.session import get_setting
 
+# An execution that may have reached ESPN and is not yet known to have: it blocks later moves
+# on its team until it settles.
+UNSETTLED = ("intent_persisted", "sent", "uncertain")
+# One that has sent nothing yet: its job is still to run, or ended before the send (D64).
+NOT_SENT = ("queued", "claimed", "locked")
+
 
 def guard_reason(session: Session, account_id: int) -> str | None:
     if get_setting(session, "kill_switch", False):
@@ -42,7 +48,7 @@ def conflicting_execution(
         select(Execution).where(
             Execution.team_id == team_id,
             Execution.id != exclude_id,
-            Execution.state.in_(("intent_persisted", "sent", "uncertain")),
+            Execution.state.in_(UNSETTLED),
         )
     ).scalars()
     for ex in rows:

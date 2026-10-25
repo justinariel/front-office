@@ -495,3 +495,227 @@ def test_an_ambiguous_execution_is_reported_once(world, monkeypatch):
     assert executor.reconcile(stuck) == {"verdict": "ambiguous"}
     assert executor.reconcile(stuck) == {"verdict": "ambiguous"}
     assert len(said) == 1 and f"!settle {stuck} applied" in said[0]
+
+
+# ---- D64: settled for good, by whoever settles it first --------------------------------------
+
+
+def _stalled(ex_id, ago=timedelta(minutes=10)):
+    """Its worker died running the execute job: the lease ran out and reclaim stalled it."""
+    with session_scope() as s:
+        for job in s.query(Job).filter(Job.kind == "execute"):
+            if job.payload["execution_id"] == ex_id:
+                job.status, job.lease_expires_at = "stalled", datetime.now(UTC) - ago
+                job.last_error = "lease expired"
+
+
+def _job(ex_id, kind="execute"):
+    with session_scope() as s:
+        return next(
+            (j.status, j.finished_at, j.last_error)
+            for j in s.query(Job).filter(Job.kind == kind)
+            if j.payload["execution_id"] == ex_id
+        )
+
+
+def test_a_stalled_job_is_closed_once_its_execution_is_settled(world, monkeypatch):
+    from front_office.jobs.scheduler import enqueue_stuck_reconciles
+
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    stuck = _approved_execution(world)
+    _stuck(stuck)
+    _stalled(stuck)
+    assert enqueue_stuck_reconciles() == 1
+    assert _job(stuck)[0] == "stalled", "still unsettled: the alert stands"
+    _apply([executor.LineupMove(A, 2, 20), executor.LineupMove(B, 20, 2)])
+    assert executor.reconcile(stuck) == {"verdict": "applied"}
+    status, finished, error = _job(stuck)
+    assert status == "failed" and finished < datetime.now(UTC) - timedelta(minutes=9)
+    assert error.endswith(f"execution {stuck} is verified now")
+    # One settled before this change (as #171 was) is closed by the sweep.
+    other = _approved_execution(world)
+    _stalled(other)
+    with session_scope() as s:
+        s.get(Execution, other).state = "verified"
+    enqueue_stuck_reconciles()
+    assert _job(other)[0] == "failed"
+
+
+def test_an_owner_settling_during_a_reconcile_is_not_overwritten(world, monkeypatch):
+    said = []
+    monkeypatch.setattr(executor, "post_ops", lambda line: said.append(line))
+    stuck = _approved_execution(world)
+    _stuck(stuck)
+    _apply([executor.LineupMove(A, 2, 20)])  # half of it: ambiguous
+    replies = []
+
+    def owner_settles_meanwhile(_):
+        if not replies:
+            replies.append(executor.settle_by_hand(stuck, True))
+
+    monkeypatch.setattr(executor.time, "sleep", owner_settles_meanwhile)
+    assert executor.reconcile(stuck) == {"verdict": "ambiguous", "skipped": "verified"}
+    assert replies[0].startswith(f"execution {stuck} settled as applied")
+    assert _state(stuck)[0] == "verified" and said == [], "the owner's word stands"
+
+
+def test_a_move_that_never_applied_is_not_applied_after_its_player_locks(world, monkeypatch):
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    stuck = _approved_execution(world)
+    _stuck(stuck)
+    team = next(t for t in FakeReads.payload["teams"] if t["id"] == 1)
+    for e in team["roster"]["entries"]:
+        if e["playerId"] == A:
+            e["playerPoolEntry"]["lineupLocked"] = True  # the game kicked off
+    assert executor.reconcile(stuck) == {"verdict": "not_applied"}
+    assert _jobs("lineup_proposal") == [f"lineup_proposal:tt:after-exec-{stuck}"]
+
+
+def _card_for(world, kind, items, origin="agent"):
+    with session_scope() as s:
+        p, _ = create_or_supersede(
+            s,
+            team_id=world["team"],
+            kind=kind,
+            scoring_period=2,
+            items=items,
+            reasoning="**Decision: add**",
+            expected_gain=1.0,
+            sources=[{"source": "espn_snapshot", "snapshot_id": world["snap"]}],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            report_id=None,
+            origin=origin,
+        )
+        p.discord_message_id = 5
+        out = decide(
+            s,
+            proposal_id=p.id,
+            version=1,
+            decision="approve",
+            user_id=OWNER,
+            owner_id=OWNER,
+            message_id=1,
+        )
+        return out.execution_id
+
+
+ADD_DROP = [
+    {"type": "ADD", "player_id": 9999, "name": "New Guy"},
+    {"type": "DROP", "player_id": A, "name": "Runner Two"},
+]
+
+
+def test_the_owners_word_gets_the_follow_ups_a_reconciliation_would(world):
+    from front_office.proposals.service import ZERO_SLOT
+
+    with session_scope() as s:
+        set_setting(s, "execution_mode:add_drop", "live")
+        set_setting(s, "execution_mode:waiver", "live")
+    hole = _card_for(world, "add_drop", ADD_DROP, origin=ZERO_SLOT)
+    _stuck(hole, state="uncertain")
+    executor.settle_by_hand(hole, True)
+    assert _jobs("lineup_start") == [f"lineup_start:tt:after-add-{hole}"], "the add is started"
+    claim = _card_for(world, "waiver", ADD_DROP)
+    _stuck(claim, state="uncertain")
+    out = executor.settle_by_hand(claim, True)
+    assert "followed until the league's waiver run" in out
+    assert _state(claim)[0] == "pending_waiver" and _jobs("waiver_result")
+
+
+def test_a_blocked_add_drop_names_the_settle_and_is_told_when_it_is_free(world, monkeypatch):
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    edits = []
+    monkeypatch.setattr(executor, "update_card", lambda ch, msg, text_: edits.append(text_))
+    with session_scope() as s:
+        set_setting(s, "execution_mode:add_drop", "live")
+        s.get(Team, world["team"]).discord_channel_id = 7
+    first = _approved_execution(world)
+    _stuck(first)
+    _apply([executor.LineupMove(A, 2, 20)])  # half of it: ambiguous
+    assert executor.reconcile(first) == {"verdict": "ambiguous"}
+    second = _card_for(world, "add_drop", ADD_DROP)
+    assert executor.run_execution(second, "tok-2") == {"failed": "blocked", "blocker": first}
+    assert f"`!settle {first} applied`" in edits[-1]
+    assert "ask the GM to card this move again" in edits[-1]
+    executor.settle_by_hand(first, False)
+    assert "settled now" in edits[-1] and "ask the GM to card it again" in edits[-1]
+    assert f"lineup_proposal:tt:after-blocker-{first}" not in _jobs("lineup_proposal")
+
+
+def test_an_execution_its_job_left_before_the_send_is_failed_and_recarded(world):
+    from front_office.jobs.scheduler import enqueue_stuck_reconciles
+
+    ex_id = _approved_execution(world)
+    with session_scope() as s:
+        ex = s.get(Execution, ex_id)
+        ex.state, ex.owner_token = "locked", "tok-dead"
+        ex.started_at = datetime.now(UTC) - timedelta(minutes=10)
+        s.query(Job).filter(Job.kind == "execute").update(
+            {"status": "running", "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1)}
+        )
+    assert enqueue_stuck_reconciles() == 0, "its job is still working on it"
+    _stalled(ex_id)
+    assert enqueue_stuck_reconciles() == 1
+    state, record = _state(ex_id)
+    assert state == "failed" and record == {"reason": "abandoned", "was": "locked"}
+    assert not executor._set_state(ex_id, "tok-dead", state="locked"), "a zombie cannot go on"
+    assert _jobs("lineup_proposal") == [f"lineup_proposal:tt:after-exec-{ex_id}"]
+    assert _job(ex_id)[0] == "failed"
+    with session_scope() as s:
+        assert s.get(Proposal, _proposal_of(s, ex_id)).status == "stale"
+
+
+def test_a_lock_timeout_says_so_on_the_card_and_recards(world, monkeypatch):
+    from sqlalchemy import text
+
+    from front_office.db.session import get_engine
+
+    edits = []
+    monkeypatch.setattr(executor, "update_card", lambda ch, msg, text_: edits.append(text_))
+    monkeypatch.setattr(executor, "LOCK_WAIT_SECONDS", 0)
+    with session_scope() as s:
+        s.get(Team, world["team"]).discord_channel_id = 7
+        account_id = s.query(EspnAccount).one().id
+    ex_id = _approved_execution(world)
+    with session_scope() as s:
+        s.get(Proposal, _proposal_of(s, ex_id)).discord_message_id = 5
+    with get_engine().connect() as other:
+        other.execute(text("select pg_advisory_lock(:k)"), {"k": account_id})
+        assert executor.run_execution(ex_id, "tok") == {"failed": "lock_timeout"}
+        other.execute(text("select pg_advisory_unlock(:k)"), {"k": account_id})
+    assert "Nothing was sent; a fresh card follows if still useful." in edits[-1]
+    assert _jobs("lineup_proposal") == [f"lineup_proposal:tt:after-exec-{ex_id}"]
+
+
+def test_settle_waits_for_an_execution_still_being_sent(world):
+    sending = _approved_execution(world)
+    with session_scope() as s:
+        s.get(Execution, sending).state = "sent"
+        s.query(Job).filter(Job.kind == "execute").update(
+            {"status": "running", "lease_expires_at": datetime.now(UTC) + timedelta(minutes=1)}
+        )
+    assert executor.settle_by_hand(sending, True).endswith(
+        "is still being sent; its result comes in a minute"
+    )
+    assert _state(sending)[0] == "sent"
+
+
+def test_a_claim_settled_by_the_owner_is_followed_to_its_loss(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:waiver", "live")
+    claim = _card_for(world, "waiver", ADD_DROP)
+    _stuck(claim, state="uncertain")
+    FakeReads.payload.setdefault("transactions", []).append(
+        {
+            "id": "claim-9",
+            "type": "WAIVER",
+            "status": "PENDING",
+            "teamId": 1,
+            "items": [{"type": "ADD", "playerId": 9999}, {"type": "DROP", "playerId": A}],
+        }
+    )
+    executor.settle_by_hand(claim, True)
+    assert executor.waiver_result(claim) == {"pending": True, "checks": 1}
+    FakeReads.payload["transactions"][-1]["status"] = "FAILED"  # the waiver run went against us
+    assert executor.waiver_result(claim) == {"won": False, "status": "FAILED"}
+    assert _state(claim)[0] == "waiver_lost"

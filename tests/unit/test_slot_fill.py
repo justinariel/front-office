@@ -1658,3 +1658,43 @@ def test_the_owners_own_drop_is_posted_over_an_unseen_hole_card(world, monkeypat
         owner_named=True,
     )
     assert out["ok"] is True, out
+
+
+def _blocker(state: str = "uncertain") -> int:
+    """An earlier execution on the team that never settled; with no request on record it is in
+    the way of every move."""
+    with session_scope() as s:
+        t = s.execute(select(Team).where(Team.slug == "mambas")).scalar_one()
+        ex = Execution(
+            team_id=t.id,
+            account_id=t.account_id,
+            authorization_kind="exact_move",
+            authorization_ref=999999,
+            idempotency_key="exec:blocker",
+            state=state,
+            mode="live",
+        )
+        s.add(ex)
+        s.flush()
+        return ex.id
+
+
+def test_a_blocked_hole_card_waits_then_comes_back_with_the_add_approved(world, monkeypatch):
+    _live(monkeypatch)
+    _fill()
+    [card] = _cards()
+    blocker = _blocker()
+    ex_id = _approve(card.id)
+    assert executor.run_execution(ex_id, "tok") == {"failed": "blocked", "blocker": blocker}
+    assert FakeWrites.calls == 0 and _cards()[0].status == "stale"
+    out = _fill()
+    assert out["holes"][0]["kind"] == "waiting" and len(_cards()) == 1, "held, not re-carded"
+    assert "waits on an earlier move" in slot_fill.outcome_line(out["holes"][0])
+    with session_scope() as s:
+        s.get(Execution, blocker).state = "verified"
+    assert _fill()["holes"][0]["kind"] == "card"
+    first, second = _cards()
+    assert slot_fill.card_add(second) == slot_fill.card_add(first), "the add the owner approved"
+    _set(second.id, status="stale")  # the add was taken this time
+    _fill()
+    assert len(_cards()) == 3, "the blocked card did not use up a chain"
