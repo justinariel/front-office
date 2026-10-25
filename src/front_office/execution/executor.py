@@ -275,14 +275,22 @@ def _pending_claim(
 ) -> dict[str, Any] | None:
     """The league's PENDING WAIVER transaction matching our items, if any."""
     payload = reads.league(league_id, views=("mSettings", "mTransactions2"))
+    return _claim_in(payload, espn_team_id, add_id, drop_id)
+
+
+def _claim_in(
+    payload: dict[str, Any], espn_team_id: int, add_id: int | None, drop_id: int | None
+) -> dict[str, Any] | None:
+    """Our WAIVER transaction with these items in a league read, a pending one first."""
+    found = []
     for tx in payload.get("transactions", []):
         if tx.get("type") != "WAIVER" or tx.get("teamId") != espn_team_id:
             continue
         adds = {i["playerId"] for i in tx.get("items", []) if i.get("type") == "ADD"}
         drops = {i["playerId"] for i in tx.get("items", []) if i.get("type") == "DROP"}
         if add_id in adds and (drop_id is None or drop_id in drops):
-            return tx
-    return None
+            found.append(tx)
+    return next((t for t in found if t.get("status") == "PENDING"), found[0] if found else None)
 
 
 def _bid(proposal: Proposal) -> int | None:
@@ -849,6 +857,7 @@ def reconcile(execution_id: int) -> dict[str, Any]:
         team_db_id, proposal_id = team.id, proposal.id
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     verdicts = []
+    claim = None
     for _ in range(2):
         payload = reads.league(league_id)
         if kind == "lineup":
@@ -880,6 +889,9 @@ def reconcile(execution_id: int) -> dict[str, Any]:
             "at": datetime.now(UTC).isoformat(),
         }
         if verdict in ("applied", "not_applied"):
+            if verdict == "applied" and kind == "waiver" and claim:
+                # waiver_result follows the claim by its id
+                ex.readback = {**(ex.readback or {}), "claim_id": claim.get("id")}
             _settle(session, ex, p, t, verdict == "applied", by_owner=False)
         else:
             first = ex.state != "uncertain" or not ex.reconciliation.get("told")
@@ -980,7 +992,10 @@ def waiver_result(execution_id: int) -> dict[str, Any]:
     reads = EspnReadClient(settings.espn_reads_base, settings.season, cookies)
     payload = reads.league(league_id, views=("mSettings", "mTransactions2", "mTeam", "mRoster"))
     roster = {p.player_id for p in roster_players(payload, espn_team_id)}
-    tx = next((t for t in payload.get("transactions", []) if t.get("id") == claim_id), None)
+    if claim_id is None:  # settled by the owner's !settle: found by its items (D64)
+        tx = _claim_in(payload, espn_team_id, add_id, drop_id)
+    else:
+        tx = next((t for t in payload.get("transactions", []) if t.get("id") == claim_id), None)
     status = tx.get("status") if tx else None
     with session_scope() as session:
         ex = session.get(Execution, execution_id)
@@ -991,6 +1006,8 @@ def waiver_result(execution_id: int) -> dict[str, Any]:
             "result_checks": attempts,
             "last_status": status,
         }
+        if claim_id is None and tx is not None:  # kept, so an older claim is never matched
+            ex.readback = {**(ex.readback or {}), "claim_id": tx.get("id")}
         if status == "EXECUTED" or (add_id in roster and status != "PENDING"):
             ex.state, ex.finished_at, p.status = "verified", datetime.now(UTC), "executed"
             _card(t, p, "✅ Claim won. The player is on our roster.")

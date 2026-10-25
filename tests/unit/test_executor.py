@@ -698,3 +698,24 @@ def test_settle_waits_for_an_execution_still_being_sent(world):
         "is still being sent; its result comes in a minute"
     )
     assert _state(sending)[0] == "sent"
+
+
+def test_a_claim_settled_by_the_owner_is_followed_to_its_loss(world):
+    with session_scope() as s:
+        set_setting(s, "execution_mode:waiver", "live")
+    claim = _card_for(world, "waiver", ADD_DROP)
+    _stuck(claim, state="uncertain")
+    FakeReads.payload.setdefault("transactions", []).append(
+        {
+            "id": "claim-9",
+            "type": "WAIVER",
+            "status": "PENDING",
+            "teamId": 1,
+            "items": [{"type": "ADD", "playerId": 9999}, {"type": "DROP", "playerId": A}],
+        }
+    )
+    executor.settle_by_hand(claim, True)
+    assert executor.waiver_result(claim) == {"pending": True, "checks": 1}
+    FakeReads.payload["transactions"][-1]["status"] = "FAILED"  # the waiver run went against us
+    assert executor.waiver_result(claim) == {"won": False, "status": "FAILED"}
+    assert _state(claim)[0] == "waiver_lost"
