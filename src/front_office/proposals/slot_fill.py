@@ -30,6 +30,7 @@ from front_office.analysis.intel import NFL_REGULAR_WEEKS, bye_teams_or_none
 from front_office.db.models import Approval, EspnAccount, Execution, Proposal, Team
 from front_office.db.session import get_setting, session_scope, set_setting
 from front_office.espn.reads import EspnReadClient
+from front_office.execution.guards import UNSETTLED
 from front_office.jobs.queue import URGENT, enqueue
 from front_office.news.kickoff import READ_BUDGET_SECONDS, READ_TIMEOUT
 from front_office.optimizer.lineup import optimize
@@ -43,6 +44,10 @@ log = logging.getLogger(__name__)
 IN_FLIGHT = ("open", "approved", "pending")  # cards that may still change a roster
 RETRY = frozenset({"stale", "not_applied", "rejected_by_espn"})  # voided by ESPN or the market
 MAX_CHAINS = 2
+# An approved card that never reached ESPN: an earlier move on the team was unsettled, or its
+# job ended before the send, or the account lock never came. Nothing declined its add, and its
+# chain is not used up (D64).
+NOT_TRIED = frozenset({"blocked", "abandoned", "lock_timeout"})
 FIRST_PASS_HOUR = 10  # Wednesday, after the league's waiver run, when the pool is settled
 FIRST_PASS_CUTOFF = 22  # a hole whose deadline comes before Wednesday 22:00 is carded at once
 QUIET_START, QUIET_END = 22, 7
@@ -189,7 +194,7 @@ def keyed_cards(session, team_id: int, state: State) -> list[Proposal]:
 
 @dataclass
 class Ledger:
-    state: str  # new | open | settled | retry | structural
+    state: str  # new | open | settled | retry | structural | waiting
     latest: Proposal | None = None
     chains: int = 0
     adds: set[int] = field(default_factory=set)
@@ -223,13 +228,23 @@ def structural(messages: list[str]) -> bool:
     return any(STRUCTURAL.search(m) and not ROSTER_FULL.search(m) for m in messages)
 
 
+def _unsettled(session, execution_id: int) -> bool:
+    ex = session.get(Execution, int(execution_id))
+    return ex is not None and ex.state in UNSETTLED
+
+
 def ledger_for(session, cards: list[Proposal], now: datetime, posts: bool = False) -> Ledger:
     """Where a hole stands, from its cards (one hole's, oldest first). `posts`: cards go to
     Discord, so one with no message there is one the owner never saw."""
     if not cards:
         return Ledger("new")
     latest = cards[-1]
-    chains = len({c.proposal_key for c in cards})
+    untried = {
+        c.proposal_key
+        for c in cards
+        if c.status == "stale" and _reconciliation(session, c).get("reason") in NOT_TRIED
+    }
+    chains = len({c.proposal_key for c in cards} - untried)
     adds = {a for a in (card_add(c) for c in cards) if a}
     seen = sum(
         1 for c in cards[:-1] if c.proposal_key == latest.proposal_key and c.discord_message_id
@@ -246,10 +261,14 @@ def ledger_for(session, cards: list[Proposal], now: datetime, posts: bool = Fals
         state = "new"  # the slot was filled, then emptied again: the zero is back
     elif status in RETRY:
         said = _refusal(session, latest) if status == "rejected_by_espn" else []
+        record = _reconciliation(session, latest) if status == "stale" else {}
         keep_add = any(ROSTER_FULL.search(m) for m in said) or (
-            status == "stale" and _reconciliation(session, latest).get("reason") == "add_blocked"
+            record.get("reason") in NOT_TRIED | {"add_blocked"}
         )
-        if structural(said):
+        blocker = record.get("blocker") if record.get("reason") == "blocked" else None
+        if blocker is not None and _unsettled(session, blocker):
+            state = "waiting"  # approved, and held until the move in its way settles (D64)
+        elif structural(said):
             state = "structural"
         else:
             state = "retry" if chains < MAX_CHAINS else "settled"
@@ -630,6 +649,7 @@ def outcome_line(o: dict[str, Any]) -> str:
         "shadow": f"Card #{n} ({add}) was approved in shadow mode; nothing was sent.",
         "executed": f"Card #{n} ({add}) went through.",
         "failed": f"Card #{n} ({add}) did not go through.",
+        "waiting": f"Card #{n} ({add}) is approved and waits on an earlier move on this team.",
         "withdrawn": f"Card #{n} ({add}) was withdrawn: the slot was filled.",
         "none": "No free agent can fill it before kickoff.",
         "wednesday": "The free-agent card comes Wednesday after waivers.",
@@ -770,6 +790,8 @@ def _fill(
             outcomes.append({**base, "kind": "locked" if h.locked else "too_late"})
         elif led.state == "settled":
             outcomes.append({**base, **settled_outcome(led)})
+        elif led.state == "waiting":
+            outcomes.append({**base, **settled_outcome(led), "kind": "waiting"})
         elif led.state == "structural":
             msg = "; ".join(_refusal_text(led.latest))
             _note(

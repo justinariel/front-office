@@ -9,11 +9,18 @@ from apscheduler.executors.pool import ThreadPoolExecutor as APThreadPoolExecuto
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 
 from front_office.db.models import Job, Team
 from front_office.db.session import session_scope
-from front_office.jobs.queue import BACKGROUND, NORMAL, URGENT, enqueue, occurrence_key
+from front_office.jobs.queue import (
+    BACKGROUND,
+    EXECUTION_KINDS,
+    NORMAL,
+    URGENT,
+    enqueue,
+    occurrence_key,
+)
 from front_office.settings import get_settings
 
 log = logging.getLogger(__name__)
@@ -207,30 +214,51 @@ STUCK_AFTER = timedelta(minutes=5)  # an execution's own job reads back within a
 def enqueue_stuck_reconciles(now: datetime | None = None) -> int:
     """An unsettled execution blocks every later move on its team (D63). One left mid-send
     (its worker died, or its read-back failed before D63) is read back from ESPN once no job
-    is working on it; an uncertain one is read again each hour. Returns how many were queued."""
+    is working on it; an uncertain one is read again each hour. One left before the send (its
+    job ended with nothing sent) is failed and its card says so, and a job a dead worker left
+    'stalled' is closed once its execution is settled (D64). Returns how many it acted on."""
     from front_office.db.models import Execution
+    from front_office.execution.executor import abandon, close_stalled
+    from front_office.execution.guards import NOT_SENT, UNSETTLED
 
     now = now or datetime.now(UTC)
     queued = 0
+    dropped: list[int] = []
     with session_scope() as session:
         rows = session.execute(
-            select(Execution).where(Execution.state.in_(("intent_persisted", "sent", "uncertain")))
+            select(Execution).where(Execution.state.in_(UNSETTLED + NOT_SENT))
         ).scalars()
         for ex in rows.all():
-            since = ex.sent_at or ex.intent_persisted_at or ex.started_at
+            jobs = (
+                session.execute(
+                    select(Job).where(
+                        Job.kind.in_(EXECUTION_KINDS),
+                        Job.payload["execution_id"].as_integer() == ex.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if any(
+                j.status == "queued"
+                or (
+                    j.status == "running"
+                    and j.lease_expires_at is not None
+                    and j.lease_expires_at > now
+                )
+                for j in jobs
+            ):
+                continue
+            since = (
+                ex.sent_at
+                or ex.intent_persisted_at
+                or ex.started_at
+                or max((j.created_at for j in jobs), default=None)
+            )
             if since is None or now - since < STUCK_AFTER:
                 continue
-            working = session.execute(
-                select(Job.id).where(
-                    Job.kind.in_(("execute", "reconcile")),
-                    Job.payload["execution_id"].as_integer() == ex.id,
-                    or_(
-                        Job.status == "queued",
-                        and_(Job.status == "running", Job.lease_expires_at > now),
-                    ),
-                )
-            ).first()
-            if working:
+            if ex.state in NOT_SENT:
+                dropped.append(ex.id)
                 continue
             every = f"{now:%Y%m%dT%H}" if ex.state == "uncertain" else f"{now:%Y%m%dT%H%M}"
             if enqueue(
@@ -242,6 +270,22 @@ def enqueue_stuck_reconciles(now: datetime | None = None) -> int:
                 max_attempts=1,
             ):
                 queued += 1
+        stalled = session.execute(
+            select(Job).where(Job.status == "stalled", Job.kind.in_(EXECUTION_KINDS))
+        ).scalars()
+        for job in stalled.all():
+            ex_id = (job.payload or {}).get("execution_id")
+            ex = session.get(Execution, int(ex_id)) if ex_id is not None else None
+            if ex is None:
+                job.status, job.finished_at = "failed", job.lease_expires_at or now
+            elif ex.state not in UNSETTLED + NOT_SENT:
+                close_stalled(session, ex.id, ex.state)
+    for ex_id in dropped:
+        try:
+            if "abandoned" in abandon(ex_id):
+                queued += 1
+        except Exception:  # noqa: BLE001 - one bad row must not keep the rest stuck
+            log.exception("could not fail abandoned execution %s", ex_id)
     return queued
 
 
