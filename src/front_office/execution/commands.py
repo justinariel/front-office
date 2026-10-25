@@ -26,7 +26,10 @@ CATEGORIES = ("lineup", "add_drop", "waiver")
 # !reset waits this long for a turn that is finishing, then declines (it never waits out a turn).
 RESET_WAIT_SECONDS = 5
 
-HELP = "Commands: !status, !health, !kill on|off, !mode <category> <shadow|live>, !propose, !reset"
+HELP = (
+    "Commands: !status, !health, !kill on|off, !mode <category> <shadow|live>, !propose, !reset, "
+    "!reconcile <execution>, !settle <execution> applied|not_applied"
+)
 
 
 def _reset(channel_id: int | None) -> str:
@@ -80,11 +83,30 @@ def owner_command(text: str, channel_id: int | None = None) -> str:
                 .all()
             )
             age = int((datetime.now(UTC) - hb.last_beat_at).total_seconds()) if hb else None
+            named = ", ".join(f"#{e.id} {e.state}" for e in unsettled[:5])
             return (
                 f"kill switch {'ON' if s.get('kill_switch') else 'off'} · {modes} · "
                 f"heartbeat {age}s ago · open cards {len(open_props)} · "
-                f"unsettled executions {len(unsettled)}"
+                f"unsettled executions {len(unsettled)}" + (f" ({named})" if named else "")
             )
+        if cmd == "reconcile" and len(args) == 1 and args[0].lstrip("#").isdigit():
+            from front_office.execution.executor import queue_reconcile
+
+            execution_id = int(args[0].lstrip("#"))
+            if session.get(Execution, execution_id) is None:
+                return f"no execution {execution_id}"
+            queue_reconcile(session, execution_id, "owner")
+            return f"checking execution {execution_id} against ESPN now"
+        if (
+            cmd == "settle"
+            and len(args) == 2
+            and args[0].lstrip("#").isdigit()
+            and args[1] in ("applied", "not_applied")
+        ):
+            from front_office.execution.executor import settle_by_hand
+
+            session.commit()  # its own transaction, with the execution's row lock
+            return settle_by_hand(int(args[0].lstrip("#")), args[1] == "applied")
         if cmd == "health":
             return health(session)
         if cmd == "kill" and args and args[0] in ("on", "off"):

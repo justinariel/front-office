@@ -74,6 +74,39 @@ def _set_state(execution_id: int, owner_token: str, **values) -> bool:
         return res.rowcount == 1
 
 
+def queue_reconcile(session, execution_id: int, why: str, run_at: datetime | None = None) -> None:
+    """Read an unsettled execution back from ESPN (D63). Keyed per execution and minute, so
+    the callers that notice it in the same minute queue it once."""
+    enqueue(
+        session,
+        "reconcile",
+        {"execution_id": execution_id},
+        idempotency_key=f"reconcile:{execution_id}:{why}-{datetime.now(UTC):%Y%m%dT%H%M}",
+        priority=URGENT,
+        run_at=run_at or datetime.now(UTC),
+        max_attempts=1,
+    )
+
+
+def _wake_blocked(session, team: Team, execution_id: int) -> None:
+    """Once an execution settles, the cards it blocked come back fresh (D63): a lineup run,
+    whose inline fill also re-cards a hole."""
+    blocked = session.execute(
+        select(Execution.id).where(
+            Execution.team_id == team.id,
+            Execution.reconciliation["blocker"].as_integer() == execution_id,
+        )
+    ).first()
+    if blocked:
+        enqueue(
+            session,
+            "lineup_proposal",
+            {"slug": team.slug, "scheduled": False},
+            idempotency_key=f"lineup_proposal:{team.slug}:after-blocker-{execution_id}",
+            priority=URGENT,
+        )
+
+
 def _card(team: Team, proposal: Proposal, text_: str) -> None:
     if team.discord_channel_id and proposal.discord_message_id:
         head = (proposal.reasoning or "").split("\n")[0]
@@ -384,6 +417,33 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
                 if why_not.startswith("Not sent"):
                     _refill(session, p, t, execution_id)
             return {"failed": "no_longer_needed"}
+        if problems and conflict:
+            # An earlier move on this team is not settled: a fresh card now would be blocked
+            # the same way. Its check runs now, and the card comes back once it settles (D63).
+            _set_state(
+                execution_id,
+                job_token,
+                state="failed",
+                reconciliation={
+                    "reason": "blocked",
+                    "blocker": conflict.id,
+                    "problems": problems,
+                },
+                finished_at=datetime.now(UTC),
+            )
+            with session_scope() as session:
+                p = session.get(Proposal, proposal_id)
+                p.status = "stale"
+                t = session.get(Team, team_db_id)
+                _card(
+                    t,
+                    p,
+                    f"Not executed: execution {conflict.id}, an earlier move on this team, is "
+                    f"not settled yet ({conflict.state}). Checking it against ESPN now; a fresh "
+                    "card follows once it is settled.",
+                )
+                queue_reconcile(session, conflict.id, "blocker")
+            return {"failed": "blocked", "blocker": conflict.id}
         if problems:
             _set_state(
                 execution_id,
@@ -486,34 +546,49 @@ def run_execution(execution_id: int, job_token: str) -> dict[str, Any]:
             else {"text": str(result.body)[:2000]},
         )
 
-        time.sleep(2)
-        after_at = datetime.now(UTC)
-        after = reads.league(league_id)
-        claim = None
-        if kind == "lineup":
-            problems = _check_roster(after, espn_team_id, moves, want_from=False)
-            still_before = not _check_roster(after, espn_team_id, moves, want_from=True)
-        elif kind == "waiver":
-            claim = _pending_claim(reads, league_id, espn_team_id, add_id, drop_id)
-            problems = [] if claim else ["no pending claim found on the league's books"]
-            still_before = not claim
-        else:
-            problems = _check_add_drop(
-                reads, after, league_id, espn_team_id, period, add_id, drop_id, before=False
+        try:
+            time.sleep(2)
+            after_at = datetime.now(UTC)
+            after = reads.league(league_id)
+            claim = None
+            if kind == "lineup":
+                problems = _check_roster(after, espn_team_id, moves, want_from=False)
+                still_before = not _check_roster(after, espn_team_id, moves, want_from=True)
+            elif kind == "waiver":
+                claim = _pending_claim(reads, league_id, espn_team_id, add_id, drop_id)
+                problems = [] if claim else ["no pending claim found on the league's books"]
+                still_before = not claim
+            else:
+                problems = _check_add_drop(
+                    reads, after, league_id, espn_team_id, period, add_id, drop_id, before=False
+                )
+                still_before = not _check_add_drop(
+                    reads, after, league_id, espn_team_id, period, add_id, drop_id, before=True
+                )
+            with session_scope() as session:
+                t = session.get(Team, team_db_id)
+                snap_after, _ = store_snapshot(session, t, after, after_at)
+                readback = {
+                    "snapshot_id": snap_after.id,
+                    "problems": problems,
+                    "espn_status": (result.body or {}).get("status")
+                    if isinstance(result.body, dict)
+                    else None,
+                }
+        except Exception as e:  # noqa: BLE001 - sent, but not read back: never left as 'sent'
+            # Left 'sent', it would block every later move on the team for good (D63).
+            _set_state(
+                execution_id,
+                job_token,
+                state="uncertain",
+                reconciliation={"reason": f"readback_error: {type(e).__name__}"},
             )
-            still_before = not _check_add_drop(
-                reads, after, league_id, espn_team_id, period, add_id, drop_id, before=True
-            )
-        with session_scope() as session:
-            t = session.get(Team, team_db_id)
-            snap_after, _ = store_snapshot(session, t, after, after_at)
-            readback = {
-                "snapshot_id": snap_after.id,
-                "problems": problems,
-                "espn_status": (result.body or {}).get("status")
-                if isinstance(result.body, dict)
-                else None,
-            }
+            with session_scope() as session:
+                queue_reconcile(
+                    session, execution_id, "readback", datetime.now(UTC) + timedelta(seconds=30)
+                )
+            post_ops(f"Execution {execution_id} sent but not read back ({e!r}); reconciling.")
+            return {"uncertain": True, "readback_error": type(e).__name__}
         if kind == "waiver" and result.pending and claim:
             _set_state(
                 execution_id,
@@ -667,6 +742,7 @@ def reconcile(execution_id: int) -> dict[str, Any]:
             ex.state, ex.finished_at, p.status = "verified", datetime.now(UTC), "executed"
             _card(t, p, "✅ Executed and verified on ESPN (confirmed by reconciliation).")
             _after_add(session, p, t, execution_id)
+            _wake_blocked(session, t, execution_id)
         elif verdict == "not_applied":
             ex.state, ex.finished_at, p.status = "not_applied", datetime.now(UTC), "not_applied"
             _card(
@@ -684,13 +760,56 @@ def reconcile(execution_id: int) -> dict[str, Any]:
                     priority=URGENT,
                 )
             _refill(session, p, t, execution_id)
+            _wake_blocked(session, t, execution_id)
         else:
+            first = ex.state != "uncertain" or not (ex.reconciliation or {}).get("told")
             ex.state = "uncertain"
-            post_ops(
-                f"Execution {execution_id} still uncertain after reconciliation; "
-                "check ESPN by hand. Conflicting moves stay blocked."
-            )
+            ex.reconciliation = {**ex.reconciliation, "told": True}
+            if first:  # said once; the sweep keeps checking it (D63)
+                post_ops(
+                    f"Execution {execution_id} still uncertain after reconciliation, and moves "
+                    "on that team stay blocked. Check ESPN, then say "
+                    f"`!settle {execution_id} applied` or `!settle {execution_id} not_applied`."
+                )
     return {"verdict": verdict}
+
+
+def settle_by_hand(execution_id: int, applied: bool) -> str:
+    """The owner checked ESPN and says whether an unsettled execution went through (D63)."""
+    with session_scope() as session:
+        ex = session.get(Execution, execution_id)
+        if ex is None:
+            return f"no execution {execution_id}"
+        if ex.state not in ("intent_persisted", "sent", "uncertain"):
+            return f"execution {execution_id} is already settled ({ex.state})"
+        _, proposal, team, _ = _load(session, execution_id)
+        verdict = "applied" if applied else "not_applied"
+        ex.state = "verified" if applied else "not_applied"
+        ex.finished_at = datetime.now(UTC)
+        ex.reconciliation = {
+            **(ex.reconciliation or {}),
+            "settled_by": "owner",
+            "verdict": verdict,
+            "at": datetime.now(UTC).isoformat(),
+        }
+        proposal.status = "executed" if applied else "not_applied"
+        _card(
+            team,
+            proposal,
+            "✅ Went through on ESPN (settled by the owner)."
+            if applied
+            else "Not applied at ESPN (settled by the owner).",
+        )
+        _wake_blocked(session, team, execution_id)
+        if not applied and proposal.kind == "lineup":
+            enqueue(
+                session,
+                "lineup_proposal",
+                {"slug": team.slug, "scheduled": False},
+                idempotency_key=f"lineup_proposal:{team.slug}:after-exec-{execution_id}",
+                priority=URGENT,
+            )
+    return f"execution {execution_id} settled as {verdict}; moves on that team are unblocked"
 
 
 def waiver_result(execution_id: int) -> dict[str, Any]:

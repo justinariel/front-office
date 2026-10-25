@@ -25,6 +25,7 @@ from front_office.db.models import (
     Team,
 )
 from front_office.db.session import session_scope, set_setting
+from front_office.espn.reads import EspnError
 from front_office.espn.writes import WriteResult
 from front_office.execution import executor
 from front_office.proposals.service import create_or_supersede, decide
@@ -389,3 +390,108 @@ def test_waiver_claim_goes_pending_then_wins(world):
     assert executor.waiver_result(ex_id) == {"won": True}
     assert _state(ex_id)[0] == "verified"
     FakeReads.pool.clear()
+
+
+# ---- D63: an execution is never left unsettled for good ----------------------------------
+
+
+def _stuck(ex_id, state="sent", ago=timedelta(minutes=10)):
+    """As a worker that died mid-send leaves it: its one-try job failed, the execution 'sent'."""
+    with session_scope() as s:
+        ex = s.get(Execution, ex_id)
+        ex.state, ex.sent_at = state, datetime.now(UTC) - ago
+        ex.request = {"items": [{"playerId": A}, {"playerId": B}]}
+        s.query(Job).filter(Job.kind == "execute").update({"status": "failed"})
+
+
+def _jobs(kind):
+    with session_scope() as s:
+        return [j.idempotency_key for j in s.query(Job).filter(Job.kind == kind).order_by(Job.id)]
+
+
+def test_a_read_back_that_fails_after_the_send_leaves_it_uncertain_and_checked(world, monkeypatch):
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    reads = []
+    real = FakeReads.league
+
+    def second_read_fails(self, league_id, **kw):
+        reads.append(1)
+        if len(reads) == 2:  # the read-back after the send
+            raise EspnError("ESPN returned 503 for league 111111")
+        return real(self, league_id, **kw)
+
+    monkeypatch.setattr(FakeReads, "league", second_read_fails)
+    ex_id = _approved_execution(world)
+    out = executor.run_execution(ex_id, "tok-1")
+    assert out["uncertain"] is True and FakeWrites.calls == 1
+    assert _state(ex_id)[0] == "uncertain", "never left 'sent'"
+    assert len(_jobs("reconcile")) == 1
+    assert executor.reconcile(ex_id) == {"verdict": "applied"}
+
+
+def test_a_move_blocked_by_an_unsettled_one_checks_it_and_is_not_reposted(world, monkeypatch):
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    edits = []
+    monkeypatch.setattr(executor, "update_card", lambda ch, msg, text_: edits.append(text_))
+    first = _approved_execution(world)
+    _stuck(first)
+    second = _approved_execution(world)
+    out = executor.run_execution(second, "tok-2")
+    assert out == {"failed": "blocked", "blocker": first} and FakeWrites.calls == 0
+    assert _jobs("lineup_proposal") == [], "the same card is not posted again to be blocked again"
+    assert len(_jobs("reconcile")) == 1
+    _apply([executor.LineupMove(A, 2, 20), executor.LineupMove(B, 20, 2)])  # it went through
+    assert executor.reconcile(first) == {"verdict": "applied"}
+    assert _jobs("lineup_proposal") == ["lineup_proposal:tt:after-blocker-" + str(first)]
+
+
+def test_the_sweep_checks_an_execution_left_mid_send(world):
+    from front_office.jobs.scheduler import enqueue_stuck_reconciles
+
+    old = _approved_execution(world)
+    _stuck(old)
+    assert enqueue_stuck_reconciles() == 1
+    assert enqueue_stuck_reconciles() == 0, "one check at a time"
+    with session_scope() as s:
+        s.execute(delete(Job))
+    _stuck(old, ago=timedelta(minutes=1))
+    assert enqueue_stuck_reconciles() == 0, "its own job may still be reading back"
+    _stuck(old, state="uncertain")
+    now = datetime.now(UTC)
+    assert enqueue_stuck_reconciles(now) == 1
+    with session_scope() as s:
+        s.query(Job).update({"status": "done"})
+    assert enqueue_stuck_reconciles(now) == 0, "an uncertain one is read again each hour"
+
+
+def test_the_owner_can_check_or_settle_an_execution_from_discord(world, monkeypatch):
+    from front_office.execution.commands import owner_command
+
+    stuck = _approved_execution(world)
+    _stuck(stuck, state="uncertain")
+    assert owner_command(f"!reconcile {stuck}") == f"checking execution {stuck} against ESPN now"
+    assert len(_jobs("reconcile")) == 1
+    assert f"#{stuck} uncertain" in owner_command("!status")
+    out = owner_command(f"!settle {stuck} not_applied")
+    assert out.startswith(f"execution {stuck} settled as not_applied")
+    assert _state(stuck)[0] == "not_applied"
+    with session_scope() as s:
+        assert s.get(Proposal, _proposal_of(s, stuck)).status == "not_applied"
+    assert owner_command(f"!settle {stuck} applied").endswith("already settled (not_applied)")
+
+
+def _proposal_of(s, execution_id):
+    ex = s.get(Execution, execution_id)
+    return s.get(Approval, ex.authorization_ref).proposal_id
+
+
+def test_an_ambiguous_execution_is_reported_once(world, monkeypatch):
+    monkeypatch.setattr(executor.time, "sleep", lambda *_: None)
+    said = []
+    monkeypatch.setattr(executor, "post_ops", lambda line: said.append(line))
+    stuck = _approved_execution(world)
+    _stuck(stuck)
+    _apply([executor.LineupMove(A, 2, 20)])  # half of it: neither applied nor not
+    assert executor.reconcile(stuck) == {"verdict": "ambiguous"}
+    assert executor.reconcile(stuck) == {"verdict": "ambiguous"}
+    assert len(said) == 1 and f"!settle {stuck} applied" in said[0]
