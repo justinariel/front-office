@@ -9,7 +9,7 @@ from apscheduler.executors.pool import ThreadPoolExecutor as APThreadPoolExecuto
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from front_office.db.models import Job, Team
 from front_office.db.session import session_scope
@@ -201,6 +201,50 @@ def plan_game_day() -> None:
                 )
 
 
+STUCK_AFTER = timedelta(minutes=5)  # an execution's own job reads back within a minute
+
+
+def enqueue_stuck_reconciles(now: datetime | None = None) -> int:
+    """An unsettled execution blocks every later move on its team (D63). One left mid-send
+    (its worker died, or its read-back failed before D63) is read back from ESPN once no job
+    is working on it; an uncertain one is read again each hour. Returns how many were queued."""
+    from front_office.db.models import Execution
+
+    now = now or datetime.now(UTC)
+    queued = 0
+    with session_scope() as session:
+        rows = session.execute(
+            select(Execution).where(Execution.state.in_(("intent_persisted", "sent", "uncertain")))
+        ).scalars()
+        for ex in rows.all():
+            since = ex.sent_at or ex.intent_persisted_at or ex.started_at
+            if since is None or now - since < STUCK_AFTER:
+                continue
+            working = session.execute(
+                select(Job.id).where(
+                    Job.kind.in_(("execute", "reconcile")),
+                    Job.payload["execution_id"].as_integer() == ex.id,
+                    or_(
+                        Job.status == "queued",
+                        and_(Job.status == "running", Job.lease_expires_at > now),
+                    ),
+                )
+            ).first()
+            if working:
+                continue
+            every = f"{now:%Y%m%dT%H}" if ex.state == "uncertain" else f"{now:%Y%m%dT%H%M}"
+            if enqueue(
+                session,
+                "reconcile",
+                {"execution_id": ex.id},
+                idempotency_key=f"reconcile:{ex.id}:sweep-{every}",
+                priority=URGENT,
+                max_attempts=1,
+            ):
+                queued += 1
+    return queued
+
+
 def enqueue_cookie_health() -> None:
     _enqueue_occurrence("cookie_health", "all", {}, BACKGROUND)
 
@@ -220,6 +264,13 @@ def build_scheduler() -> AsyncIOScheduler:
         enqueue_league_sync_all,
         IntervalTrigger(minutes=10),
         id="league_sync_all",
+        replace_existing=True,
+    )
+    sched.add_job(
+        enqueue_stuck_reconciles,
+        IntervalTrigger(minutes=2),
+        next_run_time=datetime.now(UTC) + timedelta(seconds=30),
+        id="stuck_reconciles",
         replace_existing=True,
     )
     # A dead or expired model key is found within the hour, and a minute after a restart, even
